@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Run from the prepared Linux ext4 checkout. No signing secrets or hardware required.
+set -euo pipefail
+umask 022
+jobs=${JOBS:-3}
+[[ $jobs =~ ^[1-9][0-9]{0,2}$ ]] || { echo 'Set JOBS to a positive integer between 1 and 999' >&2; exit 2; }
+[[ -f build/soong/soong_ui.bash && -f device/lenovo/mojito/lineage_mojito.mk ]]
+[[ ! -e vendor/gapps && ! -e device/lenovo/mojito/adb-host.pub ]]
+baseline="$(cd -- "$(dirname -- "$0")/.." && pwd -P)/manifests/default.xml"
+cmp -- "$baseline" device/lenovo/mojito/community_sources.xml
+for path in vendor/mojito/workstation/offline/{root_part.zst,kwin-pair/manifest,qt-quick/manifest} \
+            vendor/lenovo/mojito/proprietary/vendor/etc/vintf/manifest/bluetooth_audio_grf.xml \
+            device/lenovo/mojito-kernel/{Image-pidns,vendor_dlkm/mojito_video_busy.ko,kernel-uapi-headers.tar.gz}; do
+    [[ -s "$path" ]] || { printf 'Missing build input %s\n' "$path" >&2; exit 2; }
+done
+export OUT_DIR=out/community
+export LC_ALL=C.UTF-8
+export LINEAGE_BUILD=mojito TARGET_BUILD_TYPE=release
+export TARGET_PRODUCT=lineage_mojito TARGET_RELEASE=cp2a TARGET_BUILD_VARIANT=userdebug
+export WITH_GMS=false
+export BUILD_NUMBER=${SOURCE_DATE_EPOCH:-$(date +%s)}
+[[ $BUILD_NUMBER =~ ^[0-9]{10}$ ]]
+export BUILD_DATETIME=$BUILD_NUMBER BUILD_USERNAME=mojito BUILD_HOSTNAME=community-builder
+export SOONG_GOMEMLIMIT=26GiB SOONG_GOGC=30 GOMEMLIMIT=24GiB GOGC=40 GOMAXPROCS=6
+unset OUT_DIR_COMMON_BASE MOJITO_KWIN_PAIR MOJITO_DISPLAY_HINT MOJITO_QT_QUICK WITH_ADB_INSECURE
+printf 'Building Android %s on %s\n' "$BUILD_NUMBER" "$(date -u +%FT%TZ)"
+build/soong/soong_ui.bash --make-mode -j"$jobs" target-files-package otatools
+target="$OUT_DIR/target/product/mojito/obj/PACKAGING/target_files_intermediates/lineage_mojito-target_files"
+test -s "$target.zip"
+for policy in "$target/ODM/etc/selinux/precompiled_sepolicy" "$target/RECOVERY/RAMDISK/sepolicy"; do
+    test -s "$policy"
+    domains=$("$OUT_DIR/host/linux-x86/bin/sepolicy-analyze" "$policy" permissive)
+    if [[ -n "$domains" && "$domains" != su ]]; then
+        printf 'Unexpected permissive SELinux domains in %s\n%s\n' "$policy" "$domains" >&2
+        exit 1
+    fi
+done
+cmp -- "$baseline" "$target/PRODUCT/etc/build-manifest.xml"
+grep -Fx "ro.build.version.incremental=$BUILD_NUMBER" "$target/SYSTEM/build.prop"
+echo "Unsigned input $target.zip"

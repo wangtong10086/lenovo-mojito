@@ -1,0 +1,580 @@
+#!/system/bin/sh
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lenovo Legion Y900 13 (mojito, SM8750P) Universal Type-C DisplayPort Guard
+#
+# Pure-native zero-Magisk / SELinux-Enforcing implementation:
+# - ZERO debugfs mounts (strictly forbidden by Android 17 SELinux neverallow)
+# - ZERO Xiaomi batterysecret hooks (mojito uses stock SM8750P pmic_glink + ps5169)
+# - Uses pure sysfs (/sys/devices/platform/soc/af54000.qcom,dp_display/*,
+#   /sys/class/drm/card0-DP-1/*, /sys/class/typec/port0*, /sys/bus/usb/devices/*)
+#   and read-only /dev/drm_dp_aux* DPCD inspection.
+# - Layered dock_quirks.conf resolution (/system_ext/etc/mojito/dock_quirks.conf ->
+#   /data/misc/mojito/extdisplay/dock_quirks.conf -> dock_learned_quirks.conf).
+# - Universal idle USB3 Ethernet NIC quiesce (prevents 5Gbps U0 crosstalk on DP lanes
+#   while never touching active carrier=1 Ethernet or USB storage).
+# - Event-driven 0% idle CPU wait using /system_ext/bin/mojito-hotkey --wait-events.
+#
+
+set -u
+
+LOG_TAG="mojito-dp-guard"
+STATE_DIR="${DP_STATE_DIR:-/data/misc/mojito/extdisplay}"
+IPC_DIR="${STATE_DIR}/ipc"
+SYS_QUIRKS_FILE="${DP_SYS_QUIRKS_FILE:-/system_ext/etc/mojito/dock_quirks.conf}"
+USER_QUIRKS_FILE="${STATE_DIR}/dock_quirks.conf"
+LEARNED_QUIRKS_FILE="${STATE_DIR}/dock_learned_quirks.conf"
+DP_STATE_FILE="${STATE_DIR}/dp_guard.state"
+DP_RELOAD_FILE="${STATE_DIR}/dp_guard.reload"
+DP_LOCK_FILE="${STATE_DIR}/dp_stabilizing"
+DP_FAULT_FILE="${STATE_DIR}/dp_link_fault"
+DP_LOG_FILE="${STATE_DIR}/dp_guard.log"
+PID_FILE="${STATE_DIR}/dp_guard.pid"
+
+DP_SYSFS_DIR="/sys/devices/platform/soc/af54000.qcom,dp_display"
+DRM_DP_DIR="/sys/class/drm/card0-DP-1"
+HOTKEY_BIN="/system_ext/bin/mojito-hotkey"
+
+mkdir -p "$STATE_DIR" "$IPC_DIR" 2>/dev/null || true
+
+# Escape transient cgroups only if actually inside mojito_linux_gui (avoids
+# unnecessary CAP_DAC_OVERRIDE probes against system-owned /sys/fs/cgroup/cgroup.procs
+# when spawned cleanly in root cgroup by init).
+if grep -q "mojito_linux_gui" /proc/self/cgroup 2>/dev/null; then
+    echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+fi
+
+log_i() {
+    log -p i -t "$LOG_TAG" "$1" 2>/dev/null || true
+    printf '%s [I] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 0)" "$1" >> "$DP_LOG_FILE" 2>/dev/null || true
+}
+
+log_w() {
+    log -p w -t "$LOG_TAG" "$1" 2>/dev/null || true
+    printf '%s [W] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 0)" "$1" >> "$DP_LOG_FILE" 2>/dev/null || true
+}
+
+trim_log() {
+    [ -f "$DP_LOG_FILE" ] || return 0
+    local sz
+    sz="$(wc -c < "$DP_LOG_FILE" 2>/dev/null || echo 0)"
+    if [ "${sz:-0}" -gt 262144 ] 2>/dev/null; then
+        tail -n 300 "$DP_LOG_FILE" > "${DP_LOG_FILE}.tmp" 2>/dev/null && mv -f "${DP_LOG_FILE}.tmp" "$DP_LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+# Single-instance guard
+if [ -r "$PID_FILE" ]; then
+    _old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$_old_pid" ] && [ "$_old_pid" != "$$" ] && [ -r "/proc/${_old_pid}/cmdline" ]; then
+        if cat "/proc/${_old_pid}/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q "mojito-dp-guard"; then
+            exit 0
+        fi
+    fi
+fi
+echo $$ > "$PID_FILE" 2>/dev/null || true
+trap 'rm -f "$PID_FILE" 2>/dev/null || true; exit 0' INT TERM HUP
+
+# Seed editable user quirks copy if missing
+if [ ! -f "$USER_QUIRKS_FILE" ] && [ -r "$SYS_QUIRKS_FILE" ]; then
+    cp "$SYS_QUIRKS_FILE" "$USER_QUIRKS_FILE" 2>/dev/null || true
+fi
+
+# Permission checks via stat(2) metadata only (never triggers CAP_DAC_OVERRIDE
+# when running as uid=0 groups=root,system,graphics,usb against 0400/0200/system/usb nodes).
+can_read_no_dac() {
+    local info perm uid gid
+    info="$(stat -L -c '%A %u %g' "$1" 2>/dev/null)" || return 1
+    set -- $info
+    perm="${1:-}"; uid="${2:-}"; gid="${3:-}"
+    case "$perm" in
+        ?r????????) [ "$uid" = "0" ] && return 0 ;;
+    esac
+    case "$perm" in
+        ????r?????)
+            case "$gid" in 0|1000|1003|1018) return 0 ;; esac
+            ;;
+    esac
+    case "$perm" in
+        ???????r??) return 0 ;;
+    esac
+    return 1
+}
+
+can_write_no_dac() {
+    local info perm uid gid
+    info="$(stat -L -c '%A %u %g' "$1" 2>/dev/null)" || return 1
+    set -- $info
+    perm="${1:-}"; uid="${2:-}"; gid="${3:-}"
+    case "$perm" in
+        ??w???????) [ "$uid" = "0" ] && return 0 ;;
+    esac
+    case "$perm" in
+        ?????w????)
+            case "$gid" in 0|1000|1003|1018) return 0 ;; esac
+            ;;
+    esac
+    case "$perm" in
+        ????????w?) return 0 ;;
+    esac
+    return 1
+}
+
+read_sysfs() {
+    can_read_no_dac "$1" && head -c 256 "$1" 2>/dev/null | tr -d '\r\n' || true
+}
+
+is_dp_connected() {
+    local st
+    st="$(read_sysfs "${DRM_DP_DIR}/status")"
+    [ "$st" = "connected" ]
+}
+
+# Read first N bytes from /dev/drm_dp_aux* at DPCD offset using dd (pure read-only, zero debugfs)
+read_dpcd_hex() {
+    local offset_dec="$1"
+    local count="$2"
+    local aux=""
+    for aux in /dev/drm_dp_aux0 /dev/drm_dp_aux1; do
+        can_read_no_dac "$aux" && break
+        aux=""
+    done
+    [ -n "$aux" ] || return 1
+    dd if="$aux" bs=1 skip="$offset_dec" count="$count" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \r\n' | tr 'a-f' 'A-F'
+}
+
+probe_usb_docks() {
+    USB_IDS=""
+    local d vid pid
+    for d in /sys/bus/usb/devices/*; do
+        [ -f "${d}/idVendor" ] && [ -f "${d}/idProduct" ] || continue
+        vid="$(read_sysfs "${d}/idVendor" | tr 'A-F' 'a-f')"
+        pid="$(read_sysfs "${d}/idProduct" | tr 'A-F' 'a-f')"
+        [ -n "$vid" ] && [ -n "$pid" ] || continue
+        [ "$vid" = "1d6b" ] && continue
+        USB_IDS="${USB_IDS:+${USB_IDS},}usb:${vid}:${pid}"
+    done
+}
+
+probe_dpcd_identity() {
+    DP_OUI=""
+    DP_DEVID=""
+    DP_CAP_RATE=""
+    DP_CAP_LANES=""
+    DP_BRANCH="0"
+
+    local rev_hex
+    rev_hex="$(read_dpcd_hex 0 4)"
+    if [ "${#rev_hex}" -ge 8 ]; then
+        DP_CAP_RATE="$(printf '%s' "$rev_hex" | cut -c3-4)"
+        local lbyte
+        lbyte="$(printf '%s' "$rev_hex" | cut -c5-6)"
+        DP_CAP_LANES="$(( 0x${lbyte} & 0x1F ))"
+    fi
+
+    # DPCD 0x0005 (DOWNSTREAMPORT_PRESENT) bit 0 indicates branch converter
+    local dwn
+    dwn="$(read_dpcd_hex 5 1)"
+    if [ "${#dwn}" -ge 2 ] && [ "$(( 0x${dwn} & 1 ))" -eq 1 ]; then
+        DP_BRANCH="1"
+    fi
+
+    # Branch OUI (0x0500 = 1280) or Sink OUI (0x0400 = 1024)
+    local oui_hex
+    if [ "$DP_BRANCH" = "1" ]; then
+        oui_hex="$(read_dpcd_hex 1280 3)"
+    else
+        oui_hex="$(read_dpcd_hex 1024 3)"
+    fi
+    if [ "${#oui_hex}" -eq 6 ] && [ "$oui_hex" != "000000" ] && [ "$oui_hex" != "FFFFFF" ]; then
+        DP_OUI="$(printf '%s-%s-%s' "$(printf '%s' "$oui_hex" | cut -c1-2)" "$(printf '%s' "$oui_hex" | cut -c3-4)" "$(printf '%s' "$oui_hex" | cut -c5-6)")"
+    fi
+}
+
+# Layered quirk resolution (sys -> user -> learned)
+resolve_quirks() {
+    Q_NAME="Generic-DP"
+    Q_DSC="auto"
+    Q_USB3_QUIESCE="auto"
+    Q_COLD_SETTLE="5"
+    Q_CONNECT_DELAY_MS="0"
+    Q_MAX_LANES="auto"
+    Q_MAX_PCLK_KHZ="0"
+    DOCK_KEY="default"
+
+    if [ -n "$DP_OUI" ]; then
+        DOCK_KEY="oui:${DP_OUI}"
+    elif [ -n "$USB_IDS" ]; then
+        DOCK_KEY="$(printf '%s' "$USB_IDS" | cut -d, -f1)"
+    fi
+
+    local qfile line key rest kv k v matched
+    for qfile in "$SYS_QUIRKS_FILE" "$USER_QUIRKS_FILE" "$LEARNED_QUIRKS_FILE"; do
+        [ -r "$qfile" ] || continue
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -n "$line" ] || continue
+            key="${line%% *}"
+            rest="${line#* }"
+            [ "$key" = "$rest" ] && continue
+            matched=0
+            case "$key" in
+                default) matched=1 ;;
+                oui:*/*)
+                    _q_oui="${key#oui:}"
+                    _q_oui="${_q_oui%%/*}"
+                    _q_dev="${key#*/}"
+                    if [ -n "$DP_OUI" ] && [ "$_q_oui" = "$DP_OUI" ]; then
+                        if [ -z "$DP_DEVID" ] || [ "$_q_dev" = "$DP_DEVID" ]; then
+                            matched=1
+                        fi
+                    fi
+                    ;;
+                oui:*)
+                    [ -n "$DP_OUI" ] && [ "$key" = "oui:${DP_OUI}" ] && matched=1
+                    ;;
+                devid:*)
+                    [ -n "$DP_DEVID" ] && [ "$key" = "devid:${DP_DEVID}" ] && matched=1
+                    ;;
+                usb:*:\*)
+                    _vp="${key%\*}"
+                    case ",${USB_IDS}," in *,"${_vp}"*) matched=1 ;; esac
+                    ;;
+                usb:*)
+                    case ",${USB_IDS}," in *,"${key}",*) matched=1 ;; esac
+                    ;;
+            esac
+            [ "$matched" -eq 1 ] || continue
+            for kv in $rest; do
+                k="${kv%%=*}"
+                v="${kv#*=}"
+                case "$k" in
+                    name) Q_NAME="$v" ;;
+                    dsc) Q_DSC="$v" ;;
+                    usb3_quiesce) Q_USB3_QUIESCE="$v" ;;
+                    cold_settle_s) Q_COLD_SETTLE="$v" ;;
+                    connect_delay_ms) Q_CONNECT_DELAY_MS="$v" ;;
+                    max_lanes) Q_MAX_LANES="$v" ;;
+                    max_pclk_khz) Q_MAX_PCLK_KHZ="$v" ;;
+                    force_multi_func) [ "$v" = "1" ] && Q_MAX_LANES="2" ;;
+                esac
+            done
+        done < "$qfile"
+    done
+}
+
+# Disable USB runtime autosuspend on a USB device and every ancestor hub up to its root hub.
+# Prevents 3-4 tier dock hub + 2.4G wireless HID dongle sleep/resume stalls & key/mouse drops.
+set_usb_power_on_with_ancestors() {
+    local cur="$1"
+    local reason="${2:-usb}"
+    local depth=0
+    local ctrl cur_val base
+    case "$cur" in
+        */usb*/*|*/usb[0-9]*) ;;
+        *) return 0 ;;
+    esac
+    while [ -n "$cur" ] && [ "$depth" -lt 12 ]; do
+        [ -f "${cur}/idVendor" ] || break
+        ctrl="${cur}/power/control"
+        if [ -e "$ctrl" ]; then
+            cur_val="$(read_sysfs "$ctrl")"
+            if [ "$cur_val" != "on" ] && can_write_no_dac "$ctrl"; then
+                echo on > "$ctrl" 2>/dev/null || true
+                base="${cur##*/}"
+                log_i "Disabled USB autosuspend on ${base} (${reason}, power/control=on)"
+            fi
+        fi
+        cur="${cur%/*}"
+        depth=$((depth + 1))
+    done
+}
+
+# Keep all USB HID devices (bInterfaceClass=03: mice, keyboards, 2.4G dongles) and their
+# ancestor USB hubs awake regardless of DP connect state.
+USB_HID_AWAKE=""
+keep_usb_hid_awake() {
+    USB_HID_AWAKE=""
+    local ifdir bcls if_real dev_dir base seen=","
+    for ifdir in /sys/bus/usb/devices/*:*; do
+        [ -d "$ifdir" ] || continue
+        [ -f "${ifdir}/bInterfaceClass" ] || continue
+        bcls="$(read_sysfs "${ifdir}/bInterfaceClass")"
+        [ "$bcls" = "03" ] || continue
+        if_real="$(readlink -f "$ifdir" 2>/dev/null || true)"
+        [ -n "$if_real" ] || continue
+        dev_dir="${if_real%/*}"
+        [ -f "${dev_dir}/idVendor" ] || continue
+        base="${dev_dir##*/}"
+        case "$seen" in
+            *,"${base}",*) continue ;;
+        esac
+        seen="${seen}${base},"
+        USB_HID_AWAKE="${USB_HID_AWAKE:+${USB_HID_AWAKE},}${base}"
+        set_usb_power_on_with_ancestors "$dev_dir" "hid:${base}"
+    done
+}
+
+# Manage USB3 Ethernet adapters on multi-port docks:
+# - Active NICs (carrier=1 or operstate=up) are ALWAYS forced to power/control=on (with ancestor hubs).
+# - Only confirmed-idle NICs (DP connected + Q_USB3_QUIESCE!=0 + carrier=0 + operstate=down) are
+#   quiesced to auto to prevent HBR3 Lane-0 RF crosstalk; never suspend during empty/unknown bring-up.
+QUIESCED_NICS=""
+quiesce_idle_usb3_nics() {
+    local dp_conn="${1:-1}"
+    QUIESCED_NICS=""
+    local net dev_dir usb_dev carrier operstate iface ctrl cur_val
+    for net in /sys/class/net/eth* /sys/class/net/usb*; do
+        [ -d "$net" ] || continue
+        dev_dir="$(readlink -f "${net}/device" 2>/dev/null || true)"
+        case "$dev_dir" in */usb*/*) ;; *) continue ;; esac
+        usb_dev="${dev_dir%/*}"
+        [ -f "${usb_dev}/idVendor" ] || continue
+        carrier="$(read_sysfs "${net}/carrier")"
+        operstate="$(read_sysfs "${net}/operstate")"
+        iface="${net##*/}"
+        ctrl="${usb_dev}/power/control"
+        if [ "$carrier" = "1" ] || [ "$operstate" = "up" ]; then
+            set_usb_power_on_with_ancestors "$usb_dev" "nic-up:${iface}"
+            continue
+        fi
+        if [ "$dp_conn" = "1" ] && [ "${Q_USB3_QUIESCE:-auto}" != "0" ] && \
+           [ "$carrier" = "0" ] && [ "$operstate" = "down" ]; then
+            if can_write_no_dac "$ctrl"; then
+                cur_val="$(read_sysfs "$ctrl")"
+                if [ "$cur_val" != "auto" ]; then
+                    echo auto > "$ctrl" 2>/dev/null || true
+                    log_i "Quiesced idle USB3 dock NIC ${iface} (autosuspend=auto, carrier=0, operstate=down)"
+                fi
+                QUIESCED_NICS="${QUIESCED_NICS:+${QUIESCED_NICS},}${iface}"
+            fi
+        elif [ "$dp_conn" != "1" ] || [ "${Q_USB3_QUIESCE:-auto}" = "0" ]; then
+            set_usb_power_on_with_ancestors "$usb_dev" "nic-restore:${iface}"
+        fi
+    done
+}
+
+USB_SIG=""
+compute_usb_sig() {
+    local sig="" d net c o
+    for d in /sys/bus/usb/devices/*; do
+        [ -e "$d" ] || continue
+        sig="${sig}|${d##*/}"
+    done
+    for net in /sys/class/net/eth* /sys/class/net/usb*; do
+        [ -d "$net" ] || continue
+        c="$(read_sysfs "${net}/carrier")"
+        o="$(read_sysfs "${net}/operstate")"
+        sig="${sig}|${net##*/}:${c}:${o}"
+    done
+    USB_SIG="$sig"
+}
+
+LANES_OVERRIDDEN="0"
+LIVE_LANES=""
+EFF_MAX_PCLK_KHZ="540000"
+
+probe_live_dp_link() {
+    LIVE_LANES="$(read_sysfs "${DP_SYSFS_DIR}/lanes_count")"
+    case "$LIVE_LANES" in
+        ''|*[!0-9]*) LIVE_LANES="" ;;
+    esac
+    if [ -z "$DP_CAP_LANES" ] && [ -n "$LIVE_LANES" ]; then
+        DP_CAP_LANES="$LIVE_LANES"
+    fi
+    # Compute zero-DSC uncompressed pixel clock ceiling from live lane count:
+    # 2-lane Pin-D HBR3 (30LR 2Ln) cannot reserve 2 SDE DSC blocks on SM8750P enc82 (-22),
+    # so cap auto selection to <=540 MHz (cleanly admits 2560x1440@120 497.75 MHz while rejecting
+    # 2-DSC 2560x1440@144 596.71 MHz and TV VIC 3840x2160@60 594 MHz).
+    local lane_num="${LIVE_LANES:-${DP_CAP_LANES:-2}}"
+    case "$lane_num" in
+        ''|*[!0-9]*) lane_num=2 ;;
+    esac
+    if [ "$lane_num" -ge 4 ]; then
+        EFF_MAX_PCLK_KHZ="1080000"
+    elif [ "$lane_num" -ge 2 ]; then
+        EFF_MAX_PCLK_KHZ="540000"
+    else
+        EFF_MAX_PCLK_KHZ="270000"
+    fi
+    case "${Q_MAX_PCLK_KHZ:-0}" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "${Q_MAX_PCLK_KHZ:-0}" -gt 0 ] && [ "${Q_MAX_PCLK_KHZ}" -lt "${EFF_MAX_PCLK_KHZ}" ]; then
+                EFF_MAX_PCLK_KHZ="$Q_MAX_PCLK_KHZ"
+            fi
+            ;;
+    esac
+}
+
+apply_dp_sysfs_policy() {
+    if [ "$Q_MAX_LANES" = "2" ] && can_write_no_dac "${DP_SYSFS_DIR}/lanes_count"; then
+        echo 2 > "${DP_SYSFS_DIR}/lanes_count" 2>/dev/null || true
+        LANES_OVERRIDDEN="1"
+        log_i "Applied sysfs lanes_count=2 per dock quirk (${DOCK_KEY})"
+    fi
+}
+
+reset_dp_sysfs_policy() {
+    if [ "$LANES_OVERRIDDEN" = "1" ] && can_write_no_dac "${DP_SYSFS_DIR}/lanes_count"; then
+        echo 4 > "${DP_SYSFS_DIR}/lanes_count" 2>/dev/null || true
+        log_i "Restored sysfs lanes_count=4 on DP disconnect"
+    fi
+    LANES_OVERRIDDEN="0"
+}
+
+write_state() {
+    local conn="$1"
+    local modes_cnt="0"
+    if [ -r "${DRM_DP_DIR}/modes" ]; then
+        modes_cnt="$(wc -l < "${DRM_DP_DIR}/modes" 2>/dev/null | tr -d ' ')"
+    fi
+    local prefer_mode="auto"
+    local drm_enabled="disabled"
+    if [ "$conn" = "1" ]; then
+        prefer_mode="$(read_sysfs "${DP_SYSFS_DIR}/prefer_mode")"
+        drm_enabled="$(read_sysfs "${DRM_DP_DIR}/enabled")"
+    fi
+    local tmp="${DP_STATE_FILE}.tmp.$$"
+    local now_ts
+    now_ts="$(date +%s 2>/dev/null || echo 0)"
+    # Use printf instead of <<EOF heredoc so Android mksh never attempts temp file creation in /data/local
+    printf 'connected=%s\ndock_key=%s\ndock_name=%s\ndp_oui=%s\ndp_branch=%s\ndp_cap_rate=%s\ndp_cap_lanes=%s\ndp_live_lanes=%s\nmax_pclk_khz=%s\ndsc_policy=%s\nusb_ids=%s\nusb_hid_awake=%s\nusb3_quiesced=%s\ndrm_modes_count=%s\ndrm_enabled=%s\nprefer_mode=%s\ndebugfs_mounts=0\nts=%s\n' \
+        "${conn}" \
+        "${DOCK_KEY:-none}" \
+        "${Q_NAME:-none}" \
+        "${DP_OUI:-none}" \
+        "${DP_BRANCH:-0}" \
+        "${DP_CAP_RATE:-unknown}" \
+        "${DP_CAP_LANES:-unknown}" \
+        "${LIVE_LANES:-unknown}" \
+        "${EFF_MAX_PCLK_KHZ:-540000}" \
+        "${Q_DSC:-auto}" \
+        "${USB_IDS:-none}" \
+        "${USB_HID_AWAKE:-none}" \
+        "${QUIESCED_NICS:-none}" \
+        "${modes_cnt:-0}" \
+        "${drm_enabled:-disabled}" \
+        "${prefer_mode:-auto}" \
+        "${now_ts}" > "$tmp" 2>/dev/null
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$DP_STATE_FILE" 2>/dev/null || rm -f "$tmp"
+}
+
+PREV_CONN="-1"
+PREV_DRM_EN=""
+PREV_USB_SIG=""
+USB_IDS=""
+LAST_USB_SCAN_S=0
+LAST_RELOAD_MTIME=""
+rm -f "$DP_LOCK_FILE" "$DP_FAULT_FILE" 2>/dev/null || true
+log_i "Started mojito-dp-guard (SM8750P pure sysfs + drm_dp_aux, debugfs_mounts=0)"
+
+while true; do
+    cur_reload=""
+    [ -f "$DP_RELOAD_FILE" ] && cur_reload="$(stat -c '%Y' "$DP_RELOAD_FILE" 2>/dev/null || true)"
+    if is_dp_connected; then
+        CUR_CONN="1"
+        CUR_DRM_EN="$(read_sysfs "${DRM_DP_DIR}/enabled")"
+    else
+        CUR_CONN="0"
+        CUR_DRM_EN="disabled"
+    fi
+
+    if [ "$CUR_CONN" != "$PREV_CONN" ] || { [ -n "$cur_reload" ] && [ "$cur_reload" != "$LAST_RELOAD_MTIME" ]; }; then
+        LAST_RELOAD_MTIME="$cur_reload"
+        if [ "$CUR_CONN" = "1" ]; then
+            if [ "$PREV_CONN" != "1" ]; then
+                : > "$DP_LOCK_FILE" 2>/dev/null || true
+            fi
+            probe_usb_docks
+            probe_dpcd_identity
+            resolve_quirks
+            if [ "$PREV_CONN" != "1" ]; then
+                case "${Q_CONNECT_DELAY_MS:-0}" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if [ "${Q_CONNECT_DELAY_MS}" -gt 0 ]; then
+                            _cd_ms="${Q_CONNECT_DELAY_MS}"
+                            [ "$_cd_ms" -gt 2000 ] && _cd_ms=2000
+                            sleep "$(awk -v ms="$_cd_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }')" 2>/dev/null || true
+                        fi
+                        ;;
+                esac
+            fi
+            keep_usb_hid_awake
+            quiesce_idle_usb3_nics 1
+            apply_dp_sysfs_policy
+            probe_live_dp_link
+            compute_usb_sig
+            PREV_USB_SIG="$USB_SIG"
+            LAST_USB_SCAN_S="$(date +%s 2>/dev/null || echo 0)"
+            rm -f "$DP_LOCK_FILE" "$DP_FAULT_FILE" 2>/dev/null || true
+            write_state 1
+            log_i "DP connected: name=${Q_NAME} key=${DOCK_KEY} oui=${DP_OUI:-none} branch=${DP_BRANCH} lanes=${LIVE_LANES:-${DP_CAP_LANES:-?}} max_pclk_khz=${EFF_MAX_PCLK_KHZ} dsc=${Q_DSC} hid_awake=${USB_HID_AWAKE:-none} usb3_quiesced=${QUIESCED_NICS:-none}"
+        else
+            reset_dp_sysfs_policy
+            rm -f "$DP_LOCK_FILE" "$DP_FAULT_FILE" 2>/dev/null || true
+            DOCK_KEY="none"
+            Q_NAME="disconnected"
+            DP_OUI=""
+            DP_BRANCH="0"
+            DP_CAP_RATE=""
+            DP_CAP_LANES=""
+            LIVE_LANES=""
+            EFF_MAX_PCLK_KHZ="540000"
+            probe_usb_docks
+            keep_usb_hid_awake
+            quiesce_idle_usb3_nics 0
+            compute_usb_sig
+            PREV_USB_SIG="$USB_SIG"
+            LAST_USB_SCAN_S="$(date +%s 2>/dev/null || echo 0)"
+            write_state 0
+            [ "$PREV_CONN" = "1" ] && log_i "DP disconnected (hid_awake=${USB_HID_AWAKE:-none})"
+        fi
+        PREV_CONN="$CUR_CONN"
+        PREV_DRM_EN="$CUR_DRM_EN"
+        trim_log
+    else
+        _need_state_write="0"
+        if [ "$CUR_CONN" = "1" ] && [ "$CUR_DRM_EN" != "$PREV_DRM_EN" ]; then
+            # Refresh dp_guard.state once SurfaceFlinger brings card0-DP-1 from disabled -> enabled after boot
+            probe_live_dp_link
+            PREV_DRM_EN="$CUR_DRM_EN"
+            _need_state_write="1"
+        fi
+        # Re-apply USB HID keep-awake & NIC power policy on hotplugged USB/net devices or 25s safety tick
+        compute_usb_sig
+        _now_s="$(date +%s 2>/dev/null || echo 0)"
+        if [ "$USB_SIG" != "$PREV_USB_SIG" ] || [ $(( _now_s - LAST_USB_SCAN_S )) -ge 25 ] || [ $(( _now_s - LAST_USB_SCAN_S )) -lt 0 ]; then
+            _prev_hid="$USB_HID_AWAKE"
+            _prev_nic="$QUIESCED_NICS"
+            _prev_ids="$USB_IDS"
+            if [ "$USB_SIG" != "$PREV_USB_SIG" ]; then
+                probe_usb_docks
+                [ "$CUR_CONN" = "1" ] && resolve_quirks
+            fi
+            keep_usb_hid_awake
+            quiesce_idle_usb3_nics "$CUR_CONN"
+            PREV_USB_SIG="$USB_SIG"
+            LAST_USB_SCAN_S="$_now_s"
+            if [ "$USB_HID_AWAKE" != "$_prev_hid" ] || [ "$QUIESCED_NICS" != "$_prev_nic" ] || [ "$USB_IDS" != "$_prev_ids" ]; then
+                _need_state_write="1"
+            fi
+            trim_log
+        fi
+        if [ "$_need_state_write" = "1" ]; then
+            write_state "$CUR_CONN"
+        fi
+    fi
+
+    # 0% idle CPU wait: wake immediately on netlink DRM/USB uevents, reload file touch, or 30s safety poll
+    if [ -x "$HOTKEY_BIN" ]; then
+        "$HOTKEY_BIN" --wait-events 30000 --uevent --watch-file "$DP_RELOAD_FILE" >/dev/null 2>&1 || sleep 3
+    else
+        sleep 3
+    fi
+done

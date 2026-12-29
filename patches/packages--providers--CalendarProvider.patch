@@ -1,0 +1,45 @@
+diff --git a/Android.bp b/Android.bp
+index 26493e07d075c91fd3f198bc682544855dc9098c..d953f9b7eceb1d0358130fc4c1f7c25ef0547b98 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -26,6 +26,7 @@ android_app {
+         "guava",
+         "android-common",
+         "calendar-common",
++        "mojito-privacy-aidl",
+     ],
+     srcs: [
+         "src/**/*.java",
+diff --git a/src/com/android/providers/calendar/CalendarProvider2.java b/src/com/android/providers/calendar/CalendarProvider2.java
+index 36c7b1f0727c834ed43ea93cf9b9f7debc39a31c..d3863ad3f96c17a9fe6781876d8848df371e8a15 100644
+--- a/src/com/android/providers/calendar/CalendarProvider2.java
++++ b/src/com/android/providers/calendar/CalendarProvider2.java
+@@ -96,6 +96,7 @@ import java.util.Set;
+ import java.util.TimeZone;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * Calendar content provider. The contract between this provider and applications
+@@ -886,6 +887,20 @@ public class CalendarProvider2 extends SQLiteContentProvider implements OnAccoun
+         // Note don't use mCallingUid here. That's only used by mutation functions.
+         final int callingUid = Binder.getCallingUid();
+ 
++        final int mojitoAction = MojitoPrivacyClient.evaluate(
++                callingUid, getCallingPackage(),
++                "CALENDAR", "READ", "calendar.query");
++        if (mojitoAction == MojitoPrivacyClient.ACTION_DENY
++                || mojitoAction == MojitoPrivacyClient.ACTION_MOCK) {
++            if (projection != null) {
++                return new MatrixCursor(projection, 0);
++            }
++            // Preserve URI-specific default column schema with zero rows when projection == null.
++            selection = "0=1";
++            selectionArgs = null;
++            sortOrder = null;
++        }
++
+         mStats.incrementQueryStats(callingUid);
+         final long identity = clearCallingIdentityInternal();
+         try {

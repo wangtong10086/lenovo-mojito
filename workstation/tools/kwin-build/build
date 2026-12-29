@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build two guest-only libraries from the same Debian source and compiler.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+if (( $# != 3 )); then
+    echo "usage: $0 KWIN_DSC_DIRECTORY CLEAN_EXT4 NEW_OUTPUT" >&2
+    exit 2
+fi
+dir=$(cd "$(dirname "$0")" && pwd)
+archives=$(realpath -e "$1")
+image=$(realpath -e "$2")
+out=$(realpath -m "$3")
+jobs=${JOBS:-6}
+keyring=${DEBIAN_KEYRING:-}
+if [[ -n $keyring ]]; then keyring=$(realpath -e "$keyring"); fi
+[[ -d $archives && -f $image && ! -e $out && ! -L $3 && $out != *[[:space:]:,]* ]]
+[[ $jobs =~ ^[1-9][0-9]?$ ]]
+mkdir "$out"
+cd "$out"
+mkdir stock ref patched
+while read -r sha file; do
+    [[ $sha =~ ^[0-9a-f]{64}$ && $file == kwin_6.3.6* && $file != */* ]]
+    cp "$archives/$file" "$file"
+done < "$dir/kwin-6.3.6.sha256"
+sha256sum -c --strict "$dir/kwin-6.3.6.sha256"
+# Verify the signed source independently of the pinned archive hashes. Use
+# only the Debian developer keyring in this disposable GnuPG home.
+if [[ -z $keyring ]]; then
+    deb=debian-keyring_2025.07.26_all.deb
+    if [[ -f $archives/$deb ]]; then
+        cp "$archives/$deb" "$deb"
+    else
+        curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' \
+            "https://deb.debian.org/debian/pool/main/d/debian-keyring/$deb" -o "$deb"
+    fi
+    echo "b201fc5165cb91c0a8712c9a0fa8dded15729cb25cbe9d5e743986ec9b1256fb  $deb" | sha256sum -c -
+    dpkg-deb -x "$deb" keyring
+    keyring=keyring/usr/share/keyrings/debian-keyring.pgp
+fi
+mkdir -m 700 verify
+cp "$keyring" verify/trustedkeys.gpg
+echo '052303f4083e56def3c82a94b16954e41bbd96b81624fc5a275791d2540bef2d  verify/trustedkeys.gpg' | sha256sum -c -
+GNUPGHOME="$out/verify" dpkg-source --require-valid-signature --require-strong-checksums -x kwin_6.3.6-1+deb13u1.dsc
+lib=libkwin.so.6.3.6
+debugfs -R "dump /usr/lib/aarch64-linux-gnu/$lib $out/stock/$lib" "$image"
+echo "cc887fa829e1b6e193d5d53f3482dc29b38e1d97170853fa832ed29e2b6f6410  stock/$lib" | sha256sum -c -
+cp "$dir"/{test-inputmethodkeys.cpp,inputmethodkeys_p.h,kwin-6.3.6-ime-modifiers.patch} .
+sha256sum inputmethodkeys_p.h kwin-*.patch test-inputmethodkeys.cpp >changes.sha256
+c++ -std=c++20 -Wall -Wextra -Werror -O2 test-inputmethodkeys.cpp -o test-keys
+./test-keys
+
+# The build context is limited to the verified source package metadata.
+base=$(docker image inspect --format '{{.Id}}' mojito-darling-builder:trixie-arm64-cross)
+[[ $base =~ ^sha256:[0-9a-f]{64}$ ]]
+printf '%s\n' "$base" > arm64-builder.id
+# Tags are local handles. Store the actual IDs for provenance and use those
+# immutable IDs for the compiler runs. Qt uses this same native image.
+for target in cross native; do
+    docker build --pull=false --target "$target" --iidfile "$out/$target.id" \
+        -t "mojito-kwin-builder:k27-$target" \
+        -f "$dir/Dockerfile" kwin-6.3.6/debian
+done
+run_build() {
+    docker run --rm -i --network none --user "$(id -u):$(id -g)" --read-only \
+        --tmpfs /tmp:rw,exec,size=3g --cap-drop ALL --security-opt no-new-privileges \
+        -v "$out:/work:rw" -w /work/kwin-6.3.6 -e HOME=/tmp -e LC_ALL=C.UTF-8 -e TZ=UTC \
+        -e "JOBS=$jobs" -e "ARM=$2" -e "SOURCE_DATE_EPOCH=$epoch" "$(cat "$1.id")" bash -se
+}
+epoch=$(dpkg-parsechangelog -lkwin-6.3.6/debian/changelog -STimestamp)
+# The generic Qt scanner lacks KDE's destroy_global hook.
+run_build native host <<'HOST'
+set -eu
+cmake -S src/wayland/tools -B /work/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C /work/native -j "$JOBS" qtwaylandscanner_kde
+HOST
+check_binary() {
+    local name=$1 f=$1/$lib
+    readelf -h "$f" | grep 'Machine:.*AArch64' >/dev/null
+    readelf -d "$f" >"$name/dynamic"
+    grep -F 'Library soname: [libkwin.so.6]' "$name/dynamic" >/dev/null
+    grep -F BIND_NOW "$name/dynamic" >/dev/null
+    if grep -Eq 'RPATH|RUNPATH|TEXTREL' "$name/dynamic"; then return 1; fi
+    awk '/NEEDED|SONAME/ {print $NF}' "$name/dynamic" | sort >"$name/deps"
+    nm -D --defined-only "$f" | awk '{print $2,$3}' | sort >"$name/exports"
+    nm -D --undefined-only "$f" | awk '{print $1,$2}' | sort >"$name/imports"
+}
+check_binary stock
+for arm in ref patched; do
+    if [[ $arm == patched ]]; then
+        sha256sum -c changes.sha256
+        patch -d kwin-6.3.6 -p1 --forward --fuzz=0 <kwin-6.3.6-ime-modifiers.patch
+        install -m 0644 inputmethodkeys_p.h kwin-6.3.6/src/wayland/
+    fi
+    run_build cross "$arm" <<'CROSS'
+set -eu
+export DEB_HOST_ARCH=arm64 PKG_CONFIG=aarch64-linux-gnu-pkg-config
+export PATH=/usr/lib/qt6/bin:$PATH
+if [[ $ARM == ref ]]; then
+    cp /usr/local/share/mojito-kwin-build-packages.tsv /work/
+    # Match the stock nested X11 backend. XInput in this backend would
+    # add a dependency and five imports absent on the tablet.
+    cmake -S . -B /work/build2 -G Ninja \
+        -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+        -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+        -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/aarch64-linux-gnu -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fstack-clash-protection -mbranch-protection=standard -ffile-prefix-map=/work/kwin-6.3.6=." \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,relro,-z,now,--as-needed" \
+        -DQT_HOST_PATH=/usr -DQT_HOST_PATH_CMAKE_DIR=/usr/lib/x86_64-linux-gnu/cmake \
+        -DPKG_CONFIG_EXECUTABLE=/usr/bin/aarch64-linux-gnu-pkg-config -DBUILD_TESTING=OFF \
+        -DQTWAYLANDSCANNER_KDE_EXECUTABLE=/work/native/qtwaylandscanner_kde -DKDE_INSTALL_USE_QT_SYS_PATHS=ON \
+        -DCMAKE_PREFIX_PATH="/usr/lib/aarch64-linux-gnu/cmake;/usr/lib/x86_64-linux-gnu/cmake" \
+        -DX11_Xi_LIB:FILEPATH= -DX11_Xi_INCLUDE_PATH:PATH=
+    grep -x '#define HAVE_X11_XINPUT 0' /work/build2/src/config-kwin.h
+fi
+ninja -C /work/build2 -j "$JOBS" kwin
+aarch64-linux-gnu-strip --strip-unneeded -o "/work/$ARM/libkwin.so.6.3.6" /work/build2/bin/libkwin.so.6.3.6
+CROSS
+    check_binary "$arm"
+    for check in deps exports imports; do
+        diff -u "stock/$check" "$arm/$check"
+    done
+done
+if cmp -s "ref/$lib" "patched/$lib"; then exit 1; fi
+sha256sum {stock,ref,patched}/"$lib" | tee SHA256SUMS
+echo "Guest libraries built. Verify both in the disposable desktop before use."

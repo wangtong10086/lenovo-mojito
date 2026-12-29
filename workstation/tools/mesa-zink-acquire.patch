@@ -1,0 +1,149 @@
+Protect Kopper callers after an unsuccessful acquisition or present (MIT).
+
+Past the swapchain acquire limit even a blocking front-buffer read can
+time out. Keep a failed present on the corresponding chain under its
+existing lock. Out-of-date chains use the regular recreation path, and
+a lost surface must never submit or access a nonexistent image.
+On X11, wait for a pending image release in finite slices when enough
+images remain outside the GL context. Keep nonblocking queries intact.
+
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -632,21 +632,44 @@
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+       }
+       simple_mtx_lock(&cdt->swapchain->lock);
+-      ret = VKSCR(AcquireNextImageKHR)(screen->dev, cdt->swapchain->swapchain, timeout, acquire, VK_NULL_HANDLE, &res->obj->dt_idx);
++      uint32_t image_index;
++      /* A failed present may never release its image. Don't block on
++       * such a chain or let the client draw to an invalid index. */
++      ret = cdt->swapchain->present_error;
++      if (ret == VK_SUCCESS)
++         ret = VKSCR(AcquireNextImageKHR)(screen->dev, cdt->swapchain->swapchain, timeout, acquire, VK_NULL_HANDLE, &image_index);
+       simple_mtx_unlock(&cdt->swapchain->lock);
+       if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+          if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
+             res->obj->new_dt = true;
+             continue;
+          }
+-         /* past the acquire limit an image may never come back, so retry only briefly */
+-         if ((ret == VK_NOT_READY || ret == VK_TIMEOUT) && infinite && timeout < 1000000) {
+-            timeout += 4000;
+-            continue;
++         if ((ret == VK_NOT_READY || ret == VK_TIMEOUT) && infinite) {
++            /* A front-buffer copy can hold the back image while the X11
++             * present thread returns the previous front. With two images
++             * outside the application, one can be released independently
++             * of this context. Use finite waits past the WSI acquire limit
++             * and check present_error between calls. A short scheduling
++             * delay must not discard a blit or read an uninitialized copy.
++             */
++            if (cdt->type == KOPPER_X11 &&
++                zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
++                kopper_held_images(cdt->swapchain) + 1 < cdt->swapchain->num_images) {
++               timeout = 16000000;
++               continue;
++            }
++            /* With too many held images, the caller may need to present
++             * before progress is possible. Keep the original short retry.
++             */
++            if (timeout < 1000000) {
++               timeout += 4000;
++               continue;
++            }
+          }
+          VKSCR(DestroySemaphore)(screen->dev, acquire, NULL);
+          return ret;
+       }
++      res->obj->dt_idx = image_index;
+       break;
+    }
+
+@@ -734,12 +757,15 @@
+          res->base.b.width0 = ctx->swapchain_size.width;
+          res->base.b.height0 = ctx->swapchain_size.height;
+       }
+-   } else if (is_swapchain_kill(ret)) {
+-      kill_swapchain(ctx, res);
+-   }
+-   bool is_kill = is_swapchain_kill(ret);
++   } else {
++      /* Waiting past the acquire limit can time out. A retryable
++       * result has no image for the caller to draw or copy into. */
++      if (is_swapchain_kill(ret))
++         kill_swapchain(ctx, res);
++      return false;
++   }
+    zink_batch_usage_set(&cdt->swapchain->batch_uses, ctx->bs);
+-   return !is_kill;
++   return true;
+ }
+
+ VkSemaphore
+@@ -816,6 +842,10 @@
+    }
+    simple_mtx_lock(&swapchain->lock);
+    VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);
++   if (error2 < 0 || error < 0)
++      swapchain->present_error = error2 < 0 ? error2 : error;
++   else
++      swapchain->last_present = cpi->image;
+    /* under the lock, so an acquire that returns the image finds it */
+    if (cpi->info.waitSemaphoreCount)
+       swapchain->images[cpi->image].present = cpi->sem;
+@@ -823,7 +853,6 @@
+    zink_screen_debug_marker_end(screen, screen->frame_marker_emitted);
+    zink_screen_debug_marker_begin(screen, "frame");
+    simple_mtx_unlock(screen->queue_lock);
+-   swapchain->last_present = cpi->image;
+    if (cpi->indefinite_acquire)
+       p_atomic_dec(&swapchain->num_acquires);
+    if (error2 == VK_SUBOPTIMAL_KHR && cdt->swapchain == swapchain)
+@@ -986,7 +1015,7 @@
+    VkResult ret = VK_SUCCESS;
+
+    /* a front buffer created after a present shows the window's last present */
+-   if (last_dt_idx == UINT32_MAX && cdt->present_count) {
++   if (last_dt_idx >= cswap->num_images && cdt->present_count) {
+       if (cdt->async)
+          util_queue_fence_wait(&cdt->swapchain->present_fence);
+       last_dt_idx = res->obj->last_dt_idx = cswap->last_present;
+@@ -1045,11 +1074,14 @@
+          return false;
+       }
+       if (is_swapchain_kill(ret)) {
++         cdt->age_locked = false;
+          kill_swapchain(ctx, res);
+-         *readback = NULL;
+-         cdt->age_locked = false;
++         /* As in a normal acquire, the surface is now a private image. */
++         *readback = res;
+          return false;
+       }
++      if (cswap != cdt->swapchain)
++         break;
+    }
+    if (cswap != cdt->swapchain) {
+       ctx->swapchain_size = cdt->swapchain->scci.imageExtent;
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1904,7 +1904,8 @@
+
+    if (!zink_kopper_acquired(res->obj->dt, res->obj->dt_idx)) {
+       /* swapbuffers to an undefined surface: acquire and present garbage */
+-      zink_kopper_acquire(ctx, res, UINT64_MAX);
++      if (!zink_kopper_acquire(ctx, res, UINT64_MAX))
++         return;
+       zink_resource_reference(&ctx->needs_present, res);
+       /* set batch usage to submit acquire semaphore */
+       zink_batch_resource_usage_set(ctx->bs, res, true, false);
+--- a/src/gallium/drivers/zink/zink_kopper.h
++++ b/src/gallium/drivers/zink/zink_kopper.h
+@@ -59,6 +59,7 @@
+    struct kopper_swapchain *next;
+    VkSwapchainKHR swapchain;
+    simple_mtx_t lock;
++   VkResult present_error;
+
+    unsigned last_present;
+    unsigned num_images;

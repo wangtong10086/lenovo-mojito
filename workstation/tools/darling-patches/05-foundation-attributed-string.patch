@@ -1,0 +1,859 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 64c90d9..39cbf38 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -443,7 +443,7 @@ endif (TARGET_ARM64)
+ # (-dylib_file) must be applied to that link.
+ #
+ # Without a Swift toolchain there is no overlay to re-export, so Foundation is built without the re-export.
+-if (SWIFT_TOOLCHAIN_FOUND AND BUILD_TARGET_64BIT)
++if ((SWIFT_TOOLCHAIN_FOUND OR DARLING_REEXPORT_SWIFT_OVERLAYS) AND BUILD_TARGET_64BIT)
+ 	set(DYLIB_INSTALL_NAME "/usr/lib/swift/libswiftFoundation.dylib")
+ 	set(DARLING_LIB_64BIT_ONLY TRUE)
+ 	add_darling_library(swiftFoundation_placeholder SHARED swift_overlay_placeholder.c)
+@@ -458,7 +458,7 @@ if (SWIFT_TOOLCHAIN_FOUND AND BUILD_TARGET_64BIT)
+ 		reexport(Foundation_${arch} swiftFoundation_placeholder
+ 			"${CMAKE_CURRENT_BINARY_DIR}/libswiftFoundation_placeholder.dylib")
+ 	endforeach ()
+-elseif (NOT SWIFT_TOOLCHAIN_FOUND)
++elseif (NOT SWIFT_TOOLCHAIN_FOUND AND NOT DARLING_REEXPORT_SWIFT_OVERLAYS)
+ 	message(STATUS "Foundation: no Swift toolchain, so no Swift overlay to re-export")
+ endif ()
+ 
+diff --git a/src/NSAttributedString.m b/src/NSAttributedString.m
+index 2276146..878b990 100644
+--- a/src/NSAttributedString.m
++++ b/src/NSAttributedString.m
+@@ -1050,8 +1050,11 @@ static __NSPlaceholderAttributedString *mutablePlaceholder = nil;
+ 
+ - (id)initWithString:(NSString *)str attributes:(NSDictionary *)attrs
+ {
++    if (str == nil)
++        str = @"";
+     CFAttributedStringRef string = CFAttributedStringCreate(kCFAllocatorDefault, (CFStringRef)str, (CFDictionaryRef)attrs);
+-    _CFAttributedStringSetMutable(string, self == mutablePlaceholder);
++    if (string != NULL)
++        _CFAttributedStringSetMutable(string, self == mutablePlaceholder);
+     return (id)string;
+ }
+ 
+diff --git a/src/NSKeyValueObserving.m b/src/NSKeyValueObserving.m
+index 208e13e..cdc7854 100644
+--- a/src/NSKeyValueObserving.m
++++ b/src/NSKeyValueObserving.m
+@@ -674,33 +674,43 @@ static void NSKeyValueRaiseUnregistered(NSObject *receiver, NSObject *observer,
+     {
+         NSKeyValueRaiseUnregistered(self, observer, property.keyPath, @"any");
+     }
+-    if (observance == nil)
++    @try
+     {
+-        for (NSKeyValueObservance *ob in observationInfo.observances)
++        if (observance == nil)
+         {
+-            if ([ob.property isEqual:property] && [ob.observer isEqual:observer])
++            for (NSKeyValueObservance *ob in observationInfo.observances)
+             {
+-                observance = ob;
+-                break; // yeah, this really looks like we should just push it back into public removeObserver methods.
+-                // maybe centralize the class reset to some other function. Leaving it like this until we can determine
+-                // extent of changes required by implementing a more efficient caching/sharing strategy.
++                if ([ob.property isEqual:property] && [ob.observer isEqual:observer])
++                {
++                    observance = ob;
++                    break;
++                }
+             }
+         }
+-    }
+-    [observationInfo removeObservance:observance];
+-    [property object:self didRemoveObservance:observance recurse:YES];
+-    // release to match original allocation of NSKeyValueObservance object
+-    [observance release];
+-    if ([observationInfo observances].count == 0)
+-    {
+-        if (object_getClass(self) != containerClass.originalClass)
++        [observationInfo removeObservance:observance];
++        @try
++        {
++            [property object:self didRemoveObservance:observance recurse:YES];
++        }
++        @finally
++        {
++            // Balance the original allocation in -addObserver:forProperty:.
++            [observance release];
++        }
++        // A manual notifier may never have changed class. Recursive
++        // removal may also have replaced this object's storage already.
++        if ([observationInfo observances].count == 0 && [self observationInfo] == observationInfo)
+         {
+             _NSKeyValueStoreObservationInfo(self, nil);
+-            [observationInfo release];
+-            object_setClass(self, containerClass.originalClass);
++            if (object_getClass(self) != containerClass.originalClass)
++                object_setClass(self, containerClass.originalClass);
+         }
+     }
+-
++    @finally
++    {
++        // The lookup retains on every removal, including non-final ones.
++        [observationInfo release];
++    }
+ }
+ 
+ - (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)keyPath context:(void *)context
+diff --git a/src/NSNotificationCenter.m b/src/NSNotificationCenter.m
+index b4bd32c..5bda0ec 100644
+--- a/src/NSNotificationCenter.m
++++ b/src/NSNotificationCenter.m
+@@ -8,6 +8,7 @@
+ #import <Foundation/NSNotification.h>
+ #include "CFOnce.h"
+ #import <Foundation/NSArray.h>
++#import <Foundation/NSIndexSet.h>
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSOperation.h>
+ #import "NSNotificationInternal.h"
+@@ -43,14 +44,20 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+ @interface _NSNotificationObserver : NSObject
+ {
+ 	id _observer;
++@public
+ 	const void *_observerIdentity;
++@protected
+ 	BOOL _observerIsUnsafe;
+ 	BOOL _removed;
+ 	SEL _selector;
++@public
+ 	NSString* _name;
+ 	id _object;
++@protected
+ 	NSOperationQueue* _queue;
+ 	_NSNotificationBlock _block;
++@package
++	NSUInteger _nameHash;
+ }
+ 
+ @property (nonatomic, readonly) SEL selector;
+@@ -60,7 +67,6 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+ @property (nonatomic, readonly) _NSNotificationBlock block;
+ 
+ - (id)initWithObserver:(id)observer selector:(SEL)selector name:(NSString *)name object:(id)object queue:(NSOperationQueue *)queue block:(_NSNotificationBlock)block;
+-- (BOOL)matchesObserver:(id)observer;
+ - (void)markRemoved;
+ @end
+ 
+@@ -91,6 +97,7 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+             _observer = observer;
+         _selector = selector;
+         _name = [name copy];
++        _nameHash = [_name hash];
+         _object = object;
+         _queue = [queue retain];
+ #if __BLOCKS__
+@@ -100,12 +107,6 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+     return self;
+ }
+ 
+-// By identity: the weak reference already reads nil while an observer removes itself from its -dealloc.
+-- (BOOL)matchesObserver:(id)observer
+-{
+-    return _observerIdentity == observer;
+-}
+-
+ // Set when a remove path drops the observer. For programs linked against a recent SDK a delivery that was queued before that
+ // (a block observer with an operation queue, posted from several threads at once) is not run afterwards, so an observer that
+ // removes itself in its block (the one-shot pattern) runs once on a serial queue however many posts were waiting for the first
+@@ -218,23 +219,42 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+ {
+     NSString *name = [notification name];
+     id object = [notification object];
+-    
+-    pthread_mutex_lock(&_observersLock);
+-    NSArray *observers = [_observers copy];
+-    pthread_mutex_unlock(&_observersLock);
+-
+-    for (_NSNotificationObserver *observer in observers)
++    NSUInteger hash = [name hash];
++    NSMutableArray *observers = nil;
++    // A center may have thousands of unrelated observers. Snapshot only
++    // possible matches, preserving registration order and duplicates. The
++    // registration fields used here are immutable. Keep string equality
++    // (including hash collisions) and all deliveries outside the lock.
++    @try
+     {
+-        if (name == nil || observer.name == nil || [observer.name isEqualToString:name])
++        pthread_mutex_lock(&_observersLock);
++        @try
+         {
+-            id obj = observer.object;
+-            if (object == nil || obj == nil || object == obj)
++            for (_NSNotificationObserver *entry in _observers)
+             {
+-                [observer postNotification:notification];
++                if (name && entry->_name && entry->_nameHash != hash)
++                    continue;
++                if (object && entry->_object && entry->_object != object)
++                    continue;
++                if (observers == nil)
++                    observers = [[NSMutableArray alloc] init];
++                [observers addObject:entry];
+             }
+         }
++        @finally
++        {
++            pthread_mutex_unlock(&_observersLock);
++        }
++        for (_NSNotificationObserver *entry in observers)
++        {
++            if (!name || !entry->_name || [entry->_name isEqualToString:name])
++                [entry postNotification:notification];
++        }
++    }
++    @finally
++    {
++        [observers release];
+     }
+-    [observers release];
+ }
+ 
+ - (void)postNotificationName:(NSString *)aName object:(id)anObject
+@@ -249,62 +269,56 @@ static BOOL _NSNotificationDeliveryRunsAfterRemoval(void)
+     [notif recycle];
+ }
+ 
+-- (void)removeObserver:(id)observer
++// During view teardown most registrations belong to unrelated objects.
++// Compare immutable identities before doing any Objective-C work. A weak
++// reference can already read nil when an observer removes itself in dealloc.
++// Active delivery snapshots keep their references. Drop our last references
++// outside the lock so that a released block can safely use this center.
++static void removeMatchingObservers(NSMutableArray *entries, pthread_mutex_t *lock,
++                                    id observer, BOOL filtered, NSString *name, id object)
+ {
+-    pthread_mutex_lock(&_observersLock);
+-#if __BLOCKS__
+-    NSIndexSet *indicies = [_observers indexesOfObjectsPassingTest:^BOOL(_NSNotificationObserver *notifObserver, NSUInteger idx, BOOL *stop) {
+-        // observer may be a user controlled object, or an instance of _NSNotificationObserver if the block version of 
+-        // addObserverForName was used
+-        return notifObserver == observer || [notifObserver matchesObserver:observer];
+-    }];
+-    [[_observers objectsAtIndexes:indicies] makeObjectsPerformSelector:@selector(markRemoved)];
+-    [_observers removeObjectsAtIndexes:indicies];
+-#else
+-    for (NSUInteger idx = [_observers count]; idx > 0; idx--)
++    NSMutableArray *removed = nil;
++    NSMutableIndexSet *indexes = nil;
++    pthread_mutex_lock(lock);
++    @try
+     {
+-        _NSNotificationObserver *notifObserver = [_observers objectAtIndex:idx - 1];
+-        if (notifObserver == observer || [notifObserver matchesObserver:observer])
++        NSUInteger index = 0;
++        for (_NSNotificationObserver *entry in entries)
+         {
+-            [notifObserver markRemoved];
+-            [_observers removeObjectAtIndex:idx - 1];
++            NSUInteger current = index++;
++            if (entry->_observerIdentity != observer && (filtered || entry != observer))
++                continue;
++            if (filtered && ((object && entry->_object != object) || ![entry->_name isEqualToString:name]))
++                continue;
++            if (!removed)
++            {
++                removed = [[NSMutableArray alloc] init];
++                indexes = [[NSMutableIndexSet alloc] init];
++            }
++            [removed addObject:entry];
++            [indexes addIndex:current];
+         }
++        for (_NSNotificationObserver *entry in removed)
++            [entry markRemoved];
++        if (removed)
++            [entries removeObjectsAtIndexes:indexes];
+     }
+-#endif
+-    pthread_mutex_unlock(&_observersLock);
++    @finally
++    {
++        pthread_mutex_unlock(lock);
++        [indexes release];
++        [removed release];
++    }
++}
++
++- (void)removeObserver:(id)observer
++{
++    removeMatchingObservers(_observers, &_observersLock, observer, NO, nil, nil);
+ }
+ 
+ - (void)removeObserver:(id)observer name:(NSString *)aName object:(id)anObject
+ {
+-    pthread_mutex_lock(&_observersLock);
+-#if __BLOCKS__
+-    NSIndexSet *indicies = [_observers indexesOfObjectsPassingTest:^BOOL(_NSNotificationObserver *notifObserver, NSUInteger idx, BOOL *stop) {
+-        BOOL matchesObject = YES;
+-        if (anObject != nil)
+-        {
+-            matchesObject = notifObserver.object == anObject;
+-        }
+-        return [notifObserver matchesObserver:observer] && matchesObject && [notifObserver.name isEqualToString:aName];
+-    }];
+-    [[_observers objectsAtIndexes:indicies] makeObjectsPerformSelector:@selector(markRemoved)];
+-    [_observers removeObjectsAtIndexes:indicies];
+-#else
+-    for (NSUInteger idx = [_observers count]; idx > 0; idx--)
+-    {
+-        _NSNotificationObserver *notifObserver = [_observers objectAtIndex:idx - 1];
+-        BOOL matchesObject = YES;
+-        if (anObject != nil)
+-        {
+-            matchesObject = notifObserver.object == anObject;
+-        }
+-        if ([notifObserver matchesObserver:observer] && matchesObject && [notifObserver.name isEqualToString:aName])
+-        {
+-            [notifObserver markRemoved];
+-            [_observers removeObjectAtIndex:idx - 1];
+-        }
+-    }
+-#endif
+-    pthread_mutex_unlock(&_observersLock);
++    removeMatchingObservers(_observers, &_observersLock, observer, YES, aName, anObject);
+ }
+ 
+ #if __BLOCKS__
+diff --git a/src/NSScanner.m b/src/NSScanner.m
+index 1d1f18c..4120d79 100644
+--- a/src/NSScanner.m
++++ b/src/NSScanner.m
+@@ -844,6 +844,145 @@ static inline NSUInteger skipSkipSet(NSScanner *self, NSString *s)
+ 
+ @implementation NSConcreteScanner
+ 
++// Skip a short ASCII prefix without building an inverted character set.
++// Use the full string search for non-ASCII input and long whitespace.
++static inline NSUInteger tokenStart(NSScanner *scanner, NSString *string, NSUInteger location,
++                                   NSUInteger length, NSCharacterSet *skip)
++{
++    if (!skip || location >= length)
++        return location;
++    NSUInteger end = location + MIN(length - location, 8);
++    for (NSUInteger i = location; i < end; ++i) {
++        unichar c = [string characterAtIndex:i];
++        if (c > 127)
++            return skipSkipSet(scanner, string);
++        if (![skip characterIsMember:c])
++            return i;
++    }
++    if (end == length)
++        return end;
++    return skipSkipSet(scanner, string);
++}
++
++- (BOOL)isAtEnd
++{
++    NSUInteger size = [scanString length];
++    return tokenStart(self, scanString, scanLocation, size, skipSet) == size;
++}
++
++// A parser often tries more than one single-character command at a
++// position. Leave non-ASCII text and potential combining sequences to
++// NSString, including a combining mark following an ASCII character.
++- (BOOL)scanString:(NSString *)string intoString:(NSString **)value
++{
++    if ([string length] != 1)
++        return [super scanString:string intoString:value];
++    NSUInteger size = [scanString length];
++    NSUInteger start = tokenStart(self, scanString, scanLocation, size, skipSet);
++    if (start >= size)
++        return NO;
++    unichar c = [scanString characterAtIndex:start], want = [string characterAtIndex:0];
++    if (c > 127 || want > 127 || (start + 1 < size && [scanString characterAtIndex:start + 1] > 127))
++        return [super scanString:string intoString:value];
++    if (c != want && (flags.caseSensitive || (c ^ want) != 32 || (c | 32) < 'a' || (c | 32) > 'z'))
++        return NO;
++    if (value)
++        *value = [scanString substringWithRange:NSMakeRange(start, 1)];
++    [self setScanLocation:start + 1];
++    return YES;
++}
++
++// Short ASCII coordinates are common in paths and drawing commands. At
++// most 15 digits fit exactly in a double before the decimal scale is
++// applied. Reproduce NSDecimal's compaction and doubleValue's divisions.
++// Subclasses, localized numbers and exponents keep the general parser.
++- (BOOL)scanDouble:(double *)value
++{
++    if (locale)
++        return [super scanDouble:value];
++    NSUInteger size = [scanString length];
++    NSUInteger start = tokenStart(self, scanString, scanLocation, size, skipSet);
++    if (start >= size)
++        return NO;
++    NSUInteger length = size - start;
++    unichar text[20];
++    NSUInteger n = MIN(length, sizeof(text) / sizeof(text[0]));
++    [scanString getCharacters:text range:NSMakeRange(start, n)];
++    BOOL negative = text[0] == '-';
++    NSUInteger i = negative || text[0] == '+';
++    unsigned digits = 0, scale = 0;
++    unsigned long long mantissa = 0;
++    BOOL point = NO;
++    for (; i < n; ++i) {
++        unichar c = text[i];
++        if (c == '.' && !point) {
++            point = YES;
++        } else if (c >= '0' && c <= '9') {
++            if (++digits > 15)
++                return [super scanDouble:value];
++            mantissa = mantissa * 10 + c - '0';
++            if (point)
++                ++scale;
++        } else if (c == 'e' || c == 'E') {
++            return [super scanDouble:value];
++        } else {
++            break;
++        }
++    }
++    if (!digits)
++        return NO;
++    if (value) {
++        while (scale && mantissa % 10 == 0) {
++            mantissa /= 10;
++            --scale;
++        }
++        double number = (double)mantissa;
++        for (unsigned place = 0; place < scale; ++place)
++            number /= 10.0;
++        *value = negative && mantissa ? -number : number;
++    }
++    [self setScanLocation:start + i];
++    return YES;
++}
++
++// Avoid materializing the complement of an entire character set to
++// consume a short separator. Fall back for Unicode or case folding.
++- (BOOL)scanCharactersFromSet:(NSCharacterSet *)set intoString:(NSString **)value
++{
++    if (!set)
++        return [super scanCharactersFromSet:set intoString:value];
++    NSUInteger size = [scanString length];
++    NSUInteger start = tokenStart(self, scanString, scanLocation, size, skipSet);
++    if (start >= size)
++        return NO;
++    NSUInteger length = size - start;
++    unichar text[16];
++    NSUInteger n = MIN(length, sizeof(text) / sizeof(text[0]));
++    [scanString getCharacters:text range:NSMakeRange(start, n)];
++    NSUInteger i;
++    for (i = 0; i < n; ++i) {
++        unichar c = text[i];
++        if (c > 127)
++            return [super scanCharactersFromSet:set intoString:value];
++        BOOL member = [set characterIsMember:c];
++        // A letter adjacent to a separator need not construct the inverse
++        // set either, provided changing its ASCII case cannot affect it.
++        if (!flags.caseSensitive && (c | 32) >= 'a' && (c | 32) <= 'z' &&
++            member != [set characterIsMember:(c ^ 32)])
++            return [super scanCharactersFromSet:set intoString:value];
++        if (!member)
++            break;
++    }
++    if (!i)
++        return NO;
++    if (i == n && n < length)
++        return [super scanCharactersFromSet:set intoString:value];
++    if (value)
++        *value = [scanString substringWithRange:NSMakeRange(start, i)];
++    [self setScanLocation:start + i];
++    return YES;
++}
++
+ - (void)dealloc
+ {
+     [locale release];
+diff --git a/tests/kvo-info-lifetime.m b/tests/kvo-info-lifetime.m
+new file mode 100644
+index 0000000..866e470
+--- /dev/null
++++ b/tests/kvo-info-lifetime.m
+@@ -0,0 +1,84 @@
++// Compile with manual retain/release. Unregistering an observer must
++// balance the temporary reference even when other observers remain.
++#import <Foundation/Foundation.h>
++#import <objc/runtime.h>
++#include <stdio.h>
++
++static unsigned failures;
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d %s\n", object_getClassName(item), __LINE__, #x); ++failures; } } while (0)
++
++@interface Values : NSObject
++@property int left;
++@property int right;
++@end
++@implementation Values
++@end
++
++@interface ManualValues : Values
++@end
++@implementation ManualValues
+++ (BOOL)automaticallyNotifiesObserversForKey:(NSString *)key {
++    return NO;
++}
++@end
++
++@interface StoredValues : Values {
++    void *_info;
++}
++@end
++@implementation StoredValues
++- (void *)observationInfo { return _info; }
++- (void)setObservationInfo:(void *)value { _info = value; }
++@end
++
++@interface Listener : NSObject {
++@public
++    int count;
++}
++@end
++@implementation Listener
++- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object
++                       change:(NSDictionary *)change context:(void *)context {
++    ++count;
++}
++@end
++
++static void exercise(Values *item, BOOL multiple) {
++    id info = nil;
++    Class original = object_getClass(item);
++    @autoreleasepool {
++        Listener *watcher = [Listener new];
++        [item addObserver:watcher forKeyPath:@"left" options:0 context:&item];
++        objc_initWeak(&info, (id)[item observationInfo]);
++        CHECK(info != nil);
++        if (multiple) {
++            [item addObserver:watcher forKeyPath:@"right" options:0 context:NULL];
++            [item removeObserver:watcher forKeyPath:@"left" context:&item];
++            CHECK(info != nil && [item observationInfo] == info);
++            [item willChangeValueForKey:@"right"];
++            [item didChangeValueForKey:@"right"];
++            CHECK(watcher->count == 1);
++            [item removeObserver:watcher forKeyPath:@"right"];
++        } else {
++            [item removeObserver:watcher forKeyPath:@"left"];
++        }
++        CHECK([item observationInfo] == NULL);
++        CHECK(object_getClass(item) == original);
++        [watcher release];
++    }
++    CHECK(info == nil);
++    objc_destroyWeak(&info);
++}
++
++int main(void) {
++    @autoreleasepool {
++        for (Values *item in @[[[[Values alloc] init] autorelease],
++                               [[[StoredValues alloc] init] autorelease],
++                               [[[ManualValues alloc] init] autorelease]]) {
++            exercise(item, NO);
++            exercise(item, YES);
++        }
++    }
++    printf("KVO observation lifetime failures %u\n", failures);
++    return failures != 0;
++}
+diff --git a/tests/notification-center-matching.m b/tests/notification-center-matching.m
+new file mode 100644
+index 0000000..ea5298a
+--- /dev/null
++++ b/tests/notification-center-matching.m
+@@ -0,0 +1,135 @@
++// Posts take an ordered snapshot. Registration, removal or nested posts
++// inside a callback must not invalidate the outer traversal.
++#import <Foundation/Foundation.h>
++#include <stdio.h>
++
++static int errors, deliveries, deallocated;
++static void expect(BOOL condition, const char *what) {
++    if (!condition) {
++        printf("FAIL %s\n", what);
++        ++errors;
++    }
++}
++
++@interface CollisionName : NSString {
++    NSString *_label;
++}
++- (id)initWithLabel:(NSString *)value;
++@end
++@implementation CollisionName
++- (id)initWithLabel:(NSString *)value {
++    if ((self = [super init]))
++        _label = [value copy];
++    return self;
++}
++- (NSUInteger)length { return [_label length]; }
++- (unichar)characterAtIndex:(NSUInteger)i { return [_label characterAtIndex:i]; }
++- (void)getCharacters:(unichar *)chars range:(NSRange)range { [_label getCharacters:chars range:range]; }
++- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
++- (NSUInteger)hash { return 23; }
++- (void)dealloc { [_label release]; [super dealloc]; }
++@end
++
++@interface Listener : NSObject
++- (void)deliver:(NSNotification *)note;
++@end
++@implementation Listener
++- (void)deliver:(NSNotification *)note { ++deliveries; }
++- (void)dealloc { ++deallocated; [super dealloc]; }
++@end
++
++int main(void) {
++    @autoreleasepool {
++        NSNotificationCenter *center = [[NSNotificationCenter alloc] init];
++        NSMutableString *order = [NSMutableString string];
++        NSObject *sender = [[[NSObject alloc] init] autorelease];
++        NSObject *other = [[[NSObject alloc] init] autorelease];
++        CollisionName *name = [[[CollisionName alloc] initWithLabel:@"one"] autorelease];
++        CollisionName *equal = [[[CollisionName alloc] initWithLabel:@"one"] autorelease];
++        CollisionName *different = [[[CollisionName alloc] initWithLabel:@"two"] autorelease];
++        [center addObserverForName:nil object:sender queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"a"];
++        }];
++        [center addObserverForName:different object:nil queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"!"];
++        }];
++        [center addObserverForName:name object:other queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"x"];
++        }];
++        for (int i = 0; i < 2; i++)
++            [center addObserverForName:name object:sender queue:nil usingBlock:^(NSNotification *n) {
++                [order appendString:@"b"];
++            }];
++        [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"c"];
++        }];
++        [center postNotificationName:equal object:sender];
++        expect([order isEqualToString:@"abbc"], "hash collision, duplicates and order");
++        [order setString:@""];
++        [center postNotificationName:equal object:other];
++        expect([order isEqualToString:@"xc"], "sender identity");
++        [order setString:@""];
++        [center postNotificationName:different object:sender];
++        expect([order isEqualToString:@"a!"], "wildcard name");
++        [center release];
++
++        center = [[NSNotificationCenter alloc] init];
++        [order setString:@""];
++        __block NSNotificationCenter *source = center;
++        __block id token;
++        token = [center addObserverForName:@"again" object:nil queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"1"];
++            [source removeObserver:token];
++            [source addObserverForName:@"again" object:nil queue:nil usingBlock:^(NSNotification *nested) {
++                [order appendString:@"3"];
++            }];
++            [source postNotificationName:@"again" object:nil];
++        }];
++        [center addObserverForName:@"again" object:nil queue:nil usingBlock:^(NSNotification *n) {
++            [order appendString:@"2"];
++        }];
++        [center postNotificationName:@"again" object:nil];
++        expect([order isEqualToString:@"1232"], "reentrant add and remove");
++        Listener *weak = [[Listener alloc] init];
++        [center addObserver:weak selector:@selector(deliver:) name:@"weak" object:nil];
++        [weak release];
++        [center postNotificationName:@"weak" object:nil];
++        expect(deliveries == 0, "weak observer lifetime");
++        Listener *held = [[Listener alloc] init];
++        int before = deallocated;
++        id observer = [center addObserverForName:@"hold" object:nil queue:nil usingBlock:^(NSNotification *n) {
++            [held deliver:n];
++        }];
++        [held release];
++        expect(deallocated == before, "block holds its captured object");
++        [center removeObserver:observer];
++        expect(deallocated == before + 1, "removed block released outside a post");
++        [center release];
++
++        center = [[NSNotificationCenter alloc] init];
++        Listener *member = [[[Listener alloc] init] autorelease];
++        Listener *unrelated = [[[Listener alloc] init] autorelease];
++        for (int i = 0; i < 80; ++i) {
++            [center addObserver:member selector:@selector(deliver:) name:name object:sender];
++            [center addObserver:unrelated selector:@selector(deliver:) name:name object:sender];
++        }
++        [center addObserver:member selector:@selector(deliver:) name:different object:sender];
++        [center addObserver:member selector:@selector(deliver:) name:name object:other];
++        [center removeObserver:member name:equal object:sender];
++        [center postNotificationName:name object:sender];
++        expect(deliveries == 80, "non-contiguous duplicates removed across enumeration batches");
++        [center postNotificationName:different object:sender];
++        [center postNotificationName:name object:other];
++        expect(deliveries == 82, "other names and senders survive filtered removal");
++        [center removeObserver:member];
++        [center removeObserver:member];
++        [center removeObserver:unrelated];
++        [center postNotificationName:name object:sender];
++        [center postNotificationName:different object:sender];
++        [center postNotificationName:name object:other];
++        expect(deliveries == 82, "repeated removal and removing the remaining duplicates");
++        [center release];
++        printf("%s notification matching\n", errors ? "FAIL" : "PASS");
++    }
++    return errors != 0;
++}
+diff --git a/tests/notification-center-weak-observers-host.m b/tests/notification-center-weak-observers-host.m
+index 4a1288b..b571c97 100644
+--- a/tests/notification-center-weak-observers-host.m
++++ b/tests/notification-center-weak-observers-host.m
+@@ -5,14 +5,18 @@
+  * objc_storeWeak aborts. Apple: since macOS 10.11 an observer need not unregister before it is deallocated, so the
+  * center must never message a deallocated one. Deallocated objects are not freed; messages to them are counted. */
+ #include <objc/runtime.h>
++#include <objc/message.h>
++#include <stdint.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ typedef unsigned long NSUInteger;
+-typedef long dispatch_once_t;
+-static void dispatch_once(dispatch_once_t *once, void (^block)(void)) { if (!*once) { *once = 1; block(); } }
++typedef long __CFOnceToken;
++#define CF_ONCE_BEGIN(once) if (!(once)) { (once) = 1;
++#define CF_ONCE_END(once) }
++uint32_t dyld_get_program_sdk_version(void) { return 0x000b0000; }
+ void *_Block_copy(const void *block);
+ #define Block_copy(b) ((__typeof__(b))_Block_copy((const void *)(b)))
+ 
+@@ -121,11 +125,13 @@ BOOL _objc_rootIsDeallocating(id obj) { return isDeallocating(obj); }
+ #define objc_loadWeakRetained mock_loadWeakRetained
+ 
+ @interface NSString : NSObject
++- (NSUInteger)hash;
+ - (BOOL)isEqualToString:(NSString *)other;
+ @end
+ @interface NSConstantString : NSString { @public const char *_chars; unsigned int _length; } @end
+ @implementation NSConstantString @end
+ @implementation NSString
++- (NSUInteger)hash { return 1; } // Exercise equality checks even for colliding names.
+ - (BOOL)isEqualToString:(NSString *)other
+ {
+     return other != nil && strcmp(((NSConstantString *)self)->_chars, ((NSConstantString *)other)->_chars) == 0;
+@@ -135,6 +141,12 @@ BOOL _objc_rootIsDeallocating(id obj) { return isDeallocating(obj); }
+ typedef struct { unsigned long state; id *itemsPtr; unsigned long *mutationsPtr; unsigned long extra[5]; } NSFastEnumerationState;
+ @interface NSIndexSet : NSObject { @public unsigned char _set[64]; } @end
+ @implementation NSIndexSet @end
++@interface NSMutableIndexSet : NSIndexSet
++- (void)addIndex:(NSUInteger)index;
++@end
++@implementation NSMutableIndexSet
++- (void)addIndex:(NSUInteger)index { _set[index] = 1; }
++@end
+ 
+ @interface NSArray : NSObject {
+ @public
+@@ -144,6 +156,8 @@ typedef struct { unsigned long state; id *itemsPtr; unsigned long *mutationsPtr;
+ }
+ - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id *)buffer count:(NSUInteger)len;
+ - (NSIndexSet *)indexesOfObjectsPassingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate;
++- (NSArray *)objectsAtIndexes:(NSIndexSet *)indexes;
++- (void)makeObjectsPerformSelector:(SEL)selector;
+ @end
+ @implementation NSArray
+ - (id)copy
+@@ -168,6 +182,18 @@ typedef struct { unsigned long state; id *itemsPtr; unsigned long *mutationsPtr;
+         set->_set[i] = predicate(_items[i], i, &stop);
+     return set;
+ }
++- (NSArray *)objectsAtIndexes:(NSIndexSet *)indexes
++{
++    NSArray *items = [[NSArray alloc] autorelease];
++    for (NSUInteger i = 0; i < _count; i++)
++        if (indexes->_set[i]) items->_items[items->_count++] = [_items[i] retain];
++    return items;
++}
++- (void)makeObjectsPerformSelector:(SEL)selector
++{
++    for (NSUInteger i = 0; i < _count; i++)
++        ((void (*)(id, SEL))objc_msg_lookup(_items[i], selector))(_items[i], selector);
++}
+ - (void)dealloc
+ {
+     for (NSUInteger i = 0; i < _count; i++) [_items[i] release];
+diff --git a/tests/nsscanner-coordinates.m b/tests/nsscanner-coordinates.m
+new file mode 100644
+index 0000000..478bed5
+--- /dev/null
++++ b/tests/nsscanner-coordinates.m
+@@ -0,0 +1,67 @@
++// Drawing code repeatedly scans coordinates separated by whitespace and commas.
++// Keep the decimal parser as a reference for the result and consumed length.
++#import <Foundation/Foundation.h>
++#include <stdio.h>
++#include <string.h>
++
++int main(void) {
++    @autoreleasepool {
++        int errors = 0;
++        for (NSString *text in @[@"0", @"-0", @"-0.000", @".", @"+", @"  42L", @"-123.456",
++                                 @".1.5", @"  -.0001234500", @"-2e-3", @"12.01E+1",
++                                 @"999999999999999", @"00123456789012345678", @"2.024,1"]) {
++            NSScanner *a = [NSScanner scannerWithString:text];
++            NSScanner *b = [NSScanner scannerWithString:text];
++            NSDecimal d;
++            double number = 999;
++            BOOL found = [a scanDouble:&number];
++            BOOL reference = [b scanDecimal:&d];
++            double expected = reference ? [[NSDecimalNumber decimalNumberWithDecimal:d] doubleValue] : 999;
++            if (found != reference || [a scanLocation] != [b scanLocation] ||
++                memcmp(&number, &expected, sizeof(number))) {
++                printf("FAIL coordinate %s\n", [text UTF8String]);
++                ++errors;
++            }
++        }
++        NSScanner *localized = [NSScanner scannerWithString:@"2,5"];
++        [localized setLocale:@{NSLocaleDecimalSeparator:@","}];
++        double result = 0;
++        if (![localized scanDouble:&result] || result != 2.5 || ![localized isAtEnd])
++            ++errors;
++        NSScanner *points = [NSScanner scannerWithString:@"  -5.0,  6.25L"];
++        NSString *separators = nil;
++        if (![points scanDouble:NULL] || [points scanLocation] != 6 ||
++            ![points scanCharactersFromSet:[NSCharacterSet characterSetWithCharactersInString:@" ,"]
++                               intoString:&separators] || ![separators isEqualToString:@",  "] ||
++            ![points scanDouble:&result] || result != 6.25 || [points scanLocation] != 13)
++            ++errors;
++        NSScanner *letters = [NSScanner scannerWithString:@"中国12345678901234567890."];
++        if (![letters scanCharactersFromSet:[NSCharacterSet letterCharacterSet] intoString:NULL] ||
++            ![letters scanCharactersFromSet:[NSCharacterSet decimalDigitCharacterSet] intoString:NULL] ||
++            [letters scanLocation] != 22)
++            ++errors;
++        NSScanner *path = [NSScanner scannerWithString:@"  ,Zm-2.0"];
++        NSCharacterSet *commands = [NSCharacterSet characterSetWithCharactersInString:@"MmZz"];
++        if (![path scanCharactersFromSet:[NSCharacterSet characterSetWithCharactersInString:@" ,"]
++                             intoString:NULL] || [path scanLocation] != 3 ||
++            ![path scanCharactersFromSet:commands intoString:&separators] ||
++            ![separators isEqualToString:@"Zm"] || [path scanLocation] != 5 ||
++            ![path scanDouble:&result] || result != -2.0 || ![path isAtEnd])
++            ++errors;
++        NSScanner *single = [NSScanner scannerWithString:@"   m@ L\t\t"];
++        NSString *token = nil;
++        if ([single scanString:@"x" intoString:&token] || token || [single scanLocation] ||
++            ![single scanString:@"M" intoString:&token] || ![token isEqualToString:@"m"] ||
++            [single scanString:@"`" intoString:NULL] || ![single scanString:@"@" intoString:NULL])
++            ++errors;
++        [single setCaseSensitive:YES];
++        if ([single scanString:@"l" intoString:NULL] || [single scanLocation] != 5 ||
++            ![single scanString:@"L" intoString:NULL] || ![single isAtEnd] || [single scanLocation] != 7)
++            ++errors;
++        NSScanner *longSpace = [NSScanner scannerWithString:@"          \u3000中"];
++        if (![longSpace scanString:@"中" intoString:&token] || ![longSpace isAtEnd])
++            ++errors;
++        printf("%s coordinates and character sets\n", errors ? "FAIL" : "PASS");
++        return errors != 0;
++    }
++}

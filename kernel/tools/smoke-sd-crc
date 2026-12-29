@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build a synthetic MMC host outside the ROM and boot only the virt machine.
+set -euo pipefail
+mode=${1:---candidate}
+case "$mode" in
+    --control|--previous|--two-restarts|--fallback|--candidate) ;;
+    *) echo "usage: $0 [--control|--previous|--two-restarts|--fallback|--candidate]" >&2; exit 2;;
+esac
+tools=$(cd "$(dirname "$0")" && pwd)
+android=$(cd "$tools/../../../.." && pwd)
+work=${GKI_WORK:-$android/out/mojito-chrome}
+qemu=${QEMU_ARM64:-qemu-system-aarch64}
+export PATH="$work/prebuilt-clang/clang-r510928/bin:$PATH"
+export ARCH=arm64 LLVM=1 LLVM_IAS=1 LC_ALL=C
+out=$work/pid
+lab=$work/sd-lab-info
+mkdir -p "$lab"
+cp "$tools"/test-sd/{sd-lab.c,init.c,Makefile} "$lab/"
+release=$(cat "$out/include/config/kernel.release")
+make -C "$work/common" O="$out" M="$lab" KERNELRELEASE="$release" \
+     PAHOLE="$android/prebuilts/kernel-build-tools/linux-x86/bin/pahole" modules
+cd "$lab"
+clang --target=aarch64-unknown-linux-musl \
+      --sysroot="$android/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl" \
+      -rtlib=compiler-rt -unwindlib=none -fuse-ld=lld -static -O2 -Wall -Wextra \
+      -Werror init.c -o init
+cat >ramdisk.list <<EOF
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+file /init init 0755 0 0
+file /sd-lab.ko sd-lab.ko 0644 0 0
+EOF
+"$out/usr/gen_init_cpio" ramdisk.list >initrd
+timeout 85 "$qemu" -nodefaults -no-reboot -display none -serial stdio \
+        -nic none -monitor none -machine virt,gic-version=3 -cpu max -smp 2 \
+        -m 2048 -kernel "$out/arch/arm64/boot/Image" -initrd initrd \
+        -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=1' </dev/null \
+        | tr -d '\r' >boot.log
+grep -E 'SD_LAB|Linux version' boot.log
+grep -Fxq SD_LAB_COMPLETE boot.log
+python3 -IB - "$release" "$mode" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+release, mode = sys.argv[1:]
+text = Path("boot.log").read_text()
+if f"Linux version {release} " not in text or re.search(
+        r"WARNING:|BUG:|Oops:|Call trace:|Kernel panic|SD_LAB unexpected", text):
+    raise SystemExit("Incorrect guest, warning or unexpected command")
+if text.count("SD_LAB_PROBES") != 1:
+    raise SystemExit("No separate output tuning probes")
+text, extra = text.split("SD_LAB_PROBES")
+case_re = re.compile(r"SD_LAB case=(\d+) reads=(\d+) powerups=(\d+) tune=(\d+) "
+                     r"attached=(\d+) sdr104=(\d+) writes=(\d+) bad=(\d+)")
+results = case_re.findall(text)
+control = mode == "--control"
+new = mode in ("--two-restarts", "--fallback", "--candidate")
+fallback = mode in ("--fallback", "--candidate")
+recover = mode == "--candidate"
+revision = {"--control": 6, "--previous": 7, "--two-restarts": 8,
+            "--fallback": 9, "--candidate": 10}[mode]
+if not release.endswith(f"-mojito{revision}-4k"):
+    raise SystemExit("Selected comparison does not match the running kernel")
+
+expected = []
+for i in range(12):
+    attempts = 1 if control else {1: 2, 2: 3, 3: 3, 11: 2}.get(i, 1)
+    attached = int(i in (0, 10) or (not control and i in (1, 2)))
+    expected.append((i, 0 if i == 10 else attempts, attempts,
+                     0 if i == 8 else attempts, attached, attached, 0, 0))
+
+# A failed runtime resume can leave the timing field set to SDR104.
+# Verify each returned error independently of clock, attachment and CID.
+detail_re = re.compile(r"SD_LAB detail=(\d+) cids=(\d+) selects=(\d+) sdr104=(\d+) "
+                       r"sdr50=(\d+) wakes=(\d+) timing=(\d+) pm=(-?\d+)")
+details = detail_re.findall(text)
+old_rows = {i: (0, 1, 1, 1, 0, 0, 0, 0) for i in range(12, 23)}
+for i in range(23, 33):
+    n = 3 if i == 30 else 2
+    old_rows[i] = (1, n, n, n, 0, n - 1, 6, 1)
+rows = dict(old_rows)
+if new:
+    # reads, CID requests (=power-ups), selects, SDR104 and SDR50 tuning
+    # calls, PM resumes, final timing, retained card
+    rows.update({
+        12: (1, 2, 2, 2, 0, 0, 6, 1),  # restart once
+        13: (1, 2, 2, 1, 1, 0, 5, 1),  # init_card restores full caps
+        14: (1, 3, 3, 2, 1, 0, 5, 1),  # restart, then reduce
+        15: (1, 2, 2, 1, 0, 0, 2, 1),  # all UHS modes dropped
+        16: (0, 3, 3, 3, 0, 0, 0, 0),  # bounded permanent failure
+        22: (2, 3, 3, 1, 2, 0, 5, 1),  # downgrade then CMD48 CRC
+        24: (1, 3, 3, 3, 0, 1, 6, 1),
+        25: (1, 3, 3, 2, 1, 1, 5, 1),
+        26: (1, 3, 3, 2, 0, 1, 2, 1),
+        27: (1, 3, 2, 2, 0, 1, 0, 1),  # different CID, no third select
+        29: (1, 4, 4, 4, 0, 1, 6, 1),
+        31: (1, 3, 3, 2, 0, 1, 0, 1),  # no high-speed capability
+        30: (1, 4, 4, 3, 1, 2, 6, 1),  # next clean wake restores SDR104
+    })
+# A third request may terminate UHS. Verify that no card or unsupported
+# speed can cause another UHS retry, even on a power-up restoring caps.
+resume_ramp = {37, 38, 39, 40, 41, 42, 45, 46, 48}
+for i in range(33, 51):
+    if i not in resume_ramp:
+        n = 3 if new else 1
+        rows[i] = (0, n, n, 2 if new else 1, int(new), 0, 0, 0)
+    else:
+        n = 4 if new else 2
+        rows[i] = (1, n, n, 3 if new else 2, int(new), 1, 5 if new else 6, 1)
+rows[36] = ((1, 1, 1, 1, 0, 0, 0, 0) if control else
+            (1, 4, 4, 3, 1, 0, 0, 0) if new else (1, 2, 2, 2, 0, 0, 0, 0))
+rows[41] = (1, 5, 5, 3, 1, 2, 2, 1) if new else (1, 3, 3, 3, 0, 2, 6, 1)
+if fallback:
+    for i in [33, 34]:
+        rows[i] = (1, 4, 4, 2, 1, 0, 2, 1)
+    rows[36] = (2, 5, 5, 3, 1, 0, 2, 1)
+    for i in [37, 38]:
+        rows[i] = (1, 5, 5, 3, 1, 1, 2, 1)
+    rows[40] = (1, 5, 4, 3, 1, 1, 0, 1)
+    rows[41] = (1, 6, 6, 4, 1, 2, 6, 1)
+    rows[42] = (1, 5, 5, 3, 1, 1, 0, 1)
+    rows[49] = (1, 4, 4, 2, 1, 0, 0, 1)
+    rows[50] = (1, 4, 4, 2, 1, 0, 0, 0)  # final CMD48 timeout
+# First accepted general-info transfer after a positive restart. A command
+# failure or a later extension must never get the timeout recovery.
+for i in range(51, 64):
+    rows[i] = (0, 1, 1, 1, 0, 0, 0, 0)
+if new:
+    for i in range(51, 64):
+        rows[i] = (1, 2, 2, 2, 0, 0, 0, 0)
+    rows[57] = (2, 2, 2, 2, 0, 0, 0, 0)  # later extension only
+    rows[59] = (2, 3, 3, 3, 0, 0, 0, 0)  # CRC then timeout
+    rows[60] = (1, 2, 2, 1, 1, 0, 0, 0)
+if recover:
+    rows[51] = (2, 3, 3, 3, 0, 0, 6, 1)
+    rows[52] = (2, 3, 3, 3, 0, 0, 0, 0)  # persistent timeout
+    rows[55] = (1, 3, 2, 2, 0, 0, 0, 0)  # changed CID before select
+    rows[58] = (2, 3, 3, 3, 0, 0, 0, 0)  # timeout then CRC
+    rows[60] = (2, 3, 3, 1, 2, 0, 5, 1)  # reduced mode retained
+    rows[63] = (2, 4, 4, 4, 0, 0, 6, 1)  # one more host restart
+expected_details = []
+for i, (reads, cids, selects, fast, slow, wakes, timing, present) in rows.items():
+    expected.append((i, reads, cids, fast + slow, present, int(timing == 6), 0, 0))
+    expected_details.append((i, cids, selects, fast, slow, wakes, timing, 0))
+for name, data, wanted in (("results", results, expected),
+                           ("details", details, expected_details)):
+    got = [tuple(map(int, row)) for row in data]
+    if len(got) != len(wanted):
+        raise SystemExit(f"Missing or extra {name} rows")
+    for actual, target in zip(got, wanted):
+        if actual != target:
+            raise SystemExit(f"SD {name}: got {actual}, expected {target}")
+
+marks = list(re.finditer(r"SD_LAB case=(\d+) ", text))
+restarts = {12: 1, 13: 1, 14: 2, 15: 1, 16: 2, 22: 1,
+            24: 1, 25: 1, 26: 1, 27: 1, 29: 2, 30: 1, 31: 1}
+failures = {27: -2, 28: 1, 29: 1} if new else dict.fromkeys(range(24, 32), 1)
+failures[32] = -5
+failures.update(dict.fromkeys(resume_ramp, 1))
+if new:
+    failures[45] = -5
+    restarts.update(dict.fromkeys(range(33, 51), 2))
+down = set()
+if fallback:
+    down = {15, 26, 31, 33, 34, 36, 37, 38, 40, 41, 42, 49, 50}
+    for i in (15, 26, 31):
+        restarts[i] = 0
+    for i in (37, 38, 41, 42):
+        del failures[i]
+    failures[40] = -2
+restarts.update(dict.fromkeys(range(51, 64), 1))
+if recover:
+    restarts[63] = 2
+timeout_cases = {51, 52, 55, 58, 60, 63} if recover else set()
+notice = "SD general info data timeout after tuning restart, retrying init (1/1)"
+for i, marker in enumerate(marks):
+    part = text[marks[i-1].end() if i else 0:marker.start()]
+    if part.count(notice) != int(i in timeout_cases):
+        raise SystemExit(f"Case {i}: wrong CMD48 data timeout recovery")
+    if i >= 51 and part.count("SD extension CRC, retrying init") != int(i == 59 and new):
+        raise SystemExit(f"Case {i}: wrong CRC retry after tuning")
+    if i == 57 and new and "error -110 reading PM func of ext reg" not in part:
+        raise SystemExit("Expected failure of the specific extension read")
+    if i >= 51 and new:
+        init_error = re.findall(r"error (-?\d+) whilst initialising SD card", part)
+        code = {58: -84, 55: -2}.get(i, -110) if recover else -110
+        if i == 61:
+            code = -5
+        wanted = [] if recover and i in (51, 60, 63) else [str(code)]
+        if init_error != wanted:
+            raise SystemExit(f"Case {i}: got init error {init_error}, expected {wanted}")
+    err = re.findall(r"error (-?\d+) doing runtime resume", part)
+    if err != ([str(failures[i])] if i in failures else []):
+        raise SystemExit(f"Case {i}: unexpected resume error {err}")
+    if part.count("SD tuning fallback to non-UHS") != int(i in down):
+        raise SystemExit(f"Case {i}: wrong terminal mode transition")
+    retries = re.findall(r"SD tuning restart \((\d)/2\)", part)
+    count = restarts.get(i, 0) if new else 0
+    if retries != list(map(str, range(1, count + 1))):
+        raise SystemExit(f"Case {i}: unexpected tuning retries {retries}")
+if text.count("SD extension CRC, retrying init") != (0 if control else 9 if new else 7):
+    raise SystemExit("Unexpected CMD48 retry count")
+# Repeat selected scenarios with the controller's extra no-data probe.
+# The behavior of real tuning, CID checks and CMD48 must be unchanged.
+probe_cases = [(0, 1), (0, 2), (0, 3), (0, 4), (1, 1), (9, 1), (13, 1),
+               (23, 5), (30, 1), (27, 1), (41, 1), (50, 1), (32, 1), (47, 1),
+               (51, 1), (52, 1), (55, 1), (60, 1), (57, 1), (56, 1), (63, 1)]
+probe_marks = list(re.finditer(
+    r"SD_LAB probe=(\d+) policy=(\d+) calls=(\d+) attempts=(\d+) timeouts=(\d+)", extra))
+if len(probe_marks) != len(probe_cases) or extra.count("SD_LAB case=") != len(probe_cases):
+    raise SystemExit("Missing or extra probe results")
+for n, (test, policy) in enumerate(probe_cases):
+    marker = probe_marks[n]
+    part = extra[probe_marks[n-1].end() if n else 0:marker.start()]
+    target = expected[test]
+    detail = [row for row in expected_details if row[0] == test]
+    calls = target[3]
+    if policy == 4:  # propagate the probe timeout as a negative tuning error
+        target = (0, 0, 1, 1, 0, 0, 0, 0)
+    if policy == 5:  # five resumes, probing during wakes one, three and five
+        target = (23, 1, 6, 6, 1, 1, 0, 0)
+        detail = [(23, 6, 6, 6, 0, 5, 6, 0)]
+        calls = 3
+    attempts, expired = {2: (1, 0), 3: (3, 2)}.get(policy, (4, 4))
+    counters = (test, policy, calls, attempts*calls, expired*calls)
+    got = tuple(map(int, marker.groups()))
+    if got != counters:
+        raise SystemExit(f"Probe {n}: got {got}, expected {counters}")
+    for kind, pattern, want in (("attach", case_re, [target]), ("PM", detail_re, detail)):
+        actual = [tuple(map(int, row)) for row in pattern.findall(part)]
+        if actual != want:
+            raise SystemExit(f"Probe {n} {kind}: got {actual}, expected {want}")
+    baseline = text[marks[test-1].end() if test else 0:marks[test].start()]
+    events = (r"error -?\d+ doing runtime resume|SD tuning fallback to non-UHS|"
+              r"SD tuning restart \(\d/2\)|SD extension CRC, retrying init|"
+              r"SD general info data timeout after tuning restart|"
+              r"error -?\d+ whilst initialising SD card")
+    prior = re.findall(events, baseline)
+    if policy == 4:
+        if prior or test != 0:
+            raise SystemExit("Unexpected fatal-probe control")
+        prior = ["error -110 whilst initialising SD card"]
+    if re.findall(events, part) != prior:
+        raise SystemExit(f"Probe {n}: changed error or fallback sequence")
+print(f"{release} {mode} passed 64 synthetic SD scenarios and {len(probe_cases)} CMD5 controls")
+PY

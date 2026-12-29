@@ -1,0 +1,98 @@
+Honor GL_NICEST on drivers with fine derivatives, preserving explicit coarse operations.
+
+--- a/src/mesa/state_tracker/st_atom_shader.c
++++ b/src/mesa/state_tracker/st_atom_shader.c
+@@ -122,7 +122,10 @@
+
+    void *shader;
+
+-   if (st->shader_has_one_variant[MESA_SHADER_FRAGMENT] &&
++   bool fine = st->ctx->Hint.FragmentShaderDerivative == GL_NICEST &&
++               st->ctx->Extensions.ARB_derivative_control &&
++               fp->info.fs.needs_coarse_quad_helper_invocations;
++   if (st->shader_has_one_variant[MESA_SHADER_FRAGMENT] && !fine &&
+        !fp->ati_fs && /* ATI_fragment_shader always has multiple variants */
+        !fp->ExternalSamplersUsed && /* external samplers need variants */
+        !(!fp->shader_program && fp->ShadowSamplers)) {
+@@ -135,6 +138,7 @@
+
+       key.st = st->has_shareable_shaders ? NULL : st;
+
++      key.fine_derivatives = fine;
+       key.lower_flatshade = st->lower_flatshade &&
+                             st->ctx->Light.ShadeModel == GL_FLAT;
+
+--- a/src/mesa/state_tracker/st_program.h
++++ b/src/mesa/state_tracker/st_program.h
+@@ -261,6 +261,7 @@
+
+    /** for ARB_sample_shading */
+    GLuint persample_shading:1;
++   GLuint fine_derivatives:1;
+
+    /** needed for ATI_fragment_shader */
+    GLuint fog:2;
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -1046,6 +1046,23 @@
+    return true;
+ }
+
++/* Only specialize the generic GLSL derivative operations. Explicit
++ * dFdxCoarse/dFdyCoarse must keep their original semantics. */
++static bool
++prefer_fine_derivatives(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_ddx:
++      intr->intrinsic = nir_intrinsic_ddx_fine;
++      return true;
++   case nir_intrinsic_ddy:
++      intr->intrinsic = nir_intrinsic_ddy_fine;
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static struct st_fp_variant *
+ st_create_fp_variant(struct st_context *st,
+                      struct gl_program *fp,
+@@ -1109,6 +1126,11 @@
+       bool face_sysval = st->ctx->Const.GLSLFrontFacingIsSysVal;
+       NIR_PASS(_, state.ir.nir, nir_lower_two_sided_color, face_sysval);
+    }
++
++   if (key->fine_derivatives &&
++       nir_shader_intrinsics_pass(state.ir.nir, prefer_fine_derivatives,
++                                  nir_metadata_control_flow, NULL))
++      state.ir.nir->info.fs.needs_full_quad_helper_invocations = true;
+
+    if (key->persample_shading) {
+       nir_shader *shader = state.ir.nir;
+@@ -1305,13 +1327,14 @@
+
+       if (fp->variants != NULL) {
+          _mesa_perf_debug(st->ctx, MESA_DEBUG_SEVERITY_MEDIUM,
+-                          "Compiling fragment shader variant (%s%s%s%s%s%s%s%s%s%s%s%s%s%d)",
++                          "Compiling fragment shader variant (%s%s%s%s%s%s%s%s%s%s%s%s%s%s%d)",
+                           key->bitmap ? "bitmap," : "",
+                           key->drawpixels ? "drawpixels," : "",
+                           key->scaleAndBias ? "scale_bias," : "",
+                           key->pixelMaps ? "pixel_maps," : "",
+                           key->clamp_color ? "clamp_color," : "",
+                           key->persample_shading ? "persample_shading," : "",
++                          key->fine_derivatives ? "fine_derivatives," : "",
+                           key->fog ? "fog," : "",
+                           key->lower_two_sided_color ? "twoside," : "",
+                           key->lower_flatshade ? "flatshade," : "",
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -109,6 +109,6 @@
+       /* These set a subset of flags set by _NEW_BUFFERS, so we only have to
+        * check them when _NEW_BUFFERS isn't set.
+        */
+-      if (new_state & _NEW_FOG)
++      if (new_state & (_NEW_FOG | _NEW_HINT))
+          ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_STATE);
+    }

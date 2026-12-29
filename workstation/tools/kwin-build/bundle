@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Stage a matched private ARM64 desktop outside the default prebuilt tree."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+STOCK = "cc887fa829e1b6e193d5d53f3482dc29b38e1d97170853fa832ed29e2b6f6410"
+CORE = "libkwin.so.6"
+PROGRAMS = ("kwin_wayland_mojito", "mojito-input-mux")
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def digest(path):
+    require(path.is_file() and not path.is_symlink(), f"Expected regular file {path}")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def dynamic(path):
+    output = subprocess.check_output(["readelf", "-hW", "-d", str(path)], text=True,
+                                     env=dict(os.environ, LC_ALL="C"))
+    for field, value in (("Class", "ELF64"), ("Machine", "AArch64"), ("Type", "DYN")):
+        require(re.search(rf"^\s*{field}:\s+{value}\b", output, re.M), f"Unexpected {field} in {path}")
+    return output
+
+
+def manifest(directory):
+    core, kwin, mux = (digest(directory / name) for name in (CORE, *PROGRAMS))
+    require(core != STOCK, "The private library matches the distribution library")
+    require("Library soname: [libkwin.so.6]" in dynamic(directory / CORE), "Unexpected SONAME")
+    for name in PROGRAMS:
+        program = directory / name
+        data = program.read_bytes()
+        require(b"MojitoMotion " not in data and b"/motion28/armed" not in data,
+                "Measurement binary cannot be installed")
+        contents = data.split(b"\0")
+        for sock in ("display", "input", "wake"):
+            require(f"/run/mojito-hwc/{sock}.sock".encode() in contents,
+                    f"Missing production {sock} path in {name}")
+        info = dynamic(program)
+        if name == PROGRAMS[0]:
+            runpath = f"$ORIGIN/../lib/mojito-kwin/{core}:/usr/lib/aarch64-linux-gnu:/usr/local/lib"
+            require(f"Library runpath: [{runpath}]" in info and "Shared library: [libkwin.so.6]" in info,
+                    "The compositor and private library do not match")
+    return f"{STOCK} {core} {kwin} {mux}\n".encode()
+
+
+def verify(directory):
+    require(directory.is_dir() and not directory.is_symlink(), "Invalid bundle directory")
+    require({p.name for p in directory.iterdir()} == {"manifest", CORE, *PROGRAMS}, "Incomplete or extra files")
+    path = directory / "manifest"
+    require(path.is_file() and not path.is_symlink() and path.read_bytes() == manifest(directory),
+            "Manifest differs from the staged files")
+
+
+def prepare(prefix, build, output):
+    require(not output.exists() and not output.is_symlink(), "Use a new output directory")
+    stock = build / "stock/libkwin.so.6.3.6"
+    patched = build / "patched/libkwin.so.6.3.6"
+    core = digest(patched)
+    checks = (build / "SHA256SUMS").read_text().splitlines()
+    require(digest(stock) == STOCK and f"{STOCK}  stock/{stock.name}" in checks
+            and f"{core}  patched/{patched.name}" in checks, "Unverified KWin build")
+    staged = prefix / "lib/mojito-kwin" / core / CORE
+    require(digest(staged) == core, "Wrong staged private library")
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        stage = Path(temp) / "pair"
+        stage.mkdir()
+        for path in [staged, *(prefix / "bin" / name for name in PROGRAMS)]:
+            require(path.is_file() and not path.is_symlink(), f"Invalid staged file {path}")
+            shutil.copyfile(path, stage / path.name)
+            (stage / path.name).chmod(0o644 if path == staged else 0o755)
+        (stage / "manifest").write_bytes(manifest(stage))
+        verify(stage)
+        stage.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("paths", type=Path, nargs="+", metavar="PATH")
+    args = parser.parse_args()
+    try:
+        if args.check and len(args.paths) == 1:
+            verify(*args.paths)
+        elif not args.check and len(args.paths) == 3:
+            prepare(*args.paths)
+        else:
+            parser.error("Use STAGED_USR_LOCAL CORE_BUILD NEW_OUTPUT or --check BUNDLE")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+    print("Verified ARM64 KWin, private core and input multiplexer")

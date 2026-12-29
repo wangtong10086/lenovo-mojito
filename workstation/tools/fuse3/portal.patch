@@ -1,0 +1,50 @@
+--- a/lib/mount_util.c
++++ b/lib/mount_util.c
+@@ -64,2 +64,14 @@
+-		uid_t ruid;
+-		int err;
++		/* The kernel owns /proc mounts. They reflect the operation already.
++		 * Never request write permission on these read-only tables. */
++		if (S_ISLNK(stbuf.st_mode)) {
++			char dst[64];
++			ssize_t n = readlink(_PATH_MOUNTED, dst, sizeof(dst));
++			if (n > 0 && (size_t)n < sizeof(dst)) {
++				dst[n] = '\0';
++				if (!strcmp(dst, "../proc/self/mounts") ||
++				    !strcmp(dst, "/proc/self/mounts") ||
++				    !strcmp(dst, "../proc/mounts") ||
++				    !strcmp(dst, "/proc/mounts"))
++					return 0;
++			}
++		}
+@@ -67,10 +79,4 @@
+-		ruid = getuid();
+-		if (ruid != 0)
+-			setreuid(0, -1);
+-
+-		res = access(_PATH_MOUNTED, W_OK);
+-		err = (res == -1) ? errno : 0;
+-		if (ruid != 0)
+-			setreuid(ruid, -1);
+-
+-		if (err == EROFS)
++		/* Debian 13 on Linux supports AT_EACCESS. Check as the effective
++		 * user without changing the real uid on the fallback path. */
++		res = faccessat(AT_FDCWD, _PATH_MOUNTED, W_OK, AT_EACCESS);
++		if (res == -1 && errno == EROFS)
+--- a/util/fusermount.c
++++ b/util/fusermount.c
+@@ -1710 +1710,12 @@
+-	if (!should_auto_unmount(mnt, type)) {
++#ifndef IGNORE_MTAB
++	/* The server may already have completed its normal unmount.
++	 * Check ownership before walking the private runtime directory.
++	 * unmount_fuse_locked() will check again while holding its lock. */
++	if (getuid() != 0 && may_unmount(mnt, 1) != 0)
++		goto success_out;
++#endif
++	/* Match the user path lookup used by explicit unmount. */
++	drop_privs();
++	res = should_auto_unmount(mnt, type);
++	restore_privs();
++	if (!res) {

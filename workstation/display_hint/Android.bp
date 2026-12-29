@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+cc_binary {
+    name: "mojito-display-hint",
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    init_rc: ["mojito-display-hint.rc"],
+    srcs: ["main.c"],
+    shared_libs: [
+        "liblog",
+        "//vendor/lenovo/mojito:libqti-perfd-client",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    stl: "none",
+}

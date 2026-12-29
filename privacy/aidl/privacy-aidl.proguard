@@ -1,0 +1,5 @@
+-keep class org.mojito.privacy.IMojitoAppEnvironmentManager { *; }
+-keep class org.mojito.privacy.IMojitoAppEnvironmentManager$Stub { *; }
+-keep class org.mojito.privacy.IMojitoAppEnvironmentManager$Stub$Proxy { *; }
+-keep class org.mojito.privacy.IMojitoAppEnvironmentManager$Default { *; }
+-keep class org.mojito.privacy.MojitoPrivacyClient { *; }

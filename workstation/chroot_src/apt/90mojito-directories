@@ -1,0 +1,6 @@
+// APT 3.0 sets partial/ to _apt:root 0700 on every lock. Debian root
+// has no DAC override in the Android domain. Manage just the cache
+// directories here. Keep the normal _apt downloader and signature policy.
+Debug::SetupAPTPartialDirectory::AssumeGood "true";
+APT::Update::Pre-Invoke { "/usr/bin/python3 -I /usr/local/share/mojito/mojito-apt-dirs.py"; };
+APT::Install::Pre-Invoke { "/usr/bin/python3 -I /usr/local/share/mojito/mojito-apt-dirs.py"; };

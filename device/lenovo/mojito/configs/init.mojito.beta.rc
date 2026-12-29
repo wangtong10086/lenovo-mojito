@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Executed after /data properties have replaced the userdebug defaults and
+# before init.usb.rc applies persist.sys.usb.config on boot. Only the first
+# migration resets user toggles. Later USB requests still use AdbService.
+# In Android 17 load-bpf-programs runs between post-fs-data and zygote-start.
+# load_persist_props_action can be queued behind boot and is too late.
+on load-bpf-programs && property:persist.mojito.desktop.adb_migrated=0
+    setprop persist.sys.usb.config none
+    setprop persist.adb.tls_server.enable 0
+    setprop persist.mojito.desktop.adb_migrated 1
+
+# No legacy TCP listener. Android's user-initiated wireless pairing uses TLS.
+on load-bpf-programs
+    setprop persist.adb.tcp.port -1
+    setprop service.adb.tcp.port -1

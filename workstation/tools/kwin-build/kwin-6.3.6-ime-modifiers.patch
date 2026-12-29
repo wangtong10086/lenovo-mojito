@@ -1,0 +1,151 @@
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -46,6 +46,7 @@
+ #include "virtualdesktops.h"
+ #include "wayland/display.h"
+ #include "wayland/inputmethod_v1.h"
++#include "wayland/inputmethodkeys_p.h"
+ #include "wayland/seat.h"
+ #include "wayland/surface.h"
+ #include "wayland/tablet_v2.h"
+@@ -256,7 +257,12 @@
+             return true;
+         }
+         const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(event->timestamp);
+-        keyboardGrab->sendKey(waylandServer()->display()->nextSerial(), timestamp.count(), event->nativeScanCode, event->state);
++        auto *xkb = input()->keyboard()->xkb();
++        const auto &mods = xkb->modifierState();
++        const auto wire = keyboardGrab->pendingKeys().remember(timestamp.count(), event->nativeScanCode,
++                                                               event->state == KeyboardKeyState::Pressed,
++                                                               {mods.depressed, mods.latched, mods.locked, xkb->currentLayout()});
++        keyboardGrab->sendKey(waylandServer()->display()->nextSerial(), wire, event->nativeScanCode, event->state);
+         return true;
+     } else {
+         kwinApp()->inputMethod()->commitPendingText();
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -27,6 +27,7 @@
+ #include "touch_input.h"
+ #include "wayland/display.h"
+ #include "wayland/inputmethod_v1.h"
++#include "wayland/inputmethodkeys_p.h"
+ #include "wayland/keyboard.h"
+ #include "wayland/seat.h"
+ #include "wayland/surface.h"
+@@ -761,10 +762,41 @@
+     resetPendingPreedit();
+ }
+
+-void InputMethod::key(quint32 /*serial*/, quint32 /*time*/, quint32 keyCode, bool pressed)
++void InputMethod::key(quint32 /*serial*/, quint32 time, quint32 keyCode, bool pressed)
+ {
+-    waylandServer()->seat()->notifyKeyboardKey(keyCode,
+-                                               pressed ? KeyboardKeyState::Pressed : KeyboardKeyState::Released);
++    auto *seat = waylandServer()->seat();
++    auto *keyboard = seat->keyboard();
++    auto *grab = keyboardGrab();
++    const auto state = pressed ? KeyboardKeyState::Pressed : KeyboardKeyState::Released;
++    // Physical modifiers can advance while the key is with the IM.
++    // Temporarily correct only the focused client, leaving XKB, global
++    // shortcuts and the IM keyboard untouched.
++    if (keyboard && grab && sender() == grab->parent() && sender() == waylandServer()->inputMethod()->context()) {
++        const auto original = grab->pendingKeys().take(time, keyCode, pressed);
++        auto *focus = keyboard->focusedSurface();
++        if (original && focus && focus == seat->focusedTextInputSurface()) {
++            auto *xkb = input()->keyboard()->xkb();
++            const auto &mods = xkb->modifierState();
++            const InputMethodKeys::Modifiers live{mods.depressed, mods.latched, mods.locked, xkb->currentLayout()};
++            const auto &saved = original->mods;
++            auto *client = focus->client();
++            const bool restore = saved.group == live.group && saved != live;
++            if (restore) {
++                keyboard->sendModifiers(saved.depressed, saved.latched, saved.locked, saved.group, client);
++            }
++            // The IM filter precedes the normal seat timestamp update.
++            // Its asynchronous reply must not rewind other devices.
++            const auto previous = seat->timestamp();
++            seat->setTimestamp(std::chrono::milliseconds(original->time));
++            seat->notifyKeyboardKey(keyCode, state);
++            seat->setTimestamp(previous);
++            if (restore) {
++                keyboard->sendModifiers(live.depressed, live.latched, live.locked, live.group, client);
++            }
++            return;
++        }
++    }
++    seat->notifyKeyboardKey(keyCode, state);
+ }
+
+ void InputMethod::modifiers(quint32 serial, quint32 mods_depressed, quint32 mods_latched, quint32 mods_locked, quint32 group)
+@@ -964,6 +996,9 @@
+ {
+     auto xkb = input()->keyboard()->xkb();
+     m_keyboardGrab = keyboardGrab;
++    connect(waylandServer()->seat(), &SeatInterface::focusedKeyboardSurfaceAboutToChange, keyboardGrab, [keyboardGrab]() {
++        keyboardGrab->pendingKeys().clear();
++    });
+     keyboardGrab->sendKeymap(xkb->keymapContents());
+     forwardModifiers(Force);
+ }
+--- a/src/wayland/inputmethod_v1.cpp
++++ b/src/wayland/inputmethod_v1.cpp
+@@ -5,6 +5,7 @@
+ */
+
+ #include "inputmethod_v1.h"
++#include "inputmethodkeys_p.h"
+ #include "display.h"
+ #include "keyboard.h"
+ #include "keyboard_p.h"
+@@ -29,11 +30,14 @@
+ class InputKeyboardV1InterfacePrivate : public QtWaylandServer::wl_keyboard
+ {
+ public:
+-    InputKeyboardV1InterfacePrivate()
+-    {
+-    }
++    InputMethodKeys pendingKeys;
+ };
+
++InputMethodKeys &InputMethodGrabV1::pendingKeys()
++{
++    return d->pendingKeys;
++}
++
+ InputMethodGrabV1::InputMethodGrabV1(QObject *parent)
+     : QObject(parent)
+     , d(new InputKeyboardV1InterfacePrivate)
+@@ -46,6 +50,7 @@
+
+ void InputMethodGrabV1::sendKeymap(const QByteArray &keymap)
+ {
++    d->pendingKeys.clear();
+     RamFile keymapFile("kwin-xkb-input-method-grab-keymap", keymap.constData(), keymap.size() + 1); // include QByteArray null terminator
+
+     const auto resources = d->resourceMap();
+@@ -76,6 +81,7 @@
+
+ void InputMethodGrabV1::sendModifiers(quint32 serial, quint32 depressed, quint32 latched, quint32 locked, quint32 group)
+ {
++    d->pendingKeys.setGroup(group);
+     const auto resources = d->resourceMap();
+     for (auto r : resources) {
+         d->send_modifiers(r->handle, serial, depressed, latched, locked, group);
+--- a/src/wayland/inputmethod_v1.h
++++ b/src/wayland/inputmethod_v1.h
+@@ -30,6 +30,7 @@
+ class InputPanelSurfaceV1InterfacePrivate;
+ class InputMethodGrabV1;
+ class InputKeyboardV1InterfacePrivate;
++class InputMethodKeys;
+
+ // This file's classes implment input_method_unstable_v1
+
+@@ -166,4 +167,7 @@
+     friend class InputPanelV1InterfacePrivate;
+     friend class InputMethodContextV1InterfacePrivate;
++    friend class InputEventFilter;
++    friend class InputMethod;
++    Q_DECL_HIDDEN InputMethodKeys &pendingKeys();
+     std::unique_ptr<InputKeyboardV1InterfacePrivate> d;
+ };

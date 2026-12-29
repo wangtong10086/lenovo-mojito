@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Use only the audited Debian package base. Never pack a live installation.
+set -euo pipefail
+export LC_ALL=C
+if [[ $# != 5 ]]; then
+    echo "usage: $0 DARLING_STAGE VERSION DEBS_DIR NEW_OUTPUT_DIR DEBIAN_BASE.tar.zst" >&2
+    exit 2
+fi
+[[ -n "${FAKEROOTKEY:-}" ]] || exec fakeroot -- "$0" "$@"
+stage=$(realpath "$1")
+tools=$(dirname "$(realpath "$0")")
+version=$2
+debs=$(realpath "$3")
+out=$(realpath -m "$4")
+[[ $version =~ ^[[:alnum:]][[:alnum:]._-]{0,63}$ && ! -e $out && ! -L $out ]]
+base=$(realpath "$5")
+expected=$(cat "$tools/../locks/debian-base.sha256")
+[[ $expected =~ ^[a-f0-9]{64}$ ]]
+echo "$expected  $base" | sha256sum -c -
+for p in bin/darling bin/darlingserver libexec/darling/bin/mldr libexec/darling/bin/darling-binfmt; do
+    [[ -f $stage/$p && ! -L $stage/$p ]]
+    readelf -h "$stage/$p" | grep 'Machine:.*AArch64' >/dev/null
+done
+[[ ! -e $stage/SHA256SUMS && ! -e $stage/RELEASE.json ]]
+python3 -IB "$(dirname "$0")/verify-darling" --stage "$stage"
+[[ -z $(find "$stage" \( -perm /6000 -o -name '*.pk8' -o -name '*.p12' -o -name 'keybox.xml' -o -name '*.key' \) -print -quit) ]]
+blue=("$debs"/bluedevil_*_arm64.deb)
+glu=("$debs"/libglu1-mesa_*_arm64.deb)
+fmt=$(python3 -IB "$tools/darling_runtime.py" --package "$debs")
+[[ ${#blue[@]} == 1 && ${#glu[@]} == 1 ]]
+echo "b0e2566602931700433ef465434b3faea4a04182471400a2002ae6df05c19b0e  ${blue[0]}" | sha256sum -c -
+echo "670bef3258dae7d5c3abbcb0d236b0b25e84a06df65d99f86ae9eec0ba6f0d58  ${glu[0]}" | sha256sum -c -
+# Hardware acceleration is enabled on the first boot only if the complete
+# desktop bundle (including Rusticl) can be activated. Install real packages
+# and their dependencies, not loose shared objects from a running workstation.
+gpu_debs=()
+clc=
+while read -r digest name extra; do
+    [[ $digest =~ ^[0-9a-f]{64}$ && $name =~ ^[a-z0-9.+~-]+_[a-zA-Z0-9.+~-]+_(arm64|all)\.deb$ && -z $extra ]]
+    file="$debs/$name"
+    [[ -f $file && ! -L $file ]]
+    echo "$digest  $file" | sha256sum -c -
+    [[ $(dpkg-deb -f "$file" Package) == "${name%%_*}" ]]
+    if [[ $name == libclc-19_* ]]; then
+        # The Architecture: all runtime depends on an arm64 Multi-Arch:
+        # same library. Only the target dpkg can resolve that dependency.
+        [[ $(dpkg-deb -f "$file" Version) == 1:19.1.7-3 ]]
+        clc=$file
+    else
+        gpu_debs+=("$file")
+    fi
+done < "$tools/offline-gpu.sha256"
+[[ ${#gpu_debs[@]} == 5 && -n $clc ]]
+work=$(mktemp -d "$HOME/.mojito-clean.XXXXXXXX")
+# Keep the host workspace private. Within it, build a normal Debian filesystem
+# even if the invoking release shell runs with a restrictive umask.
+host_umask=$(umask)
+umask 022
+cleanup() {
+    if [[ $work == "$HOME"/.mojito-clean.???????? ]]; then rm -rf -- "$work"; fi
+}
+trap cleanup EXIT
+root=$work/fs
+mkdir -m755 "$root"
+echo "Restoring audited Debian arm64 base"
+tar --zstd --numeric-owner --same-owner -xpf "$base" -C "$root"
+cd "$root"
+test ! -e usr/local/bin/ttyd
+test -z "$(find root home opt usr/local -type f -print -quit)"
+test -x usr/bin/plasmashell
+test -x usr/bin/fcitx5
+test -x usr/bin/konsole
+test -d home/droid
+cp -a etc/skel/. home/droid/
+chown -R 1000:100 home/droid
+chmod 0700 home/droid
+# Lock all password logins before initial installation.
+sed -i -E 's/^([^:]+):[^:]*:/\1:!:/' etc/shadow
+awk -F: '$2!="!" {exit 1}' etc/shadow
+test -x usr/bin/openssl
+test -x usr/bin/dbus-uuidgen
+printf '%s\n' 'libclc-19=1:19.1.7-3' > etc/mojito-first-install
+mkdir -p var/lib/dbus
+ln -s /etc/machine-id var/lib/dbus/machine-id
+# Install GLU with its package database entry. The Android bridge owns
+# org.bluez, so use the KDE client files only and never run bluetoothd here.
+# libc-bin handles the pending ldconfig trigger natively on first mount.
+dpkg --root="$root" --log="$work/dpkg.log" --force-architecture --no-triggers --install \
+    "${glu[0]}" "$fmt" "${gpu_debs[@]}"
+dpkg --root="$root" --log="$work/dpkg.log" --no-triggers --unpack "$clc"
+for dep in libLLVM.so.19.1 libclang-cpp.so.19.1 libLLVMSPIRVLib.so.19.1 libOpenCL.so.1; do
+    test -s "usr/lib/aarch64-linux-gnu/$dep"
+done
+test -s usr/lib/clc/spirv64-mesa3d-.spv
+test -s usr/include/CL/cl.h
+test -x usr/bin/clinfo
+dpkg-deb -x "${blue[0]}" .
+test -x usr/bin/bluedevil-wizard
+test -f usr/lib/aarch64-linux-gnu/libharfbuzz.so.0
+test -s "$stage/libexec/darling/usr/lib/native/libharfbuzz.dylib"
+mkdir -p opt/mojito-darling/incoming
+chmod 0755 opt/mojito-darling
+cp -a "$stage/." opt/mojito-darling/incoming/
+# The PowerPC backend is opened on demand. The usual ARM64 smoke test will
+# still pass if the base image has lost the libfmt SONAME it requires.
+python3 -IB "$tools/darling_runtime.py" --check-image "$root"
+test ! -e etc/dpkg/dpkg.cfg.d/docker-apt-speedup
+(
+    cd opt/mojito-darling/incoming
+    test -f libexec/darling/lib/libdarling-fexcore.so
+    python3 -IB "$tools/darling_release.py" . "$version" > RELEASE.json
+    find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+    sha256sum -c --quiet SHA256SUMS
+    chmod 0755 .
+    chown -hR 0:0 .
+)
+manifest=$(sha256sum opt/mojito-darling/incoming/SHA256SUMS | cut -c1-16)
+mv opt/mojito-darling/{incoming,"$version-$manifest"}
+ln -s "$version-$manifest" opt/mojito-darling/current
+ln -s mojito-darling/current opt/darling
+test -x opt/darling/bin/darling
+test -z "$(find . \( -name '*.key' -o -name '*.pk8' -o -name 'id_rsa' -o -name 'ssh_host_*' -o -name 'authorized_keys' -o -name 'keybox.xml' -o -name '.bash_history' -o -name '*.p12' \) -print -quit)"
+if grep -rIlE -- '^-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' . > "$work/key_paths"; then
+    head "$work/key_paths" >&2
+    exit 1
+else
+    [[ $? == 1 ]] || exit 1
+fi
+echo "Packing clean Debian with $version-$manifest"
+cd "$work"
+truncate -s 24G root_part
+mke2fs -q -t ext4 -b 4096 -m 0 -L mojito-debian -O ^metadata_csum_seed -d fs root_part
+e2fsck -fn root_part
+debugfs -R 'stat /home/droid' root_part 2>/dev/null | grep -E 'User: +1000 +Group: +100 ' >/dev/null
+for path in /opt /opt/mojito-darling "/opt/mojito-darling/$version-$manifest" \
+            "/opt/mojito-darling/$version-$manifest/bin"; do
+    meta=$(debugfs -R "stat $path" root_part 2>/dev/null)
+    grep -Eq 'Type: +directory +Mode: +0755 ' <<<"$meta"
+    grep -Eq 'User: +0 +Group: +0 ' <<<"$meta"
+done
+debugfs -R "stat /opt/mojito-darling/$version-$manifest/bin/darling" root_part 2>/dev/null |
+    grep -E 'Type: +regular +Mode: +0755 ' >/dev/null
+umask "$host_umask"
+mkdir -m755 "$out"
+zstd -T3 -5 --check -q root_part -o "$out/root_part.zst"
+sha256sum "$out/root_part.zst" | cut -c1-64 > "$out/root_part.zst.sha256"
+sha256sum root_part | cut -c1-64 > "$out/expanded.sha256"
+echo "Desktop output: $out"

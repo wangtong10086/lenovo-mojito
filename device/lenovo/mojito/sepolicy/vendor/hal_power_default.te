@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow power HAL to toggle Novatek touchscreen gesture mode (/proc/gesture_mode)
+# and read display idle_state for interaction boost tracking.
+allow hal_power_default vendor_proc_tp:file rw_file_perms;
+allow hal_power_default sysfs_graphics:dir r_dir_perms;
+allow hal_power_default sysfs_graphics:file r_file_perms;
+allow hal_power_default vendor_sysfs_graphics:dir r_dir_perms;
+allow hal_power_default vendor_sysfs_graphics:file r_file_perms;

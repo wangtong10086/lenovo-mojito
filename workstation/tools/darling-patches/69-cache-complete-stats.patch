@@ -1,0 +1,14 @@
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 94a8cab..108c36e 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -399,6 +399,9 @@ Indium::Device::~Device() {};
+ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+ 	_physicalDevice(physicalDevice)
+ {
++	// A fully cached library may never invoke a translator or compiler.
++	// Report an explicit zero for that process when statistics are on.
++	(void)ShaderCPU::get();
+ 	DynamicVK::vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
+ 
+ 	{

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow QTI USB HAL to read UDC current_speed (/sys/devices/.../udc/a600000.dwc3/current_speed).
+allow vendor_hal_usb_qti sysfs_udc:file r_file_perms;

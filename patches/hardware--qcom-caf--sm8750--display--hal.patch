@@ -1,0 +1,58 @@
+diff --git a/composer/Android.bp b/composer/Android.bp
+index 2da4eaa7cd5642312a45d9ce3014d5fb19d50528..49a984da241cb41bfd7105257fd45cad3249cdc3 100644
+--- a/composer/Android.bp
++++ b/composer/Android.bp
+@@ -79,6 +79,10 @@ cc_defaults {
+ 
+ cc_binary {
+     name: "vendor.qti.hardware.display.composer-service",
++    enabled: select(soong_config_variable("qtidisplay", "prebuilt_composer"), {
++        true: false,
++        default: true,
++    }),
+     defaults: [
+         "qtidisplay_defaults",
+         "composer-service_defaults",
+diff --git a/config/display-product.mk b/config/display-product.mk
+index 95f26a0b0495bc195c14ef4f7d6bb000ecdd88f4..03e08107482f2e252d2c7c95c6fe320c1d62a515 100644
+--- a/config/display-product.mk
++++ b/config/display-product.mk
+@@ -75,17 +75,17 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     vendor.display.use_smooth_motion=1 \
+     vendor.display.disable_stc_dimming=1 \
+     vendor.display.enable_dpps_dynamic_fps=1 \
+-    debug.sf.disable_client_composition_cache=1 \
++    debug.sf.disable_client_composition_cache=0 \
+     debug.sf.enable_gl_backpressure=1 \
+     debug.sf.enable_advanced_sf_phase_offset=1 \
+     vendor.display.vds_allow_hwc=1 \
+     debug.sf.use_phase_offsets_as_durations=1 \
+-    debug.sf.late.app.duration=13666666 \
+-    debug.sf.early.app.duration=13666666 \
+-    debug.sf.earlyGl.app.duration=13666666 \
+-    debug.sf.early.sf.duration=10500000 \
+-    debug.sf.earlyGl.sf.duration=10500000 \
+-    debug.sf.late.sf.duration=10500000 \
++    debug.sf.late.app.duration=11000000 \
++    debug.sf.early.app.duration=11000000 \
++    debug.sf.earlyGl.app.duration=11000000 \
++    debug.sf.early.sf.duration=6000000 \
++    debug.sf.earlyGl.sf.duration=6000000 \
++    debug.sf.late.sf.duration=6000000 \
+     vendor.display.enable_async_vds_creation=1 \
+     vendor.display.enable_rounded_corner=1 \
+     vendor.display.disable_3d_adaptive_tm=1 \
+diff --git a/init/init.qti.display_boot.sh b/init/init.qti.display_boot.sh
+index 4319aa2b216907972f48c7885d587ca2841ead1f..78c11a14c49ed11ff42afa51138883174b9a084d 100644
+--- a/init/init.qti.display_boot.sh
++++ b/init/init.qti.display_boot.sh
+@@ -51,7 +51,8 @@ case "$target" in
+         setprop vendor.display.enable_allow_idle_fallback 1
+         setprop vendor.display.enable_perf_hint_large_comp_cycle 1
+         setprop vendor.display.enable_rotator_ui 1
+-        setprop vendor.display.enable_spec_fence 1
++        setprop vendor.display.enable_spec_fence 0
++        setprop vendor.display.disable_system_load_check 1
+         setprop vendor.display.thermal.version 1
+         setprop vendor.display.enable_rc_support 1
+         setprop vendor.display.enable_latch_media_content 1

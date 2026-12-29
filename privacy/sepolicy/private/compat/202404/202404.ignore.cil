@@ -1,0 +1,7 @@
+;; Mojito privacy public SELinux types introduced after the 202404 GRF vendor API.
+(type new_objects)
+(typeattribute new_objects)
+(typeattributeset new_objects
+  ( new_objects
+    mojito_environment_enabled_prop
+  ))

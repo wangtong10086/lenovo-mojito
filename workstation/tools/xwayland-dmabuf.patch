@@ -1,0 +1,334 @@
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -39,6 +39,9 @@
+ #include <sys/mman.h>
+ #endif
+ #include <unistd.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <errno.h>
+ #include <sys/stat.h>
+ #include <fcntl.h>
+ #include <X11/X.h>
+@@ -117,6 +120,21 @@
+ /* Allow at most a handful of tab-sized swapchains to retain descriptors.
+  * Further segments still work via the normal MIT-SHM copy path. */
+ static unsigned display_fd_count;
++static Bool display_dma_enabled;
++
++void
++ShmEnableDisplayDma(void)
++{
++    display_dma_enabled = TRUE;
++}
++
++/* Presence only. The standard MIT-SHM and Present requests do all the
++ * work. Unlike an X atom, an extension cannot be added by another client. */
++static int
++display_dma_no_requests(ClientPtr client)
++{
++    return BadRequest;
++}
+ static Bool sharedPixmaps;
+ static DevPrivateKeyRec shmScrPrivateKeyRec;
+
+@@ -124,6 +142,62 @@
+ static DevPrivateKeyRec shmPixmapPrivateKeyRec;
+
+ #define shmPixmapPrivateKey (&shmPixmapPrivateKeyRec)
++
++static Bool
++display_dmabuf_sync(int fd, uint64_t flags)
++{
++    struct dma_buf_sync access = { .flags = flags | DMA_BUF_SYNC_RW };
++    int rc;
++    do {
++        rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &access);
++    } while (rc < 0 && (errno == EINTR || errno == EAGAIN));
++    return rc == 0;
++}
++
++/* A direct flip passes the fd to Wayland without ever touching the pixels.
++ * Only bracket actual framebuffer operations. A single operation can use
++ * the same backing as both source and destination. */
++unsigned int shmDisplayDmaCount;
++
++static Bool
++display_dmabuf_access(ShmDescPtr desc, Bool begin)
++{
++    if (!desc || !desc->is_fd || desc->display_fd < 0 || !desc->display_dma)
++        return TRUE;
++    if (begin) {
++        if (!desc->accesses && !display_dmabuf_sync(desc->display_fd, DMA_BUF_SYNC_START))
++            return FALSE;
++        ++desc->accesses;
++    } else if (desc->accesses && --desc->accesses == 0) {
++        return display_dmabuf_sync(desc->display_fd, DMA_BUF_SYNC_END);
++    }
++    return TRUE;
++}
++
++Bool
++ShmDisplayAccess(PixmapPtr pixmap, Bool begin)
++{
++    if (!pixmap || !dixPrivateKeyRegistered(shmPixmapPrivateKey))
++        return TRUE;
++    ShmDescPtr desc = dixLookupPrivate(&pixmap->devPrivates, shmPixmapPrivateKey);
++    if (!display_dmabuf_access(desc, begin)) {
++        ErrorF("Xwayland: shared image cache transfer failed (%d)\n", errno);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static void
++display_access_end(ShmDescPtr *desc)
++{
++    if (!display_dmabuf_access(*desc, FALSE))
++        ErrorF("Xwayland: shared segment cache transfer failed (%d)\n", errno);
++}
++
++#define DISPLAY_ACCESS(desc) \
++    ShmDescPtr guard __attribute__((cleanup(display_access_end))) = NULL; \
++    if (!display_dmabuf_access(desc, TRUE)) return BadAccess; \
++    guard = desc
+ static ShmFuncs miFuncs = { NULL, NULL };
+ static ShmFuncs fbFuncs = { fbShmCreatePixmap, NULL };
+
+@@ -236,6 +310,8 @@
+ {
+     int i;
+
++    display_dma_enabled = FALSE;
++
+     for (i = 0; i < screenInfo.numScreens; i++)
+         ShmRegisterFuncs(screenInfo.screens[i], NULL);
+ }
+@@ -455,6 +531,11 @@
+ #if SHM_FD_PASSING
+     if (shmdesc->is_fd) {
+         if (shmdesc->display_fd >= 0) {
++            if (shmdesc->display_dma) {
++                if (shmdesc->accesses)
++                    display_dmabuf_sync(shmdesc->display_fd, DMA_BUF_SYNC_END);
++                --shmDisplayDmaCount;
++            }
+             close(shmdesc->display_fd);
+             --display_fd_count;
+         }
+@@ -546,6 +627,7 @@
+     REQUEST_SIZE_MATCH(xShmPutImageReq);
+     VALIDATE_DRAWABLE_AND_GC(stuff->drawable, pDraw, DixWriteAccess);
+     VERIFY_SHMPTR(stuff->shmseg, stuff->offset, FALSE, shmdesc, client);
++    DISPLAY_ACCESS(shmdesc);
+     if ((stuff->sendEvent != xTrue) && (stuff->sendEvent != xFalse))
+         return BadValue;
+     if (stuff->format == XYBitmap) {
+@@ -655,6 +737,7 @@
+     if (rc != Success)
+         return rc;
+     VERIFY_SHMPTR(stuff->shmseg, stuff->offset, TRUE, shmdesc, client);
++    DISPLAY_ACCESS(shmdesc);
+     if (pDraw->type == DRAWABLE_WINDOW) {
+         if (   /* check for being viewable */
+                !((WindowPtr) pDraw)->realized ||
+@@ -829,6 +912,7 @@
+         return rc;
+
+     VERIFY_SHMPTR(stuff->shmseg, stuff->offset, TRUE, shmdesc, client);
++    DISPLAY_ACCESS(shmdesc);
+
+     x = stuff->x;
+     y = stuff->y;
+@@ -1217,24 +1301,47 @@
+     }
+
+     shmdesc->display_fd = -1;
+-    /* Only opt in sealed single-allocation pixmaps from the local WSI.
++    /* Only opt in sealed memfds and fixed-size DMA-BUFs from the local WSI.
+      * Repeat fstat after checking the seals: the size may have changed
+      * between the client's initial attach and this point. */
+-    if (shmdesc->writable && shmdesc->size <= 40u * 1024u * 1024u &&
+-        display_fd_count < 16) {
++    shmdesc->display_dma = FALSE;
++    shmdesc->accesses = 0;
++    {
++        const Bool eligible = shmdesc->writable && display_fd_count < 16 &&
++            shmdesc->size <= 40u * 1024u * 1024u;
+         char path[48], target[64];
+         const char name[] = "/memfd:mojito-x11 (deleted)";
+         const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+         const int flags = fcntl(fd, F_GET_SEALS);
+         snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+-        if (flags >= 0 && (flags & required) == required &&
+-            readlink(path, target, sizeof(target)) == (ssize_t)(sizeof(name) - 1) &&
+-            !memcmp(target, name, sizeof(name) - 1) &&
+-            !fstat(fd, &statb) && S_ISREG(statb.st_mode) &&
++        const char dma[] = "/dmabuf:mojito-wsi";
++        const ssize_t length = readlink(path, target, sizeof(target));
++        const Bool sealed = flags >= 0 && (flags & required) == required &&
++            length == (ssize_t)(sizeof(name) - 1) && !memcmp(target, name, sizeof(name) - 1);
++        const Bool tagged = length == (ssize_t)(sizeof(dma) - 1) &&
++            !memcmp(target, dma, sizeof(dma) - 1);
++        const Bool shared = tagged && eligible && display_dma_enabled &&
++            display_dmabuf_sync(fd, DMA_BUF_SYNC_START) &&
++            display_dmabuf_sync(fd, DMA_BUF_SYNC_END);
++        if ((sealed || shared) && eligible && !fstat(fd, &statb) &&
++            (shared || S_ISREG(statb.st_mode)) &&
+             statb.st_size == (off_t)shmdesc->size &&
+             !fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+             shmdesc->display_fd = fd;
+             ++display_fd_count;
++            if (shared) {
++                shmdesc->display_dma = TRUE;
++                ++shmDisplayDmaCount;
++            }
++        }
++        else if (tagged) {
++            /* Never acknowledge an import that cannot be synchronized.
++             * The client falls back to a sealed memfd on BadAlloc. */
++            busfault_unregister(shmdesc->busfault);
++            munmap(shmdesc->addr, shmdesc->size);
++            free(shmdesc);
++            close(fd);
++            return BadAlloc;
+         }
+     }
+     if (shmdesc->display_fd < 0)
+@@ -1616,6 +1723,9 @@
+         ShmReqCode = (unsigned char) extEntry->base;
+         ShmCompletionCode = extEntry->eventBase;
+         BadShmSegCode = extEntry->errorBase;
++        if (sharedPixmaps && display_dma_enabled)
++            AddExtension("MOJITO-SHM-DMA-BUF-1", 0, 0, display_dma_no_requests,
++                         display_dma_no_requests, NULL, StandardMinorOpcode);
+         SetResourceTypeErrorValue(ShmSegType, BadShmSegCode);
+         EventSwapVector[ShmCompletionCode] = (EventSwapPtr) SShmCompletionEvent;
+     }
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -1115,6 +1115,7 @@
+     xwl_screen->present = xwl_present_init(pScreen);
+
+     if (!xwl_screen->glamor) {
++        ShmEnableDisplayDma();
+         xwl_screen->CreateScreenResources = pScreen->CreateScreenResources;
+         pScreen->CreateScreenResources = xwl_shm_create_screen_resources;
+         pScreen->CreatePixmap = xwl_shm_create_pixmap;
+--- a/Xext/shmint.h
++++ b/Xext/shmint.h
+@@ -70,6 +70,8 @@
+ #ifdef SHM_FD_PASSING
+     Bool is_fd;
+     int display_fd;
++    Bool display_dma;
++    unsigned int accesses;
+     struct busfault *busfault;
+     XID resource;
+ #endif
+@@ -88,6 +90,9 @@
+  ShmRegisterFbFuncs(ScreenPtr pScreen);
+
+ int ShmGetDisplayFd(PixmapPtr pixmap);
++Bool ShmDisplayAccess(PixmapPtr pixmap, Bool begin);
++extern unsigned int shmDisplayDmaCount;
++void ShmEnableDisplayDma(void);
+
+ extern _X_EXPORT RESTYPE ShmSegType;
+ extern _X_EXPORT int ShmCompletionCode;
+--- a/fb/fb.h
++++ b/fb/fb.h
+@@ -394,8 +394,19 @@
+
+ #else
+
+-#define fbPrepareAccess(pPix)
+-#define fbFinishAccess(pDraw)
++#include "Xext/shmint.h"
++
++#define fbDisplayAccess(draw, begin) do {                                  \
++    if (shmDisplayDmaCount) {                                               \
++        DrawablePtr _draw = (DrawablePtr) (draw);                          \
++        if (_draw)                                                          \
++            ShmDisplayAccess(_draw->type == DRAWABLE_PIXMAP ?              \
++                             (PixmapPtr) _draw : fbGetWindowPixmap(_draw),  \
++                             begin);                                       \
++    }                                                                       \
++} while (0)
++#define fbPrepareAccess(pDraw) fbDisplayAccess(pDraw, TRUE)
++#define fbFinishAccess(pDraw) fbDisplayAccess(pDraw, FALSE)
+
+ #endif
+
+--- a/fb/fbpict.c
++++ b/fb/fbpict.c
+@@ -295,8 +295,10 @@
+                                      pixmap->drawable.height, (uint32_t *) bits,
+                                      stride * sizeof(FbStride));
+
+-    if (!image)
++    if (!image) {
++        fbFinishAccess(pict->pDrawable);
+         return NULL;
++    }
+
+ #ifdef FB_ACCESS_WRAPPER
+     pixman_image_set_accessors(image,
+--- a/fb/fbpush.c
++++ b/fb/fbpush.c
+@@ -185,4 +185,5 @@
+                       stipYoff);
+
+     fbPushImage(pDrawable, pGC, stip, stipStride, 0, xOrg, yOrg, dx, dy);
++    fbFinishAccess(&pBitmap->drawable);
+ }
+--- a/dix/dispatch.c
++++ b/dix/dispatch.c
+@@ -105,6 +105,7 @@
+ #include "dix/registry_priv.h"
+
+ #include "windowstr.h"
++#include "Xext/shmint.h"
+ #include <X11/fonts/fontstruct.h>
+ #include <X11/fonts/libxfont2.h>
+
+@@ -2261,6 +2262,17 @@
+     }
+     if (!(pBuf = calloc(1, length)))
+         return BadAlloc;
++    /* GetImage streams 64 KiB chunks of the same drawable. Keep the
++     * CPU mapping acquired for the complete request, including XYPixmap. */
++    PixmapPtr shared = NULL;
++    if (shmDisplayDmaCount && linesPerBuf) {
++        shared = pDraw->type == DRAWABLE_PIXMAP ? (PixmapPtr) pDraw :
++                 pDraw->pScreen->GetWindowPixmap((WindowPtr) pDraw);
++        if (!ShmDisplayAccess(shared, TRUE)) {
++            free(pBuf);
++            return BadAccess;
++        }
++    }
+     WriteReplyToClient(client, sizeof(xGetImageReply), &xgi);
+
+     if (pDraw->type == DRAWABLE_WINDOW) {
+@@ -2326,6 +2338,8 @@
+             }
+         }
+     }
++    if (shared)
++        ShmDisplayAccess(shared, FALSE);
+     free(pBuf);
+     return Success;
+ }
+--- a/glamor/glamor_glx_provider.c
++++ b/glamor/glamor_glx_provider.c
+@@ -421,8 +421,9 @@
+     if (!screen->base.glvnd && glamor_screen->glvnd_vendor)
+         screen->base.glvnd = strdup(glamor_screen->glvnd_vendor);
+ 
++    /* Prefer the Layer 3 Mesa 26.1 GLX vendor when installed; fall back to distro Mesa. */
+     if (!screen->base.glvnd)
+-        screen->base.glvnd = strdup("mesa");
++        screen->base.glvnd = strdup("mojito mesa");
+ 
+     __glXScreenInit(base, pScreen);
+     __glXsetGetProcAddress(eglGetProcAddress);

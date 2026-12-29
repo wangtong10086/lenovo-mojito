@@ -1,0 +1,271 @@
+Publish KGSL timestamps to dma_resv for imported DRM image writes.
+
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -151,6 +151,9 @@
+    void (*submit_add_entries)(struct tu_device *device, void *_submit,
+                               struct tu_cs_entry *entries,
+                               unsigned num_entries);
++   /* Export implicit writer fences for explicitly imported DMA-BUF images. */
++   VkResult (*submit_add_write)(struct tu_device *device, void *submit,
++                                const struct tu_bo *bo);
+    void (*submit_add_bind)(struct tu_device *device,
+                            void *_submit,
+                            struct tu_sparse_vma *vma, uint64_t vma_offset,
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -664,6 +664,7 @@
+    struct util_dynarray vis_stream_cs_bos;
+
+    struct util_dynarray cb_control_points;
++   struct util_dynarray external_writes; /* struct tu_bo * */
+
+    VkCommandBufferUsageFlags usage_flags;
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4079,6 +4079,7 @@
+    util_dynarray_fini(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_fini(&cmd_buffer->cb_control_points);
++   util_dynarray_fini(&cmd_buffer->external_writes);
+
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -4175,6 +4176,7 @@
+    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_clear(&cmd_buffer->cb_control_points);
++   util_dynarray_clear(&cmd_buffer->external_writes);
+
+    util_dynarray_foreach (&cmd_buffer->vis_stream_bos, struct tu_bo *,
+                           bo) {
+@@ -6113,6 +6115,23 @@
+    cmd->patchpoints_ctx = NULL;
+ }
+
++/* Vulkan keeps memory bound to a command buffer live through submission.
++ * Keep only the BO pointers here, and take fd references at submit time. */
++static void
++tu_external_write(struct tu_cmd_buffer *cmd, struct tu_bo *bo)
++{
++   util_dynarray_foreach (&cmd->external_writes, struct tu_bo *, prev) {
++      if (*prev == bo || (bo->unique_id && (*prev)->unique_id == bo->unique_id))
++         return;
++   }
++   struct tu_bo **next =
++      (struct tu_bo **)util_dynarray_grow(&cmd->external_writes, struct tu_bo *, 1);
++   if (!next)
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++   else
++      *next = bo;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                       uint32_t commandBufferCount,
+@@ -6134,6 +6153,9 @@
+
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       VK_FROM_HANDLE(tu_cmd_buffer, secondary, pCmdBuffers[i]);
++
++      util_dynarray_foreach (&secondary->external_writes, struct tu_bo *, bo)
++         tu_external_write(cmd, *bo);
+
+       if (secondary->usage_flags &
+           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) {
+@@ -9604,6 +9626,21 @@
+             &dep_info->pImageMemoryBarriers[i];
+          VK_FROM_HANDLE(tu_image, image, barrier->image);
+
++         /* An implicit consumer such as V4L2 may start using the storage
++          * as soon as the explicit producer hands it back. Record declared
++          * writes to DRM imports, including explicit release barriers. */
++         const VkAccessFlags2 writes = VK_ACCESS_2_SHADER_WRITE_BIT |
++            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
++            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++         if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++             ((barrier->srcAccessMask | barrier->dstAccessMask) & writes) &&
++             !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             cmd->device->instance->knl->submit_add_write && image->mem &&
++             image->mem->vk.import_handle_type ==
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
++             image->mem->bo)
++            tu_external_write(cmd, image->mem->bo);
++
+          VkImageLayout old_layout = barrier->oldLayout;
+
+          bool sparse_aliasing =
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1411,7 +1411,13 @@
+    .export_sync_file = vk_kgsl_sync_export_sync_file,
+ };
+
++struct kgsl_external_write {
++   uint64_t id;
++   int fd;
++};
++
+ struct tu_kgsl_queue_submit {
++   struct util_dynarray external_writes;
+    struct util_dynarray commands;
+    struct util_dynarray ranges;
+    struct util_dynarray bind_cmds;
+@@ -1433,10 +1439,59 @@
+    struct tu_kgsl_queue_submit *submit =
+       (struct tu_kgsl_queue_submit *)_submit;
+
++   util_dynarray_foreach (&submit->external_writes, struct kgsl_external_write, w)
++      close(w->fd);
++   util_dynarray_fini(&submit->external_writes);
+    util_dynarray_fini(&submit->commands);
+    util_dynarray_fini(&submit->ranges);
+    util_dynarray_fini(&submit->bind_cmds);
+    vk_free(&device->vk.alloc, submit);
++}
++
++static VkResult
++kgsl_submit_add_write(struct tu_device *device, void *_submit, const struct tu_bo *bo)
++{
++   struct tu_kgsl_queue_submit *submit = (struct tu_kgsl_queue_submit *)_submit;
++   util_dynarray_foreach (&submit->external_writes, struct kgsl_external_write, w) {
++      if (w->id && w->id == bo->unique_id)
++         return VK_SUCCESS;
++   }
++
++   int fd = os_dupfd_cloexec(bo->shared_fd);
++   if (fd < 0)
++      return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
++   struct kgsl_external_write *w = (struct kgsl_external_write *)
++      util_dynarray_grow(&submit->external_writes, struct kgsl_external_write, 1);
++   if (!w) {
++      close(fd);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   *w = (struct kgsl_external_write) { bo->unique_id, fd };
++   return VK_SUCCESS;
++}
++
++/* KGSL doesn't publish its timestamps to dma_resv. Reuse one sync_file
++ * per batch. If the kernel refuses an import, complete this one batch
++ * before returning storage instead of exposing an unfinished frame. */
++static bool
++kgsl_publish_writes(struct tu_queue *queue, struct tu_kgsl_queue_submit *submit,
++                    uint32_t timestamp)
++{
++   if (!submit->external_writes.size)
++      return true;
++
++   int fence = timestamp_to_fd(queue, timestamp);
++   bool ok = fence >= 0;
++   if (ok) {
++      util_dynarray_foreach (&submit->external_writes, struct kgsl_external_write, w) {
++         if (!kgsl_payload_publish(w->fd, fence)) {
++            ok = false;
++            break;
++         }
++      }
++      close(fence);
++   }
++   return ok || kgsl_queue_wait_fence(queue, timestamp, 3000000000ULL) == VK_SUCCESS;
+ }
+
+ static void
+@@ -1805,6 +1860,11 @@
+    }
+
+    p_atomic_set(&queue->fence, timestamp);
++   if (!kgsl_publish_writes(queue, submit, timestamp)) {
++      result = vk_device_set_lost(&queue->device->vk,
++                                  "DMA-BUF completion wait failed");
++      goto fail_submit;
++   }
+
+    for (uint32_t i = 0; i < signal_count; i++) {
+       struct kgsl_syncobj *signal_sync =
+@@ -1908,6 +1968,7 @@
+       .submit_create = kgsl_submit_create,
+       .submit_finish = kgsl_submit_finish,
+       .submit_add_entries = kgsl_submit_add_entries,
++      .submit_add_write = kgsl_submit_add_write,
+       .submit_add_bind = kgsl_submit_add_bind,
+       .queue_submit = kgsl_queue_submit,
+       .queue_wait_fence = kgsl_queue_wait_fence,
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -345,8 +345,10 @@
+    pthread_mutex_lock(&device->submit_mutex);
+
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+
+    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
+       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
+@@ -440,8 +442,10 @@
+
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return result;
++   }
+
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+@@ -454,19 +458,29 @@
+    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+
+    void *submit = tu_submit_create(device);
+-   if (!submit)
+-      goto fail_create_submit;
++   if (!submit) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail_prepare;
++   }
++
++   for (uint32_t i = 0; i < cmdbuf_count; i++) {
++      util_dynarray_foreach (&cmd_buffers[i]->external_writes, struct tu_bo *, bo) {
++         result = device->instance->knl->submit_add_write(device, submit, *bo);
++         if (result != VK_SUCCESS)
++            goto fail_prepare;
++      }
++   }
+
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+    if (result != VK_SUCCESS)
+-      goto out;
++      goto fail_prepare;
+
+    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+
+    if (result != VK_SUCCESS)
+-      goto out;
++      goto fail_prepare;
+
+    if (has_trace_points) {
+       tu_u_trace_submission_data_create(
+@@ -591,9 +605,13 @@
+
+    u_trace_context_process(&device->trace_context, false);
+
++   goto out;
++
++fail_prepare:
++   pthread_mutex_unlock(&device->submit_mutex);
++   util_dynarray_fini(&dump_cmds);
+ out:
+-   tu_submit_finish(device, submit);
+-
+-fail_create_submit:
++   if (submit)
++      tu_submit_finish(device, submit);
+    if (cmd_buffers != (struct tu_cmd_buffer **) vk_submit->command_buffers)
+       vk_free(&queue->device->vk.alloc, cmd_buffers);

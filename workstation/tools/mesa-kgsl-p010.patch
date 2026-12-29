@@ -1,0 +1,99 @@
+Enable A8xx sampling of linear two-plane P010 with the native texture
+format. Preserve all plane bits on transfer. Keep UBWC disabled for P010
+and expose only the linear DRM modifier.
+
+--- a/src/freedreno/fdl/fd6_format_table.c
++++ b/src/freedreno/fdl/fd6_format_table.c
+@@ -378,6 +378,7 @@
+
+    _T_(R8_G8B8_420_UNORM, R8_G8B8_2PLANE_420_UNORM, WZYX), /* Gallium NV12 */
+    _T_(G8_B8R8_420_UNORM, R8_G8B8_2PLANE_420_UNORM, WZYX), /* Vulkan NV12 */
++   _T_(X6G10_X6B10X6R10_420_UNORM, P010, WZYX),
+    _T_(G8_B8_R8_420_UNORM, R8_G8_B8_3PLANE_420_UNORM, WZYX),
+ };
+ /* clang-format on */
+@@ -447,6 +448,9 @@
+ fd6_texture_format_supported(const struct fd_dev_info *info, enum pipe_format format,
+                              enum a6xx_tile_mode tile_mode, bool is_mutable)
+ {
++   if (format == PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM && info->chip != 8)
++      return false;
++
+    if (!info->props.has_astc_hdr) {
+       /* ASTC HDR formats are removed */
+       switch (format) {
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -43,6 +43,7 @@
+    switch (format) {
+    case PIPE_FORMAT_G8B8_G8R8_UNORM:
+    case PIPE_FORMAT_B8G8_R8G8_UNORM:
++   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
+    case PIPE_FORMAT_G8_B8R8_420_UNORM:
+    case PIPE_FORMAT_G8_B8_R8_420_UNORM:
+       /* These formats are currently only used for Vulkan, and border colors
+@@ -341,6 +342,16 @@
+       uint32_t *descriptor = view->descriptor;
+
+       assert(!args->filter_width); /* Need descriptor fields defined. */
++      const bool planar =
++         args->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
++         args->format == PIPE_FORMAT_G8_B8R8_420_UNORM ||
++         args->format == PIPE_FORMAT_G8_B8_R8_420_UNORM ||
++         args->format == PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM;
++      /* Like U/V, the luma address of a multi-plane A8xx descriptor
++       * starts at the compression metadata, not the Y pixel payload.
++       */
++      if (planar && ubwc_enabled)
++         base_addr = ubwc_addr;
+
+       descriptor[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(base_addr);
+       descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr >> 32) |
+@@ -361,9 +372,7 @@
+                       A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(layout->pitchalign - 6) |
+                       A8XX_TEX_MEMOBJ_6_MIPLVLS(args->level_count - 1);
+
+-      if (args->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8R8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8_R8_420_UNORM) {
++      if (planar) {
+          uint64_t base_addr[3];
+
+          if (ubwc_enabled) {
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -55,6 +55,12 @@
+       /* See tu6_plane_count above */
+       return !plane ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT;
+
++   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
++      /* Copy the complete 16-bit words. Texture sampling uses FMT6_P010
++       * on the combined image and discards the six low padding bits.
++       */
++      return !plane ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R16G16_UNORM;
++
+    case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+       /* The 0'th plane of this format has a different UBWC compression */
+       return !plane ? PIPE_FORMAT_Y8_UNORM : PIPE_FORMAT_R8G8_UNORM;
+@@ -299,7 +305,8 @@
+ bool
+ tiling_possible(VkFormat format)
+ {
+-   if (format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
++   if (format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 ||
++       format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
+        format == VK_FORMAT_G8B8G8R8_422_UNORM ||
+        format == VK_FORMAT_B8G8R8G8_422_UNORM)
+       return false;
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -312,6 +312,8 @@
+        /* We don't actually support tiling for this format, but we need to
+         * fake it as it's required by VK_KHR_sampler_ycbcr_conversion.
+         */
+-       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {
++       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM &&
++       /* Back optimal P010 images with the same linear layout. */
++       vk_format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {
+       optimal = 0;
+    }

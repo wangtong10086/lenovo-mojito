@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Keep status bar content clear of the 13dp (~33px) rounded corners -->
+    <dimen name="status_bar_padding_start">16dp</dimen>
+    <dimen name="status_bar_padding_end">12dp</dimen>
+
+    <!-- Stock 2.5.10.076 MojitoZuiSystemUIOverlay.apk face auth self-illumination brightness -->
+    <item name="config_face_auth_window_brightness" format="float" type="dimen">0.19</item>
+</resources>

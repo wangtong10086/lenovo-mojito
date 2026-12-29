@@ -1,0 +1,128 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Domain 2: mojito_sysctrl
+# Privileged Android app_process JSON-RPC bridge (/system_ext/framework/mojito_sysctrl_helper.jar)
+# bridging Android system services (Wi-Fi, Bluetooth, Power, Battery, Audio, Clipboard, NightLight,
+# Display, Linux lifecycle) to Debian D-Bus (/mnt/linux_ipc/sysctrl.sock) and VmTerminalApp
+# (/mnt/linux_ipc/sysctrl_app.sock).
+#
+
+type mojito_sysctrl, domain, coredomain, mlstrustedsubject;
+
+# Launched by init via /system/bin/app_process (zygote_exec) with explicit seclabel u:r:mojito_sysctrl:s0.
+# Use domain_trans (not domain_auto_trans) so init->zygote_exec->zygote auto-transition stays intact.
+domain_trans(init, zygote_exec, mojito_sysctrl)
+binder_use(mojito_sysctrl)
+binder_call(mojito_sysctrl, system_server)
+binder_call(system_server, mojito_sysctrl)
+binder_call(mojito_sysctrl, audioserver)
+binder_call(audioserver, mojito_sysctrl)
+binder_call(mojito_sysctrl, bluetooth)
+binder_call(bluetooth, mojito_sysctrl)
+binder_call(mojito_sysctrl, surfaceflinger)
+binder_call(mojito_sysctrl, netd)
+
+# app_process / ART runtime startup (started via init seclabel u:r:mojito_sysctrl:s0)
+userfaultfd_use(mojito_sysctrl)
+allow mojito_sysctrl zygote_exec:file rx_file_perms;
+allow mojito_sysctrl system_file:file rx_file_perms;
+allow mojito_sysctrl shell_exec:file rx_file_perms;
+allow mojito_sysctrl toolbox_exec:file rx_file_perms;
+allow mojito_sysctrl apex_info_file:file r_file_perms;
+allow mojito_sysctrl apex_module_data_file:dir search;
+allow mojito_sysctrl apex_art_data_file:dir search;
+allow mojito_sysctrl apex_art_data_file:file r_file_perms;
+allow mojito_sysctrl dalvikcache_data_file:dir r_dir_perms;
+dontaudit mojito_sysctrl vendor_apex_file:dir { search getattr };
+dontaudit mojito_sysctrl vendor_overlay_file:dir r_dir_perms;
+allow mojito_sysctrl tmpfs:file rw_file_perms;
+dontaudit mojito_sysctrl tmpfs:file execute;
+allow system_server mojito_sysctrl:fd use;
+allow system_server mojito_sysctrl:fifo_file { read write getattr };
+dontaudit mojito_sysctrl idmap_exec:file execute;
+get_prop(mojito_sysctrl, odsign_prop)
+get_prop(mojito_sysctrl, build_attestation_prop)
+get_prop(mojito_sysctrl, persist_wm_debug_prop)
+get_prop(mojito_sysctrl, packagemanager_config_prop)
+get_prop(mojito_sysctrl, qemu_sf_lcd_density_prop)
+
+# Minimal capabilities for socket ownership (sysctrl_app.sock -> vmlauncher_app UID) & sched/cgroup tuning
+allow mojito_sysctrl self:capability { chown fowner fsetid setgid setuid sys_nice };
+allow mojito_sysctrl self:process { execmem getsched setsched };
+allow mojito_sysctrl mojito_linux_mgr:process setsched;
+allow mojito_sysctrl mojito_linux_mgr_exec:file getattr;
+r_dir_file(mojito_sysctrl, mojito_linux_mgr)
+dontaudit mojito_sysctrl oemfs:dir search;
+dontaudit mojito_sysctrl self:capability sys_ptrace;
+
+# Android Binder services queried by Main.java, WifiController, BluetoothController
+allow mojito_sysctrl {
+    activity_service
+    activity_task_service
+    appops_service
+    audio_service
+    audioserver_service
+    battery_service
+    batteryproperties_service
+    batterystats_service
+    bluetooth_manager_service
+    clipboard_service
+    color_display_service
+    connectivity_service
+    content_service
+    display_service
+    input_service
+    netpolicy_service
+    package_service
+    permission_service
+    power_service
+    settings_service
+    statusbar_service
+    surfaceflinger_service
+    wifi_service
+    window_service
+}:service_manager find;
+
+# AF_UNIX JSON-RPC sockets inside /mnt/linux_ipc/
+allow mojito_sysctrl mojito_linux_ipc_file:dir create_dir_perms;
+allow mojito_sysctrl mojito_linux_ipc_file:file create_file_perms;
+allow mojito_sysctrl mojito_linux_ipc_file:sock_file create_file_perms;
+type_transition mojito_sysctrl mojito_linux_ipc_file:{ dir file sock_file lnk_file } mojito_linux_ipc_file;
+
+# Peer IPC with mojito_extdisplay (/data/misc/mojito/extdisplay/ext_ctrl.sock) & vmlauncher_app
+allow mojito_sysctrl mojito_linux_data_file:dir search;
+allow mojito_sysctrl mojito_extdisplay_data_file:dir r_dir_perms;
+allow mojito_sysctrl mojito_extdisplay_data_file:file r_file_perms;
+allow mojito_sysctrl mojito_extdisplay_data_file:sock_file rw_file_perms;
+allow mojito_sysctrl mojito_extdisplay:unix_stream_socket connectto;
+allow mojito_sysctrl vmlauncher_app:unix_stream_socket { read write getattr getopt setopt shutdown };
+
+# Read-only status checks under /mnt/deb_root/tmp (stopped flag)
+allow mojito_sysctrl mojito_linux_rootfs_file:dir search;
+allow mojito_sysctrl tmpfs:dir search;
+allow mojito_sysctrl tmpfs:file r_file_perms;
+allow mojito_sysctrl mojito_linux_mgr_tmpfs:file r_file_perms;
+
+# Cgroup / cpuset / cpuctl / SM8750P Oryon 2+6 core_ctl scheduling control
+allow mojito_sysctrl cgroup:dir create_dir_perms;
+allow mojito_sysctrl cgroup:file rw_file_perms;
+allow mojito_sysctrl cgroup_v2:dir create_dir_perms;
+allow mojito_sysctrl cgroup_v2:file rw_file_perms;
+allow mojito_sysctrl sysfs_devices_system_cpu:dir r_dir_perms;
+allow mojito_sysctrl sysfs_devices_system_cpu:file rw_file_perms;
+allow mojito_sysctrl sysfs_net:dir r_dir_perms;
+allow mojito_sysctrl sysfs_net:file r_file_perms;
+
+# Read saved Bluetooth keys/device metadata if queried by BluetoothController
+allow mojito_sysctrl bluetooth_data_file:dir r_dir_perms;
+allow mojito_sysctrl bluetooth_data_file:file r_file_perms;
+
+# Trigger on-demand Linux GUI start/stop via init ctl.start$mojito_linux_*
+get_prop(mojito_sysctrl, mojito_workstation_prop)
+set_prop(mojito_sysctrl, mojito_workstation_prop)
+set_prop(mojito_sysctrl, ctl_mojito_linux_gui_prop)
+
+# Enable KGSL sampling only while a desktop counter session is live.
+typeattribute mojito_sysctrl mojito_gpu_counter_controller;

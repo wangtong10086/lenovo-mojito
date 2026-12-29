@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Stylus refresh rate adaptation (NT36536E TDDI requires <=120 Hz while writing) -->
+    <string-array name="stylus_refresh_rate_entries">
+        <item>自动（书写 120Hz / 磁吸 144Hz）</item>
+        <item>始终保持书写就绪（≤120Hz，无需蓝牙）</item>
+        <item>省电模式（60Hz）</item>
+        <item>关闭（保持 144Hz，不适配手写笔）</item>
+    </string-array>
+
+    <!-- Dolby Atmos -->
+    <string-array name="dolby_profile_entries">
+        <item>智能动态</item>
+        <item>电影</item>
+        <item>音乐</item>
+    </string-array>
+</resources>

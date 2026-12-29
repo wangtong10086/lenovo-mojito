@@ -1,0 +1,38 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# ArcSoft Face Unlock AIDL v4 HAL (android.hardware.biometrics.face@4.0-service.face)
+# TB522FU 2.5.10.076 uses vendor_biometricsface for this binary. The device
+# file_contexts here assigns it to hal_face_default.
+#
+
+# Persistent face template & calibration storage (/data/vendor/face3d_dir)
+allow hal_face_default vendor_biometricsface_data_file:dir create_dir_perms;
+allow hal_face_default vendor_biometricsface_data_file:file create_file_perms;
+
+# QSEE / Mink TEE TA (arcface_ta.mdt + .b00..b08) & CDSP/ADSP shared memory heaps
+allow hal_face_default tee_device:chr_file rw_file_perms;
+allow hal_face_default adsprpcd_file:dir r_dir_perms;
+allow hal_face_default adsprpcd_file:file r_file_perms;
+allow hal_face_default adsprpcd_file:lnk_file r_file_perms;
+allow hal_face_default dmabuf_system_heap_device:chr_file r_file_perms;
+allow hal_face_default vendor_dmabuf_system_heap_device:chr_file r_file_perms;
+allow hal_face_default vendor_dmabuf_user_contig_heap_device:chr_file r_file_perms;
+allow hal_face_default vendor_dmabuf_secure_cdsp_heap_device:chr_file r_file_perms;
+allow hal_face_default vendor_dmabuf_qseecom_heap_device:chr_file { ioctl open read };
+allow hal_face_default vendor_dmabuf_qseecom_ta_heap_device:chr_file { ioctl open read };
+
+# Front camera access via cameraserver
+allow hal_face_default fwk_camera_service:service_manager find;
+binder_call(hal_face_default, cameraserver)
+
+# ArcSoft also owns a BufferQueue. Loading its mapper requires IAllocator
+# discovery and the same graphics allocator client role as the stock HAL.
+hal_client_domain(hal_face_default, hal_graphics_allocator)
+
+# Read camera, display, face3d producer & adsprpc properties
+get_prop(hal_face_default, camera_config_prop)
+get_prop(hal_face_default, vendor_display_prop)
+get_prop(hal_face_default, vendor_face3d_producer_prop)
+get_prop(hal_face_default, vendor_adsprpc_prop)

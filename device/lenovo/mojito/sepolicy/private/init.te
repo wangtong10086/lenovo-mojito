@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow init to mount stock Lenovo /dataext partition (matches stock 2.5.10.076 system_ext policy).
+allow init dataext_file:dir mounton;

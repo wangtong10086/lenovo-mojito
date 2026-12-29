@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Compiled directly into services.core.unboosted to avoid Soong circular
+// dependencies with SystemService / LocalServices / PackageManagerInternal.
+filegroup {
+    name: "mojito-privacy-service-sources",
+    srcs: ["src/com/android/server/mojito/privacy/**/*.java"],
+    visibility: [
+        "//frameworks/base/services/core:__subpackages__",
+    ],
+}

@@ -1,0 +1,21 @@
+diff --git a/src/native/CMakeLists.txt b/src/native/CMakeLists.txt
+index 39f85f27..a9a5f4b6 100644
+--- a/src/native/CMakeLists.txt
++++ b/src/native/CMakeLists.txt
+@@ -33,6 +33,16 @@ if (COMPONENT_gui)
+ 	wrap_elf(png libpng.so)
+ 	wrap_elf(tiff libtiff.so)
+ 	wrap_elf(gif libgif.so)
++	if (PKG_CONFIG_FOUND)
++		pkg_check_modules(WEBP QUIET libwebp)
++		pkg_check_modules(WEBPDEMUX QUIET libwebpdemux)
++	endif()
++	if (WEBP_FOUND)
++		wrap_elf(webp libwebp.so OPTIONAL darling_webp_available)
++	endif()
++	if (WEBPDEMUX_FOUND)
++		wrap_elf(webpdemux libwebpdemux.so OPTIONAL darling_webpdemux_available)
++	endif()
+ 	wrap_elf(EGL libEGL.so)
+ 	wrap_elf(fontconfig libfontconfig.so)
+ 	wrap_elf(X11 libX11.so)

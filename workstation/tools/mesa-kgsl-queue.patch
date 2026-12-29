@@ -1,0 +1,421 @@
+Keep KGSL queue waits ordered and release per-submit resources.
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -23,5 +23,5 @@
+ #include "util/os_file.h"
+ #include "util/u_debug.h"
+-#include "util/u_vector.h"
++#include "util/stack_array.h"
+ #include "util/libsync.h"
+ #include "util/timespec.h"
+@@ -736,6 +736,5 @@
+    struct kgsl_syncobj dups = *s;
+    if (s->state == KGSL_SYNCOBJ_STATE_FD && s->fd >= 0) {
+-      dups.fd = dup(s->fd);
+-      assert(dups.fd >= 0);
++      dups.fd = os_dupfd_cloexec(s->fd);
+    }
+    return dups;
+@@ -916,119 +915,88 @@
+ }
+
+-#define kgsl_syncobj_foreach_state(syncobjs, filter) \
+-   for (uint32_t i = 0; sync = syncobjs[i], i < count; i++) \
+-      if (sync->state == filter)
+-
+ static VkResult
+-kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, uint32_t count, uint64_t abs_timeout_ns)
++kgsl_syncobj_wait_any(struct tu_device *device, struct kgsl_syncobj **syncobjs,
++                      uint32_t count, uint64_t abs_timeout_ns)
+ {
+-   if (count == 0)
+-      return VK_TIMEOUT;
+-   else if (count == 1)
++   if (count == 1)
+       return kgsl_syncobj_wait(device, syncobjs[0], abs_timeout_ns);
+
+-   uint32_t num_fds = 0;
++   /* A single queue is ordered. For wait-any only its earliest timestamp
++    * matters. Timestamps from different contexts are not comparable. */
+    struct tu_queue *queue = NULL;
+-   struct kgsl_syncobj *sync = NULL;
+-
+-   /* Simple case, we already have a signal one */
+-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_SIGNALED)
+-      return VK_SUCCESS;
+-
+-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_FD)
+-      num_fds++;
+-
+-   /* If we have TS from different queues we cannot compare them and would
+-    * have to convert them into FDs
+-    */
+-   bool convert_ts_to_fd = false;
+-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_TS) {
+-      if (queue != NULL && sync->queue != queue) {
+-         convert_ts_to_fd = true;
+-         break;
++   uint32_t earliest = 0;
++   bool multiple = false, has_fd = false;
++   for (uint32_t i = 0; i < count; i++) {
++      const struct kgsl_syncobj *s = syncobjs[i];
++      if (s->state == KGSL_SYNCOBJ_STATE_SIGNALED)
++         return VK_SUCCESS;
++      if (s->state == KGSL_SYNCOBJ_STATE_FD)
++         has_fd = true;
++      if (s->state != KGSL_SYNCOBJ_STATE_TS)
++         continue;
++      if (!queue) {
++         queue = s->queue;
++         earliest = s->timestamp;
++      } else if (queue == s->queue) {
++         earliest = min_ts(earliest, s->timestamp);
++      } else {
++         multiple = true;
+       }
+-      queue = sync->queue;
+    }
+
+-   /* If we have no FD nor TS syncobjs then we can return immediately */
+-   if (num_fds == 0 && queue == NULL)
++   if (!queue && !has_fd)
+       return VK_TIMEOUT;
+-
+-   VkResult result = VK_TIMEOUT;
+-
+-   struct u_vector poll_fds = { 0 };
+-   uint32_t lowest_timestamp = 0;
+-
+-   if (convert_ts_to_fd || num_fds > 0)
+-      u_vector_init(&poll_fds, 4, sizeof(struct pollfd));
+-
+-   if (convert_ts_to_fd) {
+-      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_TS) {
+-         struct pollfd *poll_fd = (struct pollfd *) u_vector_add(&poll_fds);
+-         poll_fd->fd = timestamp_to_fd(sync->queue, sync->timestamp);
+-         poll_fd->events = POLLIN;
+-      }
+-   } else {
+-      /* TSs could be merged by finding the one with the lowest timestamp */
+-      bool first_ts = true;
+-      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_TS) {
+-         if (first_ts || timestamp_cmp(sync->timestamp, lowest_timestamp)) {
+-            first_ts = false;
+-            lowest_timestamp = sync->timestamp;
+-         }
+-      }
+-
+-      if (num_fds) {
+-         struct pollfd *poll_fd = (struct pollfd *) u_vector_add(&poll_fds);
+-         poll_fd->fd = timestamp_to_fd(queue, lowest_timestamp);
+-         poll_fd->events = POLLIN;
++   if (!has_fd && !multiple)
++      return wait_timestamp_safe(device->fd, queue->msm_queue_id,
++                                 earliest, abs_timeout_ns);
++
++   STACK_ARRAY(struct pollfd, fds, count);
++   if (!fds)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Put owned timestamp snapshots before borrowed sync files. An all-FD
++    * list has no queue from which to export a timestamp. */
++   uint32_t owned = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      const struct kgsl_syncobj *s = syncobjs[i];
++      if (s->state != KGSL_SYNCOBJ_STATE_TS)
++         continue;
++      int fd = timestamp_to_fd(s->queue, multiple ? s->timestamp : earliest);
++      if (fd < 0) {
++         for (uint32_t j = 0; j < owned; j++)
++            close(fds[j].fd);
++         STACK_ARRAY_FINISH(fds);
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+       }
++      fds[owned++] = { .fd = fd, .events = POLLIN };
++      if (!multiple)
++         break;
+    }
+-
+-   if (num_fds) {
+-      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_FD) {
+-         struct pollfd *poll_fd = (struct pollfd *) u_vector_add(&poll_fds);
+-         poll_fd->fd = sync->fd;
+-         poll_fd->events = POLLIN;
+-      }
++   uint32_t num = owned;
++   for (uint32_t i = 0; i < count; i++) {
++      const struct kgsl_syncobj *s = syncobjs[i];
++      if (s->state == KGSL_SYNCOBJ_STATE_FD)
++         fds[num++] = { .fd = s->fd, .events = POLLIN };
+    }
+
+-   if (u_vector_length(&poll_fds) == 0) {
+-      result = wait_timestamp_safe(device->fd, queue->msm_queue_id,
+-                                   lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
+-   } else {
+-      int ret, i;
++   int ret;
++   do {
++      ret = poll(fds, num, get_relative_ms(abs_timeout_ns));
++   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+-      struct pollfd *fds = (struct pollfd *) poll_fds.data;
+-      uint32_t fds_count = u_vector_length(&poll_fds);
+-      do {
+-         ret = poll(fds, fds_count, get_relative_ms(abs_timeout_ns));
+-         if (ret > 0) {
+-            for (i = 0; i < fds_count; i++) {
+-               if (fds[i].revents & (POLLERR | POLLNVAL)) {
+-                  errno = EINVAL;
+-                  ret = -1;
+-                  break;
+-               }
+-            }
+-            break;
+-         } else if (ret == 0) {
+-            errno = ETIME;
++   VkResult result = ret == 0 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++   if (ret > 0) {
++      for (uint32_t i = 0; i < num; i++) {
++         if (fds[i].revents & (POLLERR | POLLNVAL | POLLHUP)) {
++            result = VK_ERROR_DEVICE_LOST;
+             break;
+          }
+-      } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+-
+-      for (uint32_t i = 0; i < fds_count - num_fds; i++)
+-         close(fds[i].fd);
+-
+-      if (ret != 0) {
+-         assert(errno == ETIME);
+-         result = VK_TIMEOUT;
+-      } else {
+-         result = VK_SUCCESS;
++         if (fds[i].revents & POLLIN)
++            result = VK_SUCCESS;
+       }
+    }
+-
+-   u_vector_finish(&poll_fds);
++   for (uint32_t i = 0; i < owned; i++)
++      close(fds[i].fd);
++   STACK_ARRAY_FINISH(fds);
+    return result;
+ }
+@@ -1077,82 +1045,54 @@
+ }
+
+-static int
+-sync_merge_close(const char *name, int fd1, int fd2, bool close_fd2)
+-{
+-   int fd = sync_merge(name, fd1, fd2);
+-   if (fd < 0)
+-      return -1;
+-
+-   close(fd1);
+-   if (close_fd2)
+-      close(fd2);
+-
+-   return fd;
+-}
+-
+-/* Merges multiple kgsl_syncobjs into a single one which is only signalled
+- * after all submitted syncobjs are signalled
+- */
+-static struct kgsl_syncobj
+-kgsl_syncobj_merge(const struct kgsl_syncobj **syncobjs, uint32_t count)
+-{
+-   struct kgsl_syncobj ret;
+-   kgsl_syncobj_init(&ret, true);
+-
+-   if (count == 0)
+-      return ret;
+-
+-   for (uint32_t i = 0; i < count; ++i) {
+-      const struct kgsl_syncobj *sync = syncobjs[i];
+-
+-      switch (sync->state) {
+-      case KGSL_SYNCOBJ_STATE_SIGNALED:
+-         break;
+-
+-      case KGSL_SYNCOBJ_STATE_UNSIGNALED:
+-         kgsl_syncobj_reset(&ret);
+-         return ret;
+-
+-      case KGSL_SYNCOBJ_STATE_TS:
+-         if (ret.state == KGSL_SYNCOBJ_STATE_TS) {
+-            if (ret.queue == sync->queue) {
+-               ret.timestamp = max_ts(ret.timestamp, sync->timestamp);
+-            } else {
+-               ret.state = KGSL_SYNCOBJ_STATE_FD;
+-               int sync_fd = kgsl_syncobj_ts_to_fd(sync);
+-               ret.fd = sync_merge_close("tu_sync", ret.fd, sync_fd, true);
+-               assert(ret.fd >= 0);
+-            }
+-         } else if (ret.state == KGSL_SYNCOBJ_STATE_FD) {
+-            int sync_fd = kgsl_syncobj_ts_to_fd(sync);
+-            ret.fd = sync_merge_close("tu_sync", ret.fd, sync_fd, true);
+-            assert(ret.fd >= 0);
+-         } else {
+-            ret = *sync;
+-         }
+-         break;
+-
+-      case KGSL_SYNCOBJ_STATE_FD:
+-         if (ret.state == KGSL_SYNCOBJ_STATE_FD) {
+-            ret.fd = sync_merge_close("tu_sync", ret.fd, sync->fd, false);
+-            assert(ret.fd >= 0);
+-         } else if (ret.state == KGSL_SYNCOBJ_STATE_TS) {
+-            ret.state = KGSL_SYNCOBJ_STATE_FD;
+-            int sync_fd = kgsl_syncobj_ts_to_fd(sync);
+-            ret.fd = sync_merge_close("tu_sync", ret.fd, sync_fd, true);
+-            assert(ret.fd >= 0);
+-         } else {
+-            ret = *sync;
+-            ret.fd = os_dupfd_cloexec(ret.fd);
+-            assert(ret.fd >= 0);
++/* A submission waits for every dependency. Keep a native timestamp while
++ * all waits are in one context. For a mixed list, convert each timestamp
++ * from its own queue and never consume an FD borrowed from a semaphore. */
++static VkResult
++kgsl_syncobj_merge(struct vk_device *device,
++                   const struct kgsl_syncobj **syncobjs, uint32_t count,
++                   struct kgsl_syncobj *out)
++{
++   kgsl_syncobj_init(out, true);
++   for (uint32_t i = 0; i < count; i++) {
++      const struct kgsl_syncobj *s = syncobjs[i];
++      if (s->state == KGSL_SYNCOBJ_STATE_SIGNALED)
++         continue;
++      if (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
++         kgsl_syncobj_destroy(out);
++         return vk_device_set_lost(device, "KGSL wait without a signal");
++      }
++
++      if (out->state == KGSL_SYNCOBJ_STATE_SIGNALED) {
++         *out = *s;
++         if (s->state == KGSL_SYNCOBJ_STATE_FD) {
++            out->fd = os_dupfd_cloexec(s->fd);
++            if (out->fd < 0)
++               return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+          }
+-         break;
+-
+-      default:
+-         UNREACHABLE("invalid syncobj state");
++         continue;
+       }
+-   }
+
+-   return ret;
++      if (out->state == KGSL_SYNCOBJ_STATE_TS &&
++          s->state == KGSL_SYNCOBJ_STATE_TS && out->queue == s->queue) {
++         out->timestamp = max_ts(out->timestamp, s->timestamp);
++         continue;
++      }
++
++      const bool export_right = s->state == KGSL_SYNCOBJ_STATE_TS;
++      int left = out->state == KGSL_SYNCOBJ_STATE_TS ?
++                    kgsl_syncobj_ts_to_fd(out) : out->fd;
++      int right = export_right ? kgsl_syncobj_ts_to_fd(s) : s->fd;
++      int merged = left >= 0 && right >= 0 ?
++                      sync_merge("tu_sync", left, right) : -1;
++      if (left >= 0)
++         close(left);
++      if (export_right && right >= 0)
++         close(right);
++      out->state = KGSL_SYNCOBJ_STATE_FD;
++      out->fd = merged;
++      if (merged < 0)
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   return VK_SUCCESS;
+ }
+
+@@ -1456,8 +1396,9 @@
+       wait_semaphores[wait_count] = &last_submit_sync;
+
+-      struct kgsl_syncobj wait_sync =
+-         kgsl_syncobj_merge(wait_semaphores, wait_count + 1);
+-      assert(wait_sync.state !=
+-             KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
++      struct kgsl_syncobj wait_sync;
++      VkResult result = kgsl_syncobj_merge(&queue->device->vk, wait_semaphores,
++                                          wait_count + 1, &wait_sync);
++      if (result != VK_SUCCESS)
++         return result;
+
+       if (signal_count == 1) {
+@@ -1479,4 +1420,8 @@
+             kgsl_syncobj_reset(signal_sync);
+             *signal_sync = kgsl_syncobj_dup(&wait_sync);
++            if (signal_sync->state == KGSL_SYNCOBJ_STATE_FD && signal_sync->fd < 0) {
++               kgsl_syncobj_destroy(&wait_sync);
++               return vk_error(queue->device, VK_ERROR_OUT_OF_HOST_MEMORY);
++            }
+          }
+
+@@ -1489,5 +1434,16 @@
+    }
+
+-   VkResult result = VK_SUCCESS;
++   const struct kgsl_syncobj *wait_semaphores[wait_count];
++   for (uint32_t i = 0; i < wait_count; i++) {
++      wait_semaphores[i] =
++         &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)
++             ->syncobj;
++   }
++
++   struct kgsl_syncobj wait_sync;
++   VkResult result = kgsl_syncobj_merge(&queue->device->vk, wait_semaphores,
++                                       wait_count, &wait_sync);
++   if (result != VK_SUCCESS)
++      return result;
+
+    if (submit->bind_cmds.size != 0)
+@@ -1502,12 +1458,7 @@
+    }
+
+-   uint32_t obj_count = 0;
+-   if (u_trace_submission_data)
+-      obj_count++;
+-
+-   struct kgsl_command_object *objs = (struct kgsl_command_object *)
+-      vk_alloc(&queue->device->vk.alloc, sizeof(*objs) * obj_count,
+-               alignof(*objs), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+-
++   /* KGSL consumes the optional profiling descriptor in the ioctl. Do
++    * not leak a zero-sized allocation on every ordinary queue submit. */
++   struct kgsl_command_object objs[1];
+    struct kgsl_cmdbatch_profiling_buffer *profiling_buffer = NULL;
+    uint32_t obj_idx = 0;
+@@ -1527,16 +1478,4 @@
+    }
+
+-   const struct kgsl_syncobj *wait_semaphores[wait_count];
+-   for (uint32_t i = 0; i < wait_count; i++) {
+-      wait_semaphores[i] =
+-         &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)
+-             ->syncobj;
+-   }
+-
+-   struct kgsl_syncobj wait_sync =
+-      kgsl_syncobj_merge(wait_semaphores, wait_count);
+-   assert(wait_sync.state !=
+-          KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
+-
+    struct kgsl_cmd_syncpoint_timestamp ts;
+    struct kgsl_cmd_syncpoint_fence fn;
+@@ -1679,6 +1618,4 @@
+ #endif
+
+-   kgsl_syncobj_destroy(&wait_sync);
+-
+    if (ret) {
+       result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n",
+@@ -1707,4 +1644,5 @@
+
+ fail_submit:
++   kgsl_syncobj_destroy(&wait_sync);
+    if (result != VK_SUCCESS && u_trace_submission_data) {
+       mtx_lock(&queue->device->kgsl_profiling_mutex);

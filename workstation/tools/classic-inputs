@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Recover exactly six pinned upstream optional Classic files from the verified offline guest."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = "/opt/mojito-darling/0.1.0-preview.1-e0fbd6d0bbf6aa49/libexec/darling"
+PACKED = "8164395bdfe1d9d2cb6072de3131b2ad05d774c74b37b27850a53fd2ebde3543"
+EXPANDED = "9e1bf894e87cce5e0f567f89f85c5684c4fd8cfbfe81d8adcaa516a67e1468d5"
+
+
+def check(path, expected):
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+            raise ValueError("Digest mismatch for " + path.name)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("guest", type=Path, help="the release root_part.zst")
+    p.add_argument("output", type=Path, help="new Classic build-input directory")
+    args = p.parse_args()
+    os.umask(0o077)
+    if args.output.is_symlink() or args.output.exists() or os.geteuid() == 0:
+        p.error("Use a new directory and run as an ordinary user")
+    check(args.guest, PACKED)
+    tool = shutil.which("debugfs") or "/usr/sbin/debugfs"
+    args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        folder = Path(tmp).resolve()
+        image = folder / "guest.ext4"
+        subprocess.run(["zstd", "-dq", "--sparse", "--memory=256MB", "-o", image,
+                        "--", args.guest.resolve()], check=True)
+        if image.stat().st_size != 24 << 30:
+            raise ValueError("Not the preview guest")
+        check(image, EXPANDED)
+        subprocess.run([shutil.which("e2fsck") or "/usr/sbin/e2fsck", "-fn", image], check=True)
+        print("Checked compressed and expanded guest and ext4 filesystem", flush=True)
+        pairs = (HERE / "darling-build/classic-20261221.sha256").read_text().splitlines()
+        if len(pairs) != 6:
+            raise ValueError("Unexpected Classic file count")
+        for row in pairs:
+            sha, rel = row.split("  ", 1)
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]+", rel) or ".." in rel or
+                    not re.fullmatch("[a-f0-9]{64}", sha)):
+                raise ValueError("Invalid input name or digest")
+            subprocess.run([tool, "-R", "dump " + ROOT + "/" + rel + " member", "guest.ext4"],
+                           cwd=folder, check=True, stdout=subprocess.DEVNULL)
+            member = folder / "member"
+            check(member, sha)
+            out = folder / "classic/libexec/darling" / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            member.chmod(0o644 if rel.endswith((".txt", ".rsrc")) else 0o755)
+            member.rename(out)
+        (folder / "classic").rename(args.output)
+    print("Verified six upstream Classic inputs", flush=True)
+
+
+if __name__ == "__main__":
+    main()

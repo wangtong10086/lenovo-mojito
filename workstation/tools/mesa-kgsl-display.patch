@@ -1,0 +1,66 @@
+Do not advertise direct display on KGSL-only Turnip builds.
+
+Enabling KHR_display causes tu_knl_kgsl_load to reject the instance during
+physical device discovery. This includes applications that enable all
+advertised instance extensions. Keep the window-system and headless
+extensions, and leave multi-backend builds unchanged.
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -90,16 +90,24 @@
+     return VK_SUCCESS;
+ }
+
++// KGSL has no DRM master or display enumeration. Advertising KHR_display
++// here would make tu_knl_kgsl_load reject instances that enable it.
++#if defined(TU_HAS_KGSL) && !defined(TU_HAS_MSM) && !defined(TU_HAS_VIRTIO)
++static constexpr bool tu_has_display = false;
++#else
++static constexpr bool tu_has_display = true;
++#endif
++
+ static const struct vk_instance_extension_table tu_instance_extensions_supported = { .table = {
+    .KHR_device_group_creation           = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+-   .KHR_display                         = true,
++   .KHR_display                         = tu_has_display,
+ #endif
+    .KHR_external_fence_capabilities     = true,
+    .KHR_external_memory_capabilities    = true,
+    .KHR_external_semaphore_capabilities = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+-   .KHR_get_display_properties2         = true,
++   .KHR_get_display_properties2         = tu_has_display,
+ #endif
+    .KHR_get_physical_device_properties2 = true,
+ #ifdef TU_USE_WSI_PLATFORM
+@@ -118,16 +126,16 @@
+    .KHR_xlib_surface                    = true,
+ #endif
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+-   .EXT_acquire_drm_display             = true,
++   .EXT_acquire_drm_display             = tu_has_display,
+ #endif
+ #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+-   .EXT_acquire_xlib_display            = true,
++   .EXT_acquire_xlib_display            = tu_has_display,
+ #endif
+    .EXT_debug_report                    = true,
+    .EXT_debug_utils                     = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+-   .EXT_direct_mode_display             = true,
+-   .EXT_display_surface_counter         = true,
++   .EXT_direct_mode_display             = tu_has_display,
++   .EXT_display_surface_counter         = tu_has_display,
+ #endif
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+    .EXT_headless_surface                = true,
+@@ -287,7 +295,7 @@
+       .EXT_device_address_binding_report = true,
+       .EXT_device_memory_report = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+-      .EXT_display_control = true,
++      .EXT_display_control = tu_has_display,
+ #endif
+       .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_extended_dynamic_state = true,

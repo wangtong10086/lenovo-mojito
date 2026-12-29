@@ -1,0 +1,435 @@
+diff --git a/Source/JavaScriptCore/llint/LLIntOfflineAsmConfig.h b/Source/JavaScriptCore/llint/LLIntOfflineAsmConfig.h
+index 12d20291..860d2dcb 100644
+--- a/Source/JavaScriptCore/llint/LLIntOfflineAsmConfig.h
++++ b/Source/JavaScriptCore/llint/LLIntOfflineAsmConfig.h
+@@ -161,7 +161,7 @@
+ #define OFFLINE_ASM_WEBASSEMBLY_BBQJIT 0
+ #endif
+ 
+-#if HAVE(FAST_TLS)
++#if HAVE(FAST_TLS) && ENABLE(FAST_TLS_JIT)
+ #define OFFLINE_ASM_HAVE_FAST_TLS 1
+ #else
+ #define OFFLINE_ASM_HAVE_FAST_TLS 0
+diff --git a/Source/WTF/wtf/Gigacage.h b/Source/WTF/wtf/Gigacage.h
+index ec4aebfe..4331e02b 100644
+--- a/Source/WTF/wtf/Gigacage.h
++++ b/Source/WTF/wtf/Gigacage.h
+@@ -36,7 +36,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
+ namespace Gigacage {
+ 
+-#if PLATFORM(IOS_FAMILY) || CPU(ADDRESS32)
++#if PLATFORM(IOS_FAMILY) || CPU(ADDRESS32) || ((defined(DARLING) || defined(DARLING_WEBKIT)) && CPU(ARM64))
+ constexpr bool hasCapacityToUseLargeGigacage = false;
+ #else
+ constexpr bool hasCapacityToUseLargeGigacage = true;
+diff --git a/Source/WTF/wtf/PlatformEnable.h b/Source/WTF/wtf/PlatformEnable.h
+index 9c20eb45..98cdf46b 100644
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -815,7 +815,8 @@
+ #define ENABLE_CONCURRENT_JS 1
+ #endif
+ 
+-#if (CPU(X86_64) || CPU(ARM64)) && HAVE(FAST_TLS)
++/* DARLING: a value the build sets is kept. */
++#if !defined(ENABLE_FAST_TLS_JIT) && (CPU(X86_64) || CPU(ARM64)) && HAVE(FAST_TLS)
+ #define ENABLE_FAST_TLS_JIT 1
+ #endif
+ 
+diff --git a/Source/WTF/wtf/PlatformHave.h b/Source/WTF/wtf/PlatformHave.h
+index 1581c907..7fb7f4c0 100644
+--- a/Source/WTF/wtf/PlatformHave.h
++++ b/Source/WTF/wtf/PlatformHave.h
+@@ -96,7 +96,8 @@
+ #define HAVE_AUDIT_TOKEN 1
+ #endif
+ 
+-#if PLATFORM(COCOA)
++/* DARLING: a value the build sets is kept. */
++#if PLATFORM(COCOA) && !defined(HAVE_REMAP_JIT)
+ #define HAVE_REMAP_JIT 1
+ #endif
+ 
+@@ -271,8 +272,9 @@
+ #if __has_include(<pthread/tsd_private.h>)
+ #define HAVE_FAST_TLS 1
+ 
+-#if PLATFORM(MAC) \
+-    || ((PLATFORM(IOS) || PLATFORM(VISION)) && !PLATFORM(IOS_FAMILY_SIMULATOR) && !PLATFORM(MACCATALYST))
++/* DARLING: a value the build sets is kept. */
++#if !defined(HAVE_SIMPLIFIED_FAST_TLS_BASE) && (PLATFORM(MAC) \
++    || ((PLATFORM(IOS) || PLATFORM(VISION)) && !PLATFORM(IOS_FAMILY_SIMULATOR) && !PLATFORM(MACCATALYST)))
+ #define HAVE_SIMPLIFIED_FAST_TLS_BASE 1
+ #endif
+ 
+diff --git a/Source/WTF/wtf/PlatformUse.h b/Source/WTF/wtf/PlatformUse.h
+index ed76ccdf..3f2835ad 100644
+--- a/Source/WTF/wtf/PlatformUse.h
++++ b/Source/WTF/wtf/PlatformUse.h
+@@ -156,7 +156,8 @@
+ #define USE_BUILTIN_FRAME_ADDRESS 1
+ #endif
+ 
+-#if OS(DARWIN) && CPU(ARM64) && HAVE(REMAP_JIT)
++/* DARLING: a value the build sets is kept. */
++#if OS(DARWIN) && CPU(ARM64) && HAVE(REMAP_JIT) && !defined(USE_EXECUTE_ONLY_JIT_WRITE_FUNCTION)
+ #define USE_EXECUTE_ONLY_JIT_WRITE_FUNCTION 1
+ #endif
+ 
+@@ -277,7 +278,8 @@
+ #endif
+ 
+ // Use OS(MACOS) to pick up JSCOnly ports on Mac.
+-#if OS(MACOS) || PLATFORM(MACCATALYST) || (PLATFORM(IOS_FAMILY) && TARGET_OS_SIMULATOR)
++/* DARLING: a value the build sets is kept. */
++#if !defined(USE_PTHREAD_JIT_PERMISSIONS_API) && (OS(MACOS) || PLATFORM(MACCATALYST) || (PLATFORM(IOS_FAMILY) && TARGET_OS_SIMULATOR))
+ #if USE(APPLE_INTERNAL_SDK)
+ /* Always use the macro on internal builds */
+ #define USE_PTHREAD_JIT_PERMISSIONS_API 0 
+diff --git a/Source/WebCore/PAL/pal/spi/mac/QuickLookMacSPI.h b/Source/WebCore/PAL/pal/spi/mac/QuickLookMacSPI.h
+index e891af7a..ff943366 100644
+--- a/Source/WebCore/PAL/pal/spi/mac/QuickLookMacSPI.h
++++ b/Source/WebCore/PAL/pal/spi/mac/QuickLookMacSPI.h
+@@ -41,6 +41,7 @@ DECLARE_SYSTEM_HEADER
+ 
+ #else
+ 
++#ifndef _QUICKLOOKUI_QLPREVIEWMENUITEM_H_
+ @protocol QLPreviewMenuItemDelegate <NSObject>
+ @optional
+ 
+@@ -67,6 +68,16 @@ typedef NS_ENUM(NSInteger, QLPreviewStyle) {
+ @property (assign) id<QLPreviewMenuItemDelegate> delegate;
+ @property QLPreviewStyle previewStyle;
+ @end
++#else
++typedef NS_ENUM(NSInteger, QLPreviewStyle) {
++    QLPreviewStyleStandaloneWindow,
++    QLPreviewStylePopover
++};
++
++@interface QLPreviewMenuItem (DarlingWebKitSPI)
++@property QLPreviewStyle previewStyle;
++@end
++#endif
+ 
+ @interface QLItem : NSObject <QLPreviewItem>
+ @property (nonatomic, copy) NSDictionary* previewOptions;
+diff --git a/Source/WebCore/platform/MIMETypeRegistry.cpp b/Source/WebCore/platform/MIMETypeRegistry.cpp
+index e690c0aa..ec59d042 100644
+--- a/Source/WebCore/platform/MIMETypeRegistry.cpp
++++ b/Source/WebCore/platform/MIMETypeRegistry.cpp
+@@ -474,16 +474,32 @@ std::unique_ptr<MIMETypeRegistryThreadGlobalData> MIMETypeRegistry::createMIMETy
+ #if PLATFORM(COCOA)
+     RetainPtr<CFArrayRef> supportedTypes = adoptCF(CGImageDestinationCopyTypeIdentifiers());
+     HashSet<String, ASCIICaseInsensitiveHash> supportedImageMIMETypesForEncoding;
+-    CFIndex count = CFArrayGetCount(supportedTypes.get());
+-    for (CFIndex i = 0; i < count; i++) {
+-        RetainPtr supportedType = checked_cf_cast<CFStringRef>(CFArrayGetValueAtIndex(supportedTypes.get(), i));
+-        if (!isSupportedImageType(supportedType.get()))
+-            continue;
+-        String mimeType = MIMETypeForImageType(supportedType.get());
+-        if (mimeType.isEmpty())
+-            continue;
+-        supportedImageMIMETypesForEncoding.add(mimeType);
++    if (supportedTypes) {
++        CFIndex count = CFArrayGetCount(supportedTypes.get());
++        for (CFIndex i = 0; i < count; i++) {
++            RetainPtr supportedType = checked_cf_cast<CFStringRef>(CFArrayGetValueAtIndex(supportedTypes.get(), i));
++            if (!isSupportedImageType(supportedType.get()))
++                continue;
++            String mimeType = MIMETypeForImageType(supportedType.get());
++            if (mimeType.isEmpty())
++                continue;
++            supportedImageMIMETypesForEncoding.add(mimeType);
++        }
++    }
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    // DARLING: Onyx2D's O2ImageDestinationCopyTypeIdentifiers() may return NULL when
++    // ImageIO destination enumeration is unimplemented; fall back to core supported types
++    // instead of crashing or reporting zero encodable image MIME types.
++    if (supportedImageMIMETypesForEncoding.isEmpty()) {
++        supportedImageMIMETypesForEncoding.add("image/png"_s);
++        supportedImageMIMETypesForEncoding.add("image/jpeg"_s);
++        supportedImageMIMETypesForEncoding.add("image/tiff"_s);
++        supportedImageMIMETypesForEncoding.add("image/gif"_s);
++        supportedImageMIMETypesForEncoding.add("image/bmp"_s);
++        if (isSupportedImageType("org.webmproject.webp"_s) || isSupportedImageType("public.webp"_s))
++            supportedImageMIMETypesForEncoding.add("image/webp"_s);
+     }
++#endif
+ #else
+     HashSet<String, ASCIICaseInsensitiveHash> supportedImageMIMETypesForEncoding = std::initializer_list<String> {
+ #if USE(CG)
+diff --git a/Source/WebCore/platform/graphics/cg/UTIRegistry.mm b/Source/WebCore/platform/graphics/cg/UTIRegistry.mm
+index 7d33db2c..9bb451cd 100644
+--- a/Source/WebCore/platform/graphics/cg/UTIRegistry.mm
++++ b/Source/WebCore/platform/graphics/cg/UTIRegistry.mm
+@@ -52,6 +52,8 @@ template<std::size_t size>
+ static MemoryCompactLookupOnlyRobinHoodHashSet<String> filterSupportedImageTypes(const std::array<ASCIILiteral, size>& imageTypes)
+ {
+     auto systemSupportedCFImageTypes = adoptCF(CGImageSourceCopyTypeIdentifiers());
++    if (!systemSupportedCFImageTypes)
++        return { };
+     CFIndex count = CFArrayGetCount(systemSupportedCFImageTypes.get());
+ 
+     HashSet<String> systemSupportedImageTypes;
+diff --git a/Source/WebKit/UIProcess/mac/WebViewImpl.h b/Source/WebKit/UIProcess/mac/WebViewImpl.h
+index 17748f6c..e31f43c6 100644
+--- a/Source/WebKit/UIProcess/mac/WebViewImpl.h
++++ b/Source/WebKit/UIProcess/mac/WebViewImpl.h
+@@ -1057,6 +1057,9 @@ ALLOW_DEPRECATED_DECLARATIONS_END
+ 
+     std::optional<Vector<WebCore::KeypressCommand>> m_collectedKeypressCommands;
+     std::optional<NSRange> m_stagedMarkedRange;
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    bool m_hasDarlingMarkedText { false };
++#endif
+     Vector<CompletionHandler<void()>> m_interpretKeyEventHoldingTank;
+ 
+     String m_lastStringForCandidateRequest;
+diff --git a/Source/WebKit/UIProcess/mac/WebViewImpl.mm b/Source/WebKit/UIProcess/mac/WebViewImpl.mm
+index b400c41e..e51176b1 100644
+--- a/Source/WebKit/UIProcess/mac/WebViewImpl.mm
++++ b/Source/WebKit/UIProcess/mac/WebViewImpl.mm
+@@ -2930,6 +2930,15 @@ void WebViewImpl::selectionDidChange()
+         RetainPtr<NSInspectorBar> inspectorBar = window.get().inspectorBar;
+         if (inspectorBar.get().visible)
+             [inspectorBar _update];
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++        // DARLING: Notify AppKit's Wayland/X11 CGS input method bridge (zwp_text_input_v3)
++        // whenever HTML contentEditable focus or caret geometry changes, since WKWebView
++        // becomes firstResponder before WebContent reports isContentEditable=true.
++        if (!m_page->editorState().isContentEditable)
++            m_hasDarlingMarkedText = false;
++        if (RetainPtr context = [m_view.get() _web_superInputContext])
++            [context invalidateCharacterCoordinates];
++#endif
+     }
+ 
+     [m_view.get() _web_editorStateDidChange];
+@@ -5430,6 +5439,9 @@ void WebViewImpl::insertText(id string, NSRange replacementRange)
+ 
+         m_page->insertTextAsync(eventText, replacementRange, WTF::move(options));
+     }
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    m_hasDarlingMarkedText = false;
++#endif
+ }
+ 
+ void WebViewImpl::selectedRangeWithCompletionHandler(void(^completionHandlerPtr)(NSRange selectedRange))
+@@ -5551,6 +5563,9 @@ void WebViewImpl::unmarkText()
+ {
+     LOG(TextInput, "unmarkText");
+ 
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    m_hasDarlingMarkedText = false;
++#endif
+     m_page->confirmCompositionAsync();
+ }
+ 
+@@ -5747,6 +5762,9 @@ void WebViewImpl::setMarkedText(id string, NSRange selectedRange, NSRange replac
+     }
+ #endif
+ 
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    m_hasDarlingMarkedText = [text length] > 0;
++#endif
+     m_page->setCompositionAsync(text.get(), WTF::move(underlines), WTF::move(highlights), { }, selectedRange, replacementRange);
+ }
+ 
+@@ -5863,20 +5881,40 @@ void WebViewImpl::showInlinePredictionsForCandidates(NSArray<NSTextCheckingResul
+ 
+ NSRange WebViewImpl::selectedRange()
+ {
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    // DARLING: AppKit's NSTextInputContext (BackendInputMethod) queries the synchronous
++    // NSTextInputClient methods to drive Wayland zwp_text_input_v3 preedit/commit/cursor rect.
++    auto& editorState = m_page->editorState();
++    if (!editorState.isContentEditable)
++        return NSMakeRange(NSNotFound, 0);
++    NSUInteger length = editorState.hasPostLayoutData() ? static_cast<NSUInteger>(editorState.postLayoutData->selectedTextLength) : 0;
++    return NSMakeRange(0, length);
++#else
+     // FIXME: (rdar://123703512) Re-add the `ASSERT_NOT_REACHED` assertion when possible.
+     return NSMakeRange(NSNotFound, 0);
++#endif
+ }
+ 
+ bool WebViewImpl::hasMarkedText()
+ {
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    return m_hasDarlingMarkedText || m_page->editorState().hasComposition;
++#else
+     ASSERT_NOT_REACHED();
+     return NO;
++#endif
+ }
+ 
+ NSRange WebViewImpl::markedRange()
+ {
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    if (!hasMarkedText())
++        return NSMakeRange(NSNotFound, 0);
++    return m_stagedMarkedRange ? *m_stagedMarkedRange : NSMakeRange(0, 0);
++#else
+     ASSERT_NOT_REACHED();
+     return NSMakeRange(NSNotFound, 0);
++#endif
+ }
+ 
+ NSAttributedString *WebViewImpl::attributedSubstringForProposedRange(NSRange nsRange, NSRangePointer actualRange)
+@@ -5893,8 +5931,27 @@ NSUInteger WebViewImpl::characterIndexForPoint(NSPoint point)
+ 
+ NSRect WebViewImpl::firstRectForCharacterRange(NSRange range, NSRangePointer actualRange)
+ {
++#if defined(DARLING) || defined(DARLING_WEBKIT)
++    if (actualRange)
++        *actualRange = range;
++    auto& editorState = m_page->editorState();
++    if (!editorState.hasPostLayoutData())
++        return NSZeroRect;
++    RetainPtr view = m_view.get();
++    RetainPtr window = [view window];
++    if (!view || !window)
++        return NSZeroRect;
++    WebCore::FloatRect selectionRect = m_page->selectionBoundingRectInRootViewCoordinates();
++    if (selectionRect.isEmpty())
++        selectionRect = WebCore::FloatRect { editorState.postLayoutData->selectionBoundingRect };
++    if (selectionRect.isEmpty())
++        return NSZeroRect;
++    NSRect resultRect = [view convertRect:selectionRect toView:nil];
++    return [window convertRectToScreen:resultRect];
++#else
+     ASSERT_NOT_REACHED();
+     return NSZeroRect;
++#endif
+ }
+ 
+ bool WebViewImpl::performKeyEquivalent(NSEvent *event)
+diff --git a/Source/bmalloc/bmalloc/Gigacage.h b/Source/bmalloc/bmalloc/Gigacage.h
+index 147d8c2d..22467f97 100644
+--- a/Source/bmalloc/bmalloc/Gigacage.h
++++ b/Source/bmalloc/bmalloc/Gigacage.h
+@@ -64,7 +64,10 @@ BINLINE const char* name(Kind kind)
+     return nullptr;
+ }
+ 
+-#if BPLATFORM(IOS_FAMILY) || BCPU(ADDRESS32)
++// DARLING: Linux ARM64 kernels with CONFIG_ARM64_VA_BITS=39 only have 512 GiB of user VA;
++// use the 16 GiB Gigacage (32 GiB over-map) instead of 64 GiB (128 GiB over-map) and allow
++// allocation failure to degrade gracefully as on BOS(LINUX).
++#if BPLATFORM(IOS_FAMILY) || BCPU(ADDRESS32) || ((defined(DARLING) || defined(DARLING_WEBKIT)) && BCPU(ARM64))
+ constexpr bool hasCapacityToUseLargeGigacage = false;
+ #else
+ constexpr bool hasCapacityToUseLargeGigacage = true;
+@@ -77,8 +80,8 @@ constexpr size_t maximumCageSizeReductionForSlide = hasCapacityToUseLargeGigacag
+ 
+ 
+ // In Linux, if `vm.overcommit_memory = 2` is specified, mmap with large size can fail if it exceeds the size of RAM.
+-// So we specify GIGACAGE_ALLOCATION_CAN_FAIL = 1.
+-#if BOS(LINUX)
++// So we specify GIGACAGE_ALLOCATION_CAN_FAIL = 1. Darling runs on Linux kernels too (including 39-bit VA ARM64).
++#if BOS(LINUX) || defined(DARLING) || defined(DARLING_WEBKIT)
+ #define GIGACAGE_ALLOCATION_CAN_FAIL 1
+ #else
+ #define GIGACAGE_ALLOCATION_CAN_FAIL 0
+diff --git a/Source/cmake/OptionsMac.cmake b/Source/cmake/OptionsMac.cmake
+index fb129cef..81d61684 100644
+--- a/Source/cmake/OptionsMac.cmake
++++ b/Source/cmake/OptionsMac.cmake
+@@ -6,6 +6,36 @@ set(MACOSX_FRAMEWORK_BUNDLE_VERSION 615.1.1+)
+ # DARLING: Darling's SDK is not Apple's internal SDK, but it has some of the
+ # headers that WTF looks for to detect one (see wtf/PlatformUse.h).
+ if (DARLING)
++    # Use DARLING_WEBKIT (not global DARLING, which causes SDK <CoreGraphics/CGEvent.h>
++    # to pull in CoreGraphicsPrivate.h and conflict with PAL's CoreGraphicsSPI.h), while:
++    # - overlaying <os/tsd.h> so it sees DARLING=1 and emits Darling's Linux ARM64 TSD
++    #   fast path (TPIDR_EL0 + __darling_tsd_slot_offset) instead of Apple TPIDRRO_EL0,
++    # - defining PLATFORM_MacOSX=1 so <mach/arm/vm_param.h> uses macOS 47-bit
++    #   MACH_VM_MAX_ADDRESS_RAW (0x7FFFFE000000) instead of iOS's 36-bit 63 GiB ceiling
++    #   (0xFC0000000), fixing WTF::Packed/bmalloc::Packed truncation on 39-bit+ ARM64 VA.
++    add_definitions(-DDARLING_WEBKIT=1 -DPLATFORM_MacOSX=1)
++    include_directories(BEFORE SYSTEM "${CMAKE_SOURCE_DIR}/darling/overlay-include")
++    if (WTF_CPU_ARM64 OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
++        # On Darling ARM64 Linux, Apple's separated W^X heap calls mach_vm_remap
++        # on the entire 512 MiB JIT pool (copying 512 MiB into a memfd per WebContent
++        # process) and sets VM_PROT_EXECUTE on an execute-only write thunk, while
++        # Apple APRR/SPRR pthread_jit_write_protect_np is unavailable. Match Linux
++        # ARM64 WebKit: use a single lazy MAP_NORESERVE RWX JIT pool (128 MiB) with
++        # Darling's native sys_icache_invalidate (dc cvau / ic ivau).
++        add_definitions(
++            -DENABLE_SEPARATED_WX_HEAP=0
++            -DHAVE_REMAP_JIT=0
++            -DUSE_EXECUTE_ONLY_JIT_WRITE_FUNCTION=0
++            -DUSE_PTHREAD_JIT_PERMISSIONS_API=0
++            -DFIXED_EXECUTABLE_MEMORY_POOL_SIZE_IN_MB=128
++            # Prevent JSC JIT and LLInt offlineasm from emitting raw TPIDRRO_EL0
++            # instructions at runtime (mldr cannot rewrite JIT code).
++            -DENABLE_FAST_TLS_JIT=0
++            -DHAVE_SIMPLIFIED_FAST_TLS_BASE=0
++            # Conserve contiguous aligned VA on CONFIG_ARM64_VA_BITS=39 kernels.
++            -DSTRUCTURE_HEAP_ADDRESS_SIZE_IN_MB=1024
++        )
++    endif ()
+     add_definitions(-DUSE_APPLE_INTERNAL_SDK=0)
+     # It does have os/lock_private.h, which libpas uses for its locks when
+     # it can (pas_lock.h). Without OS_UNFAIR_LOCK_INLINE the header leaves
+diff --git a/darling/overlay-include/os/tsd.h b/darling/overlay-include/os/tsd.h
+new file mode 100644
+index 00000000..af395a94
+--- /dev/null
++++ b/darling/overlay-include/os/tsd.h
+@@ -0,0 +1,15 @@
++/*
++ * DARLING: Force Darling's Linux ARM64 TSD implementation in <os/tsd.h> without
++ * defining DARLING globally. Defining DARLING globally causes Darling's SDK
++ * <CoreGraphics/CGEvent.h> to pull in <CoreGraphics/CoreGraphicsPrivate.h>,
++ * which conflicts with WebKit's PAL CoreGraphicsSPI.h.
++ */
++#if !defined(DARLING)
++#define _DARLING_WEBKIT_TEMP_DARLING 1
++#define DARLING 1
++#endif
++#include_next <os/tsd.h>
++#if defined(_DARLING_WEBKIT_TEMP_DARLING)
++#undef DARLING
++#undef _DARLING_WEBKIT_TEMP_DARLING
++#endif
+diff --git a/Source/WebKit/Shared/WebWheelEventCoalescer.cpp b/Source/WebKit/Shared/WebWheelEventCoalescer.cpp
+index e44e04dd..6f8b1e37 100644
+--- a/Source/WebKit/Shared/WebWheelEventCoalescer.cpp
++++ b/Source/WebKit/Shared/WebWheelEventCoalescer.cpp
+@@ -31,6 +31,9 @@
+ #include "WebEventConversion.h"
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/TextStream.h>
++#if USE(APPKIT) && defined(DARLING_WEBKIT)
++#include <objc/runtime.h>
++#endif
+ 
+ namespace WebKit {
+ 
+@@ -147,6 +150,20 @@ bool WebWheelEventCoalescer::shouldDispatchEvent(const NativeWebWheelEvent& even
+     m_wheelEventQueue.append(event);
+ 
+     if (!m_eventsBeingProcessed.isEmpty()) {
++#if USE(APPKIT) && defined(DARLING_WEBKIT)
++        // AppKit splits a discrete wheel notch into short steps. Waiting for
++        // each page reply can turn ten of them back into a single large jump.
++        // Use the existing in-flight FIFO for consecutive matching steps only.
++        // Fall back to normal coalescing under sustained back pressure.
++        static Class stepClass = objc_lookUpClass("DarlingWebWheelStep");
++        if (stepClass && m_wheelEventQueue.size() == 1 && m_eventsBeingProcessed.size() < 16
++            && object_getClass(reinterpret_cast<id>(event.nativeEvent())) == stepClass) {
++            const auto& previous = m_eventsBeingProcessed.last()->last();
++            if (object_getClass(reinterpret_cast<id>(previous.nativeEvent())) == stepClass
++                && canCoalesce(previous, event) && previous.delta().height() * event.delta().height() > 0)
++                return true;
++        }
++#endif
+         if (!shouldDispatchEventNow(m_wheelEventQueue.last())) {
+             LOG_WITH_STREAM(WheelEvents, stream << "WebWheelEventCoalescer::shouldDispatchEvent -  " << m_wheelEventQueue.size() << " events queued; not dispatching");
+             return false;

@@ -1,0 +1,120 @@
+diff --git a/media/codec2/vndk/C2Fence.cpp b/media/codec2/vndk/C2Fence.cpp
+index fe8a9eb374869f5c168ab89156745574c08a3937..275e4f9f867ae95f8965bd1e2862ccbbcf398119 100644
+--- a/media/codec2/vndk/C2Fence.cpp
++++ b/media/codec2/vndk/C2Fence.cpp
+@@ -472,6 +472,10 @@ std::vector<int> ExtractFdsFromCodec2SyncFence(const C2Fence& fence) {
+     return retFds;
+ }
+ 
++C2Fence _C2FenceFactory::CreateSyncFence(int fenceFd) {
++    return CreateSyncFence(fenceFd, true);
++}
++
+ C2Fence _C2FenceFactory::CreateSyncFence(int fenceFd, bool validate) {
+     std::shared_ptr<C2Fence::Impl> p;
+     if (fenceFd >= 0) {
+diff --git a/media/codec2/vndk/include/C2FenceFactory.h b/media/codec2/vndk/include/C2FenceFactory.h
+index cabd5d91cd6124de1f7bafdaca601c54ff8a3ca4..c2ed31af5c1fb927d81253ee52a510d6c45bd728 100644
+--- a/media/codec2/vndk/include/C2FenceFactory.h
++++ b/media/codec2/vndk/include/C2FenceFactory.h
+@@ -67,7 +67,8 @@ struct _C2FenceFactory {
+      * \param validate          If true, the fence fd will be validated to ensure
+      *                          it is a valid pending sync fence fd.
+      */
+-    static C2Fence CreateSyncFence(int fenceFd, bool validate = true);
++    static C2Fence CreateSyncFence(int fenceFd);
++    static C2Fence CreateSyncFence(int fenceFd, bool validate);
+ 
+     /*
+      * Create C2Fence from list of sync fence fds, while also merging them to
+diff --git a/services/audiopolicy/service/Android.bp b/services/audiopolicy/service/Android.bp
+index e674f70ababf0ef11dcb828c17dcbafae2e42b03..0c19aa53b715af40120f303ea9ac644e45ad475a 100644
+--- a/services/audiopolicy/service/Android.bp
++++ b/services/audiopolicy/service/Android.bp
+@@ -96,6 +96,7 @@ cc_library {
+         "libaudiopolicyengine_interface_headers",
+         "libaudiopolicymanager_interface_headers",
+         "libaudioutils_headers",
++        "mojito-privacy-native-headers",
+     ],
+ 
+     export_include_dirs: ["."],
+diff --git a/services/audiopolicy/service/AudioPolicyInterfaceImpl.cpp b/services/audiopolicy/service/AudioPolicyInterfaceImpl.cpp
+index 9917334e9a10f24d4ec3a87bacd904773e070f30..52e1677aac1e77327e7841d520d7c0fa9fc5a5f1 100644
+--- a/services/audiopolicy/service/AudioPolicyInterfaceImpl.cpp
++++ b/services/audiopolicy/service/AudioPolicyInterfaceImpl.cpp
+@@ -24,6 +24,7 @@
+ #include <android_media_audiopolicy.h>
+ #include <android_media_audio.h>
+ #include <binder/Enums.h>
++#include <MojitoPrivacyNativeClient.h>
+ #include <com_android_media_audio.h>
+ #include <cutils/properties.h>
+ #include <error/expected_utils.h>
+@@ -877,6 +878,17 @@ Status AudioPolicyService::getInputForAttr(const media::audio::common::AudioAttr
+         inputSource = AudioSource::MIC;
+     }
+ 
++    {
++        const std::string pkg = attributionSource.packageName.value_or("");
++        const auto mojitoMic = ::mojito::privacy::EvaluateAccess(
++                attributionSource.uid, pkg,
++                "MICROPHONE", "USE", "audio.getInputForAttr");
++        if (mojitoMic == ::mojito::privacy::Action::kDeny
++                || mojitoMic == ::mojito::privacy::Action::kMock) {
++            return binderStatusFromStatusT(PERMISSION_DENIED);
++        }
++    }
++
+     //TODO(b/374751406): remove forcing canBypassConcurrentPolicy to canCaptureOutput
+     // once all system apps using CAPTURE_AUDIO_OUTPUT to capture during calls
+     // are updated to use the new BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION permission.
+diff --git a/services/camera/libcameraservice/Android.bp b/services/camera/libcameraservice/Android.bp
+index 362a390b8f8d819a63d34e5c663e9080103fb15d..5db324600c9b43b2ca545549d5793e2abd96cb2c 100644
+--- a/services/camera/libcameraservice/Android.bp
++++ b/services/camera/libcameraservice/Android.bp
+@@ -219,6 +219,7 @@ cc_library {
+         "libdynamic_depth-public_headers",
+         "libmediadrm_headers",
+         "libmediametrics_headers",
++        "mojito-privacy-native-headers",
+     ],
+ 
+     export_shared_lib_headers: [
+diff --git a/services/camera/libcameraservice/CameraService.cpp b/services/camera/libcameraservice/CameraService.cpp
+index cc7dab4d65d566a51dc95e45c9b6f7138e74855e..7746d3e2c7fa3a7e90410c62f745170b57f1e9e7 100644
+--- a/services/camera/libcameraservice/CameraService.cpp
++++ b/services/camera/libcameraservice/CameraService.cpp
+@@ -75,6 +75,7 @@
+ #include <system/camera_vendor_tags.h>
+ #include <system/camera_metadata.h>
+ #include <binder/IServiceManager.h>
++#include <MojitoPrivacyNativeClient.h>
+ #include <binder/IActivityManager.h>
+ #include <camera/CameraUtils.h>
+ #include <camera/StringUtils.h>
+@@ -2598,6 +2599,24 @@ Status CameraService::connectHelper(const sp<CALLBACK>& cameraCb, const std::str
+             return ret;
+         }
+ 
++        if (!systemNativeClient && !isVendorClient) {
++            const auto mojitoCam = ::mojito::privacy::EvaluateAccess(
++                    clientAttribution.uid, clientPackageName,
++                    "CAMERA", "USE", "camera.connectHelper");
++            if (mojitoCam == ::mojito::privacy::Action::kDeny) {
++                return STATUS_ERROR_FMT(
++                        ERROR_PERMISSION_DENIED,
++                        "Camera %s access denied by mojito privacy policy for \"%s\" (UID %d)",
++                        cameraId.c_str(), clientPackageName.c_str(), clientAttribution.uid);
++            }
++            if (mojitoCam == ::mojito::privacy::Action::kMock) {
++                return STATUS_ERROR_FMT(
++                        ERROR_DISABLED,
++                        "Camera %s blocked in privacy mock mode for \"%s\" (UID %d)",
++                        cameraId.c_str(), clientPackageName.c_str(), clientAttribution.uid);
++            }
++        }
++
+         // Check the shim parameters after acquiring lock, if they have already been updated and
+         // we were doing a shim update, return immediately
+         if (shimUpdateOnly) {

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Linux, no network, factory archive, secrets, Android checkout or device needed.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+umask 077
+cd "$(dirname -- "$0")/.."
+[[ $(id -u) != 0 ]] || { echo "Use an unprivileged account" >&2; exit 2; }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+python3 -IB tools/check-tree.py
+python3 -IB tools/check-guides.py
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only tools/guest-init.c
+python3 -IB -m unittest discover -v tests
+workstation/tools/build-darling --verify-patches
+c++ -std=c++20 -O2 -Wall -Wextra -Werror workstation/tools/kwin-build/test-inputmethodkeys.cpp \
+    -o "$tmp/inputmethod"
+"$tmp/inputmethod"
+make -C workstation/chroot_src/terminal BUILD_DIR="$tmp/pty" check
+device/lenovo/mojito/installer/test.sh
+jars=${MOJITO_JAVA_TOOLS:-/usr/share/java}
+for jar in junit4 hamcrest; do
+    test -f "$jars/$jar.jar" || { echo "Install junit4 and libhamcrest-java" >&2; exit 2; }
+done
+cp="$jars/junit4.jar:$jars/hamcrest.jar:$tmp/test-classes"
+mkdir "$tmp/test-classes"
+javac -J-Xmx512m -encoding UTF-8 -d "$tmp/test-classes" -cp "$cp" \
+    privacy/core/{src,test}/org/mojito/privacy/*.java
+java -Xmx512m -cp "$cp" org.mojito.privacy.CoreTests
+java -Xmx512m -cp "$cp" org.mojito.privacy.NetworkRuleTests
+java -Xmx512m -cp "$cp" org.junit.runner.JUnitCore \
+    org.mojito.privacy.{EnvironmentTemplatesTest,NetworkProxySubscriptionsTest,PolicyEngineOptimizationTest,PolicyExecutionTest}
+echo 'Offline checks passed'

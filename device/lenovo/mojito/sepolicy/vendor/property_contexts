@@ -1,0 +1,34 @@
+# Lenovo vendor & ODM properties (verified in 2.5.10.076 vendor_property_contexts)
+ro.odm.lenovo.                                  u:object_r:vendor_lenovotb_init_prop:s0
+persist.odm.lenovo.                             u:object_r:vendor_lenovotb_init_prop:s0
+ro.vendor.config.lgsi.                          u:object_r:vendor_lenovotb_init_prop:s0
+persist.vendor.lgsi.                            u:object_r:vendor_lenovotb_init_prop:s0
+# ArcSoft queries this switch on every face unlock, even when it is unset.
+# Keep all other Lenovo properties outside the face HAL's read access.
+persist.vendor.lgsi.face_mask_detect.enabled     u:object_r:vendor_face3d_producer_prop:s0 exact bool
+ro.vendor.lenovo.backcolor                      u:object_r:vendor_lenovotb_init_prop:s0
+ro.odm.fingerprint.update                       u:object_r:vendor_lenovotb_init_prop:s0
+
+vendor.lenovo.battery.                          u:object_r:vendor_lgsi_battery_prop:s0
+persist.vendor.hw.ai.                           u:object_r:vendor_hw_ai_prop:s0
+vendor.hw.ai.                                   u:object_r:vendor_hw_ai_prop:s0
+
+# Dolby Vision properties (verified in 2.5.10.076 vendor_property_contexts)
+persist.vendor.dolbyv.                          u:object_r:vendor_dolbyv_prop:s0
+vendor.dolbyv.                                  u:object_r:vendor_dolbyv_prop:s0
+
+# Bluetooth codec configuration loaded from vendor properties
+persist.vendor.bt.a2dp_offload_cap              u:object_r:vendor_bluetooth_prop:s0 exact string
+persist.vendor.bt.aac_frm_ctl.enabled           u:object_r:vendor_bluetooth_prop:s0 exact bool
+persist.vendor.bt.aac_vbr_frm_ctl.enabled       u:object_r:vendor_bluetooth_prop:s0 exact bool
+persist.vendor.btstack.aac_frm_ctl.enabled      u:object_r:vendor_bluetooth_prop:s0 exact bool
+
+# Camera module identification exported by stock QTI CamX HAL
+vendor.camera.sn.main                           u:object_r:vendor_camera_prop:s0 exact string
+vendor.camera.sn.front                          u:object_r:vendor_camera_prop:s0 exact string
+vendor.main_back.otp_check                      u:object_r:vendor_camera_prop:s0 exact string
+vendor.main_front.otp_check                     u:object_r:vendor_camera_prop:s0 exact string
+persist.odm.camera.mn.                          u:object_r:vendor_camera_prop:s0
+
+# SPU lifecycle state published by vendor_spdaemon (matches stock 2.5.10.076)
+ro.vendor.spu.lifecycle                         u:object_r:vendor_spu_lifecycle_prop:s0

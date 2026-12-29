@@ -1,0 +1,105 @@
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.h b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+index 8498880..630e124 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.h
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+@@ -91,6 +91,7 @@ typedef enum {
+     struct wl_proxy *_xdgSurface;
+     struct wl_proxy *_toplevel;
+     struct wl_proxy *_layerSurface;
++    BOOL _menuKeyboard;
+     struct wl_proxy *_popup;
+     struct wl_proxy *_decoration;
+     struct wl_proxy *_plasmaSurface;
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.m b/CoreGraphics/Wayland.backend/CGSWindowWayland.m
+index 5676a39..5e8aa3f 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.m
+@@ -438,6 +438,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
+     destroyProxy(&_toplevel, WP_TOPLEVEL_DESTROY);
+     destroyProxy(&_popup, WP_POPUP_DESTROY);
+     destroyProxy(&_layerSurface, WP_LAYER_SURFACE_DESTROY);
++    _menuKeyboard = NO;
+     destroyProxy(&_xdgSurface, WP_XDG_SURFACE_DESTROY);
+     _geometrySet = NO;
+     [_popupParent release];
+@@ -1864,13 +1865,6 @@ static const CGFloat kTitleStripHeight = 22;
+     if (_layerSurface == NULL)
+         return;
+     _role = CGSWaylandRoleLayer;
+-    // The standalone menu can be the only remaining window. Let the user
+-    // focus it to issue menu shortcuts, without requesting exclusive focus.
+-    // Older layer-shell versions support only none and exclusive.
+-    if (!desktop && WL.wl_proxy_get_version(_layerSurface) >= 4) {
+-        union wl_argument keys[1] = {{.u = WP_LAYER_KEYBOARD_INTERACTIVITY_ON_DEMAND}};
+-        WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, NULL, 0, keys);
+-    }
+     union wl_argument anchor[1] = {{.u = desktop ? (WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_BOTTOM | WP_LAYER_ANCHOR_LEFT | WP_LAYER_ANCHOR_RIGHT)
+                                                  : (WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_LEFT | WP_LAYER_ANCHOR_RIGHT)}};
+     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_ANCHOR, NULL, 0, anchor);
+@@ -1882,10 +1876,38 @@ static const CGFloat kTitleStripHeight = 22;
+     } else {
+         [self updateUILayerSize];
+     }
+-    // The bar never takes the keyboard focus (the protocol default): a compositor that gives an on-demand surface the focus
+-    // when the pointer is over it would take it from the application's window, which then looks like the application losing
+-    // the focus, so the bar would hide, and show again once the focus came back, in a loop. The menus the bar opens grab
+-    // the keyboard themselves.
++}
++
++// Some compositors implement ON_DEMAND as a boolean and activate the layer
++// as soon as it maps. That steals focus from a dialog, then hides and maps
++// the bar again. Keep the default NONE while the app has a regular toplevel.
++// The last document closing can leave the same menu layer on screen.
++- (void) syncMenuKeyboard: (NSArray *) windows {
++    CGSWindowWayland *bar = (_shown && _role == CGSWaylandRoleLayer &&
++                             _uiHints.kind == kCGSToplevelKindDock) ? self : nil;
++    BOOL standalone = !(_shown && _role == CGSWaylandRoleToplevel);
++    for (CGSWindow *candidate in windows) {
++        if (candidate == self || ![candidate isKindOfClass: [CGSWindowWayland class]])
++            continue;
++        CGSWindowWayland *other = (CGSWindowWayland *) candidate;
++        if (!other->_shown)
++            continue;
++        if (other->_role == CGSWaylandRoleToplevel)
++            standalone = NO;
++        else if (other->_role == CGSWaylandRoleLayer && other->_ui &&
++                 other->_uiHints.kind == kCGSToplevelKindDock)
++            bar = other;
++    }
++    if (bar == nil || bar->_layerSurface == NULL || bar->_menuKeyboard == standalone ||
++        WL.wl_proxy_get_version(bar->_layerSurface) < 4)
++        return;
++    bar->_menuKeyboard = standalone;
++    union wl_argument keys[1] = {{.u = standalone ? WP_LAYER_KEYBOARD_INTERACTIVITY_ON_DEMAND : 0}};
++    WaylandMarshal(bar->_layerSurface, WP_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, NULL, 0, keys);
++    if (bar != self) {
++        union wl_argument none[1] = {{.o = NULL}};
++        WaylandMarshal(bar->_surface, WP_SURFACE_COMMIT, NULL, 0, none);
++    }
+ }
+
+ // The positioner of the pop-up: where the window's frame is relative to its parent's content. The frames are in the space
+@@ -2031,6 +2053,11 @@ static const CGFloat kTitleStripHeight = 22;
+         return kCGErrorFailure;
+     }
+     _shown = YES;
++    if (_role == CGSWaylandRoleToplevel || _role == CGSWaylandRoleLayer) {
++        NSArray *windows = [_waylandConnection copyAllWindows];
++        [self syncMenuKeyboard: windows];
++        [windows release];
++    }
+     [self presentSurfaceShown];
+     CGSToplevelEvent event = {.kind = kCGSToplevelEventWillShow, .rect = CGRectNull};
+     [self postToplevelEvent: &event];
+@@ -2061,8 +2088,11 @@ static const CGFloat kTitleStripHeight = 22;
+     [self endMinimized];
+     _uiActivated = _uiSuspended = NO;
+     _uiFullscreenRequested = _uiFullscreen = _uiFullscreenSettling = NO;
++    BOOL wasToplevel = _role == CGSWaylandRoleToplevel;
+     [self destroyRole];
+     NSArray *windows = [_waylandConnection copyAllWindows];
++    if (wasToplevel)
++        [self syncMenuKeyboard: windows];
+     for (CGSWindow *window in windows)
+         if ([window isKindOfClass: [CGSWindowWayland class]])
+             [(CGSWindowWayland *) window relatedToplevelHidden: self];

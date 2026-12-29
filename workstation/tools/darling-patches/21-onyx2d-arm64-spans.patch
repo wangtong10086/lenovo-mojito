@@ -1,0 +1,87 @@
+diff --git a/Onyx2D/O2argb8u.m b/Onyx2D/O2argb8u.m
+index aa02065..2f9f185 100644
+--- a/Onyx2D/O2argb8u.m
++++ b/Onyx2D/O2argb8u.m
+@@ -3,6 +3,13 @@
+
+ #if defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
+ #include <arm_neon.h>
++
++// Eight adjacent pixels in a span. Keep partially overlapping spans on the
++// scalar path, where writes may affect later reads.
++static inline bool distinctSpans(const void *a, const void *b, size_t bytes) {
++    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
++    return (x > y ? x - y : y - x) >= bytes;
++}
+ #endif
+
+ void O2ApplyCoverageAndMaskToSpan_largb8u_PRE(O2argb8u *dst, uint32_t icoverage,
+@@ -11,6 +18,40 @@ void O2ApplyCoverageAndMaskToSpan_largb8u_PRE(O2argb8u *dst, uint32_t icoverage,
+ {
+     int i;
+
++#if defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
++    if (length >= 8 && icoverage <= 256 &&
++        distinctSpans(src, dst, length * sizeof(*src)) &&
++        distinctSpans(mask, dst, length * sizeof(*dst))) {
++        while (length >= 8) {
++            uint8x8_t m = vld1_u8(mask);
++            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(m), 0);
++            if (bits == UINT64_MAX && icoverage == 256) {
++                memcpy(dst, src, 8 * sizeof(*dst));
++            } else if (bits != 0) {
++                // Same rounding as O2Image_16u_div_255. The product can
++                // reach 65280, so add the rounding carry to the low byte
++                // separately to avoid overflowing a 16-bit lane.
++                uint16x8_t product = vmulq_n_u16(vmovl_u8(m), (uint16_t)icoverage);
++                uint16x8_t low = vandq_u16(product, vdupq_n_u16(255));
++                uint16x8_t carry = vaddq_u16(low, vrshrq_n_u16(product, 8));
++                uint16x8_t cov = vaddq_u16(vshrq_n_u16(product, 8), vrshrq_n_u16(carry, 8));
++                uint16x8_t inv = vsubq_u16(vdupq_n_u16(256), cov);
++                uint8x8x4_t s = vld4_u8((const uint8_t *)src);
++                uint8x8x4_t d = vld4_u8((const uint8_t *)dst);
++                for (int c = 0; c < 4; ++c) {
++                    uint16x8_t sc = vmulq_u16(vmovl_u8(s.val[c]), cov);
++                    uint16x8_t dc = vmulq_u16(vmovl_u8(d.val[c]), inv);
++                    d.val[c] = vadd_u8(vshrn_n_u16(sc, 8), vshrn_n_u16(dc, 8));
++                }
++                vst4_u8((uint8_t *)dst, d);
++            }
++            mask += 8;
++            src += 8;
++            dst += 8;
++            length -= 8;
++        }
++    }
++#endif
+     for (i = 0; i < length; i++) {
+         O2argb8u r = src[i];
+         O2argb8u d = dst[i];
+@@ -468,6 +509,27 @@ void O2argb8u_copy_solid_by_coverage(O2argb8u source, O2argb8u *dst, unsigned co
+ }
+
+ void O2BlendSpanNormal_8888(O2argb8u *src, O2argb8u *dst, int length) {
++#if defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
++    if (length >= 8 && distinctSpans(src, dst, length * sizeof(*src))) {
++        while (length >= 8) {
++            uint8x8x4_t s = vld4_u8((const uint8_t *)src);
++            uint8x8_t inv = vmvn_u8(s.val[3]);
++            if (vget_lane_u64(vreinterpret_u64_u8(inv), 0) != 0) {
++                uint8x8x4_t d = vld4_u8((const uint8_t *)dst);
++                for (int c = 0; c < 4; ++c) {
++                    // Round d * (255 - alpha) / 255 exactly as Mul8x2.
++                    uint16x8_t p = vmull_u8(d.val[c], inv);
++                    uint8x8_t scaled = vraddhn_u16(p, vrshrq_n_u16(p, 8));
++                    s.val[c] = vqadd_u8(s.val[c], scaled);
++                }
++                vst4_u8((uint8_t *)src, s);
++            }
++            src += 8;
++            dst += 8;
++            length -= 8;
++        }
++    }
++#endif
+ #if 1
+     // Passes Visual Test
+     int i;

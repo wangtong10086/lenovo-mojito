@@ -1,0 +1,66 @@
+{
+  "avf-kernel": {
+    "project": "kernel/common",
+    "revision": "de6599b4455987adbc19e4d5a7269aaf015a4d6b",
+    "target": "//common:kernel_aarch64_microdroid_dist",
+    "build": "14720466",
+    "input": "packages/modules/Virtualization/guest/kernel/android15-6.6/arm64/kernel-6.6",
+    "sha256": "23cc4c0774535abb827739e7a470aad86646f4929d677d1f924edba2667d3a0c",
+    "ci_target": "kernel_microdroid_aarch64",
+    "manifest_sha256": "a96601bd2dfb889547bfb9f99fb61615a444e050979d319a08391d9dd5ffb70b",
+    "path": "common",
+    "dependencies": {
+      "avf-kernel-build": {
+        "path": "build/kernel",
+        "project": "kernel/build",
+        "revision": "6524d522479e9c95ee529a8d117e6c8e79a6608d"
+      }
+    }
+  },
+  "avf-kdump": {
+    "project": "kernel/common",
+    "revision": "9d9c7472ef9e4400d2d360e19df0fade98591607",
+    "target": "//common:kernel_aarch64_crashdump_dist",
+    "build": "14882719",
+    "input": "packages/modules/Virtualization/guest/kdump/kernel/arm64/kernel-6.12",
+    "sha256": "045ecd68cd1e3272464621d3d95d72ffb76323a0ebf2a51fdf39909ea43dc5ec",
+    "ci_target": "kernel_crashdump_aarch64",
+    "manifest_sha256": "518b48dc0e706f0e4801957ef8356261144f599971be44fbe56d814041d2a0ed",
+    "path": "common",
+    "dependencies": {
+      "avf-kdump-build": {
+        "path": "build/kernel",
+        "project": "kernel/build",
+        "revision": "798efa1b4e8b5549bc880ba391a4de35ada4506b"
+      }
+    }
+  },
+  "avf-uboot": {
+    "project": "platform/external/u-boot",
+    "revision": "3fe9647575890b846172e546201eff7614c8cb59",
+    "target": "//u-boot:crosvm_aarch64_dist",
+    "build": "15108624",
+    "input": "device/google/cuttlefish_prebuilts/bootloader/crosvm_aarch64/u-boot.bin",
+    "sha256": "f464a92c6086fa876c0bc775397d20b7491b6b34e2260feb0e19b5ca97f2dd30",
+    "ci_target": "u-boot_crosvm_aarch64",
+    "manifest_sha256": "7b6ec03ba0d98c26be5da9b2468ba2b98b31c056ff41af00281b0a407839b279",
+    "path": "u-boot",
+    "dependencies": {
+      "avf-libbootloader": {
+        "path": "bootable/libbootloader",
+        "project": "platform/bootable/libbootloader",
+        "revision": "9adba3c4ef90eaa7c6506fdf224850c1a994595d"
+      },
+      "avf-uboot-build": {
+        "path": "build/kernel",
+        "project": "kernel/build",
+        "revision": "b6b2ec88ae2ef29b031db9f8e63cd91c4d7c7882"
+      },
+      "avf-dtc": {
+        "path": "external/dtc",
+        "project": "platform/external/dtc",
+        "revision": "6ab7e35a241f6b1513c4701c66fe479ab040eafb"
+      }
+    }
+  }
+}

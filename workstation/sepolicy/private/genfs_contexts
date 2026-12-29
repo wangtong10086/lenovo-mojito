@@ -1,0 +1,60 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Read-only sysfs label for the Linux-dedicated virtual DRM render node (/dev/dri/renderD129).
+#
+genfscon sysfs /devices/platform/mojito-drm u:object_r:sysfs_mojito_drm:s0
+
+# Scoped label for hid_apple kernel module parameters (fnmode, iso_layout)
+genfscon sysfs /module/hid_apple/parameters u:object_r:sysfs_hid_apple:s0
+
+# Scoped read-only label for internal DSI-1 DPMS state (leaves vendor_sysfs_graphics modes/status untouched)
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/dpms u:object_r:sysfs_drm_dsi_dpms:s0
+
+# Scoped read-only label for Linux inotify sysctl limits (/proc/sys/fs/inotify/*)
+genfscon proc /sys/fs/inotify u:object_r:proc_inotify:s0
+
+# Namespace filesystem (/proc/<pid>/ns/* dereference, NS_GET_* ioctls, nsenter, bwrap, podman)
+genfscon nsfs / u:object_r:nsfs:s0
+
+# User/mount/pid/ipc/net namespace sysctl limits (/proc/sys/user/*)
+genfscon proc /sys/user u:object_r:proc_user_ns:s0
+
+# Scoped read-only labels for standard non-sensitive Linux /proc & sysctl entries
+# (collision-free with AOSP, Lineage, and SM8750 vendor genfs_contexts).
+genfscon proc /sys/kernel/overflowuid u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/overflowgid u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/ostype u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/version u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/cap_last_cap u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/ngroups_max u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/threads-max u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/ns_last_pid u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/unprivileged_userns_clone u:object_r:proc_linux_info:s0
+genfscon proc /sys/kernel/yama u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/mqueue u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/file-max u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/file-nr u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/nr_open u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/aio-max-nr u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/aio-nr u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/epoll u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/overflowuid u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/overflowgid u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/pipe-user-pages-hard u:object_r:proc_linux_info:s0
+genfscon proc /sys/fs/pipe-user-pages-soft u:object_r:proc_linux_info:s0
+genfscon proc /devices u:object_r:proc_linux_info:s0
+genfscon proc /crypto u:object_r:proc_linux_info:s0
+genfscon proc /ioports u:object_r:proc_linux_info:s0
+genfscon proc /partitions u:object_r:proc_linux_info:s0
+genfscon proc /schedstat u:object_r:proc_linux_info:s0
+genfscon proc /execdomains u:object_r:proc_linux_info:s0
+genfscon proc /key-users u:object_r:proc_linux_info:s0
+genfscon proc /pressure/irq u:object_r:proc_linux_info:s0
+genfscon proc /driver/rtc u:object_r:proc_linux_info:s0
+genfscon proc /tty/ldiscs u:object_r:proc_linux_info:s0
+genfscon proc /fb u:object_r:proc_linux_info:s0
+genfscon proc /dma u:object_r:proc_linux_info:s0
+genfscon proc /fs u:object_r:proc_linux_info:s0
+genfscon proc /scsi u:object_r:proc_linux_info:s0

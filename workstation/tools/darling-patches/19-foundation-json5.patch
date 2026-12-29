@@ -1,0 +1,435 @@
+diff --git a/include/Foundation/NSJSONSerialization.h b/include/Foundation/NSJSONSerialization.h
+index ba04300..bee73d7 100644
+--- a/include/Foundation/NSJSONSerialization.h
++++ b/include/Foundation/NSJSONSerialization.h
+@@ -6,7 +6,8 @@ typedef NS_OPTIONS(NSUInteger, NSJSONReadingOptions) {
+     NSJSONReadingMutableContainers = (1UL << 0),
+     NSJSONReadingMutableLeaves     = (1UL << 1),
+     NSJSONReadingFragmentsAllowed  = (1UL << 2),
+-    NSJSONReadingAllowFragments    = NSJSONReadingFragmentsAllowed
++    NSJSONReadingAllowFragments    = NSJSONReadingFragmentsAllowed,
++    NSJSONReadingJSON5Allowed      = (1UL << 3)
+ };
+
+ typedef NS_OPTIONS(NSUInteger, NSJSONWritingOptions) {
+diff --git a/src/NSJSON5Reader.h b/src/NSJSON5Reader.h
+new file mode 100644
+index 0000000..9a828ba
+--- /dev/null
++++ b/src/NSJSON5Reader.h
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: MIT
++// Included by NSJSONSerialization.m. Keep JSON5's extra grammar isolated from
++// the default JSON reader. The cursor always points at or before end; a NUL
++// in input is data, not an end marker.
++#include <unicode/uchar.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <math.h>
++#include <limits.h>
++#include <xlocale.h>
++
++typedef struct {
++    const unichar *p, *end;
++    NSJSONReadingOptions options;
++} JSON5Cursor;
++
++static unichar j5peek(JSON5Cursor *s) {
++    return s->p < s->end ? *s->p : 0;
++}
++
++static BOOL j5eat(JSON5Cursor *s, unichar c) {
++    if (s->p == s->end || *s->p != c) return NO;
++    ++s->p;
++    return YES;
++}
++
++static BOOL j5token(JSON5Cursor *s, const char *text) {
++    const unichar *p = s->p;
++    while (*text) {
++        if (p == s->end || *p++ != *text++) return NO;
++    }
++    s->p = p;
++    return YES;
++}
++
++static BOOL j5line(unichar c) {
++    return c == '\r' || c == '\n' || c == 0x2028 || c == 0x2029;
++}
++
++static BOOL j5space(JSON5Cursor *s) {
++    while (s->p < s->end) {
++        unichar c = *s->p;
++        if (c == ' ' || (c >= 9 && c <= 13) || c == 0xfeff ||
++            j5line(c) || (c > 127 && u_charType(c) == U_SPACE_SEPARATOR)) {
++            ++s->p;
++        } else if (j5token(s, "//")) {
++            while (s->p < s->end && !j5line(*s->p)) ++s->p;
++        } else if (j5token(s, "/*")) {
++            while (!j5token(s, "*/")) {
++                if (s->p == s->end) return NO;
++                ++s->p;
++            }
++        } else break;
++    }
++    return YES;
++}
++
++static int j5hex(unichar c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    return -1;
++}
++
++static int j5escape(JSON5Cursor *s, int count) {
++    int v = 0;
++    for (int i = 0; i < count; ++i) {
++        int d = j5hex(j5peek(s));
++        if (d < 0) return -1;
++        v = v * 16 + d;
++        ++s->p;
++    }
++    return v;
++}
++
++static BOOL j5digit(unichar c) { return c >= '0' && c <= '9'; }
++
++static BOOL j5identifier(uint32_t c, BOOL first) {
++    if (c == '$' || c == '_') return YES;
++    if (c < 128)
++        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (!first && j5digit(c));
++    int category = u_charType(c);
++    if ((category >= U_UPPERCASE_LETTER && category <= U_OTHER_LETTER) ||
++        category == U_LETTER_NUMBER) return YES;
++    return !first && (c == 0x200c || c == 0x200d || category == U_NON_SPACING_MARK ||
++        category == U_COMBINING_SPACING_MARK || category == U_DECIMAL_DIGIT_NUMBER ||
++        category == U_CONNECTOR_PUNCTUATION);
++}
++
++// A zero quote denotes an unquoted member name. Escaped characters in a
++// name are subject to the same identifier rules as literal characters.
++static NSString *j5string(JSON5Cursor *s, unichar quote, BOOL key) {
++    // Allocate only for escapes. The input buffer can otherwise be sliced.
++    unichar *buf = NULL;
++    size_t n = 0, cap = 0;
++    BOOL closed = NO;
++    if (quote) ++s->p;
++    const unichar *start = s->p;
++    while (s->p < s->end) {
++        const unichar *from = s->p;
++        int c = *s->p++;
++        if (quote && c == quote) { closed = YES; break; }
++        if (c == '\r' || c == '\n') {
++            if (quote) goto bad;
++            s->p = from;
++            break;
++        }
++        BOOL escaped = c == '\\';
++        if (escaped) {
++            if (s->p == s->end) goto bad;
++            c = *s->p++;
++            if (!quote && c != 'u') goto bad;
++            if (!buf) {
++                cap = n + 16;
++                buf = calloc(cap, sizeof(*buf));
++                if (!buf) goto bad;
++                memcpy(buf, start, n * sizeof(*buf));
++            }
++            if (j5line(c)) {
++                if (c == '\r') j5eat(s, '\n');
++                continue;
++            }
++            switch (c) {
++                case 'u': c = j5escape(s, 4); break;
++                case 'x': c = j5escape(s, 2); break;
++                case 'b': c = '\b'; break;
++                case 'f': c = '\f'; break;
++                case 'n': c = '\n'; break;
++                case 'r': c = '\r'; break;
++                case 't': c = '\t'; break;
++                case 'v': c = '\v'; break;
++                case '0': if (j5digit(j5peek(s))) goto bad; c = 0; break;
++                default: if (j5digit(c)) goto bad;
++            }
++            if (c < 0) goto bad;
++        }
++        int second = -1;
++        uint32_t scalar = c;
++        if (c >= 0xd800 && c < 0xdc00) {
++            if (escaped && j5token(s, "\\u")) second = j5escape(s, 4);
++            else if (s->p < s->end) second = *s->p++;
++            if (second < 0xdc00 || second >= 0xe000) goto bad;
++            scalar = 0x10000 + ((c - 0xd800) << 10) + second - 0xdc00;
++        } else if (c >= 0xdc00 && c < 0xe000) goto bad;
++        if (!quote && !j5identifier(scalar, n == 0)) {
++            if (escaped) goto bad;
++            s->p = from;
++            break;
++        }
++        if (buf) {
++            if (cap - n < 2) {
++                if (cap > SIZE_MAX / sizeof(*buf) / 2) goto bad;
++                void *grown = realloc(buf, cap * 2 * sizeof(*buf));
++                if (!grown) goto bad;
++                buf = grown;
++                cap *= 2;
++            }
++            buf[n] = c;
++            if (second >= 0) buf[n+1] = second;
++        }
++        n += second >= 0 ? 2 : 1;
++    }
++    if (quote ? !closed : !n) goto bad;
++    Class cls = !key && (s->options & NSJSONReadingMutableLeaves) ? [NSMutableString class] : [NSString class];
++    NSString *result = [[[cls alloc] initWithCharacters:buf ? buf : start length:n] autorelease];
++    free(buf);
++    return result;
++bad:
++    free(buf);
++    return nil;
++}
++
++static NSNumber *j5number(JSON5Cursor *s) {
++    const unichar *start = s->p;
++    BOOL neg = j5eat(s, '-');
++    if (!neg) j5eat(s, '+');
++    if (j5token(s, "Infinity")) return [NSNumber numberWithDouble:neg ? -INFINITY : INFINITY];
++    if (j5token(s, "NaN")) return [NSNumber numberWithDouble:NAN];
++
++    BOOL hex = j5token(s, "0x") || j5token(s, "0X");
++    BOOL real = NO;
++    if (hex) {
++        if (j5hex(j5peek(s)) < 0) return nil;
++        while (j5hex(j5peek(s)) >= 0) ++s->p;
++    } else {
++        BOOL whole = j5digit(j5peek(s));
++        if (!j5eat(s, '0')) {
++            while (j5digit(j5peek(s))) ++s->p;
++        }
++        if (j5eat(s, '.')) {
++            if (!whole && !j5digit(j5peek(s))) return nil;
++            while (j5digit(j5peek(s))) ++s->p;
++            real = YES;
++        } else if (!whole) return nil;
++        if (j5eat(s, 'e') || j5eat(s, 'E')) {
++            if (!j5eat(s, '+')) j5eat(s, '-');
++            if (!j5digit(j5peek(s))) return nil;
++            while (j5digit(j5peek(s))) ++s->p;
++            real = YES;
++        }
++    }
++    // The grammar is checked before conversion, so delimiters and invalid
++    // suffixes cannot be silently consumed by a permissive number parser.
++    NSString *text = [NSString stringWithCharacters:start length:s->p - start];
++    const char *number = [text UTF8String];
++    if (!number) return nil;
++    if (!real) {
++        errno = 0;
++        if (neg) {
++            long long v = strtoll(number, NULL, hex ? 16 : 10);
++            if (!errno) return v ? [NSNumber numberWithLongLong:v] : [NSNumber numberWithDouble:-0.0];
++        } else {
++            unsigned long long v = strtoull(number, NULL, hex ? 16 : 10);
++            if (!errno) return [NSNumber numberWithUnsignedLongLong:v];
++        }
++    }
++    char *tail;
++    // The decimal separator in JSON5 is always '.', even in a process
++    // using a comma as its locale's decimal separator.
++    double d = strtod_l(number, &tail, LC_C_LOCALE);
++    return *tail ? nil : [NSNumber numberWithDouble:d];
++}
++
++static id j5value(JSON5Cursor *s, unsigned depth) {
++    if (!j5space(s) || s->p == s->end) return nil;
++    unichar c = j5peek(s);
++    if (c == '"' || c == '\'') return j5string(s, c, NO);
++    if (j5token(s, "null")) return [NSNull null];
++    if (j5token(s, "true")) return [NSNumber numberWithBool:YES];
++    if (j5token(s, "false")) return [NSNumber numberWithBool:NO];
++    BOOL dict = c == '{';
++    if (!dict && c != '[') return j5number(s);
++    if (depth >= 512) return nil;
++    ++s->p;
++    unichar end = dict ? '}' : ']';
++    id result = dict ? (id)[NSMutableDictionary dictionary] : (id)[NSMutableArray array];
++    if (!j5space(s)) return nil;
++    while (!j5eat(s, end)) {
++        @autoreleasepool {
++            NSString *key = nil;
++            if (dict) {
++                c = j5peek(s);
++                key = j5string(s, c == '"' || c == '\'' ? c : 0, YES);
++                if (!key || !j5space(s) || !j5eat(s, ':')) return nil;
++            }
++            id value = j5value(s, depth+1);
++            if (!value) return nil;
++            if (dict) [result setObject:value forKey:key];
++            else [result addObject:value];
++        }
++        if (!j5space(s)) return nil;
++        if (j5eat(s, end)) break;
++        if (!j5eat(s, ',') || !j5space(s)) return nil;
++    }
++    if (s->options & NSJSONReadingMutableContainers) return result;
++    return [[result copy] autorelease];
++}
++
++static id readJSON5(NSString *str, NSJSONReadingOptions options, NSError **error) {
++    NSUInteger n = [str length];
++    unichar *chars = calloc(n ? n : 1, sizeof(*chars));
++    if (!chars) {
++        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
++        return nil;
++    }
++    [str getCharacters:chars range:NSMakeRange(0,n)];
++    JSON5Cursor s = { chars, chars + n, options };
++    id result = nil;
++    if (j5space(&s) && ((options & NSJSONReadingFragmentsAllowed) ||
++                        j5peek(&s) == '{' || j5peek(&s) == '[')) {
++        result = j5value(&s, 0);
++        if (!j5space(&s) || s.p != s.end) result = nil;
++    }
++    if (!result && error) {
++        NSString *message = [NSString stringWithFormat:@"Invalid JSON5 at character %lu",
++                                                       (unsigned long)(s.p - chars)];
++        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSPropertyListReadCorruptError
++                                 userInfo:@{NSLocalizedDescriptionKey:message}];
++    }
++    free(chars);
++    return result;
++}
+diff --git a/src/NSJSONSerialization.m b/src/NSJSONSerialization.m
+index e65ed6d..fc91c86 100644
+--- a/src/NSJSONSerialization.m
++++ b/src/NSJSONSerialization.m
+@@ -16,7 +16,7 @@
+ #import <Foundation/NSStream.h>
+ #import <Foundation/NSString.h>
+ #import "NSObjectInternal.h"
+-#import "NSBOMEncoding.h"
++#import "NSJSON5Reader.h"
+
+ @interface _NSJSONReader : NSObject
+ {
+@@ -110,32 +110,16 @@
+     {
+         NSMutableData *data = [[NSMutableData alloc] init];
+
+-        while ([stream hasBytesAvailable])
+-        {
+-            uint8_t *buffer = NULL;
+-            NSUInteger len = 0;
+-            BOOL needsFree = NO;
+-            if (![stream getBuffer:&buffer length:&len])
+-            {
+-                len = 1024;
+-                buffer = malloc(len);
+-                needsFree = YES;
+-                len = [stream read:buffer maxLength:len];
+-            }
+-
+-            [data appendBytes:buffer length:len];
+-
+-            if (needsFree)
+-            {
+-                free(buffer);
+-            }
+-        }
+-        NSStreamStatus status = [stream streamStatus];
+-        if (status == NSStreamStatusError)
+-        {
++        // getBuffer:length: exposes storage without advancing the stream.
++        uint8_t buffer[4096];
++        NSInteger len;
++        while ((len = [stream read:buffer maxLength:sizeof(buffer)]) > 0)
++            [data appendBytes:buffer length:(NSUInteger)len];
++        if (len < 0 || [stream streamStatus] == NSStreamStatusError) {
+             [self setError:[stream streamError]];
++        } else {
++            parsed = [self parseData:data options:opts];
+         }
+-        parsed = [self parseData:data options:opts];
+         [data release];
+     }
+     return parsed;
+@@ -148,6 +132,17 @@
+     {
+         NSUInteger bom = 0;
+         NSStringEncoding encoding = [self findEncodingFromData:data withBOMSkipLength:&bom];
++        // Strip a byte-order mark as bytes, before transcoding. It is not
++        // a count of UTF-16 code units in the decoded string.
++        if (bom) data = [data subdataWithRange:NSMakeRange(bom, [data length] - bom)];
++        if (opts & NSJSONReadingJSON5Allowed) {
++            NSString *text = [[NSString alloc] initWithData:data encoding:encoding];
++            NSError *problem = nil;
++            id value = readJSON5(text, opts, &problem);
++            [text release];
++            if (!value) [self setError:problem];
++            return value;
++        }
+         if (encoding != NSUTF8StringEncoding)
+         {
+             NSString *str = [[NSString alloc] initWithBytes:[data bytes] length:[data length] encoding:encoding];
+@@ -155,28 +150,48 @@
+             [str release];
+             if (data == nil)
+             {
+-                // TODO: fault here with an error?
+-                // and how can this even reasonably happen? JSON
++                [self setError:[NSError errorWithDomain:NSCocoaErrorDomain
++                    code:NSPropertyListReadCorruptError userInfo:nil]];
+                 return nil;
+             }
+         }
+-        return [self parseUTF8JSONData:data skipBytes:bom options:opts];
++        return [self parseUTF8JSONData:data skipBytes:0 options:opts];
+     }
+     return [parsed autorelease];
+ }
+
+ - (NSStringEncoding)findEncodingFromData:(NSData *)data withBOMSkipLength:(NSUInteger *)bomLength
+ {
+-    NSStringEncoding encoding = NSUTF8StringEncoding;
+-    uint32_t BOM;
+-
+-    if ([data length] > 4)
+-    {
+-        [data getBytes:&BOM length:4];
+-        _NSDetectEncodingFromBOM(BOM, &encoding, bomLength);
++    // JSON begins with ASCII punctuation, a literal, a number or whitespace.
++    // Check 32-bit signatures before the shared UTF-16LE prefix.
++    const uint8_t *b = [data bytes];
++    NSUInteger n = [data length];
++    *bomLength = 0;
++    if (n >= 4 && b[0] == 0xff && b[1] == 0xfe && !b[2] && !b[3]) {
++        *bomLength = 4;
++        return NSUTF32LittleEndianStringEncoding;
+     }
+-
+-    return encoding;
++    if (n >= 4 && !b[0] && !b[1] && b[2] == 0xfe && b[3] == 0xff) {
++        *bomLength = 4;
++        return NSUTF32BigEndianStringEncoding;
++    }
++    if (n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) {
++        *bomLength = 3;
++        return NSUTF8StringEncoding;
++    }
++    if (n >= 2 && b[0] == 0xff && b[1] == 0xfe) {
++        *bomLength = 2;
++        return NSUTF16LittleEndianStringEncoding;
++    }
++    if (n >= 2 && b[0] == 0xfe && b[1] == 0xff) {
++        *bomLength = 2;
++        return NSUTF16BigEndianStringEncoding;
++    }
++    if (n >= 4 && !b[0] && !b[1] && !b[2]) return NSUTF32BigEndianStringEncoding;
++    if (n >= 4 && !b[1] && !b[2] && !b[3]) return NSUTF32LittleEndianStringEncoding;
++    if (n >= 2 && !b[0]) return NSUTF16BigEndianStringEncoding;
++    if (n >= 2 && !b[1]) return NSUTF16LittleEndianStringEncoding;
++    return NSUTF8StringEncoding;
+ }
+
+ static inline unichar incrementBuffer(unichar **buffer) {

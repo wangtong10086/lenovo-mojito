@@ -1,0 +1,396 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Stage a pinned KGSL release. Activation applies at the next Plasma login."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path('/usr/local/lib/mojito-gpu')
+FILES = {
+    'libmojito_desktop_egl.so': 'egl/libEGL_mojito.so.0',
+    # Use the same private search path as the libva transports. Both
+    # GLVND vendors resolve $ORIGIN/../gallium in this exact release.
+    'libmojito_desktop_glx.so': 'va/libGLX_mojito.so.0',
+    'libmojito_gbm.so': 'gbm/backends/dri/mojito_gbm.so',
+    'libmojito_chrome_gallium.so': 'gallium/targets/dri/libgallium-26.1.0-devel.so',
+    'libmojito_chrome_turnip.so': 'libvulkan_freedreno.so',
+    'libmojito_rusticl.so': 'compute/libRusticlOpenCL.so.1',
+    'libmojito_va_x11.so': 'va/libva-x11.so.2',
+    'libmojito_va_wayland.so': 'va/libva-wayland.so.2',
+    'libmojito_va_drm.so': 'va/libva-drm.so.2',
+    'libmojito_iris3.so': 'va/dri/msm_drm_drv_video.so',
+    'mojito-xwayland-glx': 'Xwayland',
+    'mojito-xwayland-glx.sha256': 'server.sha256',
+    'check-egl.c': 'check-egl.c',
+    'check-opencl.c': 'check-opencl.c',
+    'check-prime.c': 'check-prime.c',
+    'check-vidc.py': 'check-vidc.py',
+}
+RUSTICL = FILES['libmojito_rusticl.so']
+COMPUTE_DEPS = [
+    Path('/usr/lib/aarch64-linux-gnu') / name
+    for name in ('libLLVM.so.19.1', 'libclang-cpp.so.19.1', 'libLLVMSPIRVLib.so.19.1', 'libOpenCL.so.1')
+] + [Path('/usr/lib/clc/spirv64-mesa3d-.spv')]
+SUMS = 'mojito-gpu.sha256'
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def check(path, staged=False, final=None):
+    manifest = path / SUMS
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError('missing manifest')
+    lines = manifest.read_text().splitlines()
+    expected = dict(reversed(line.split()) for line in lines)
+    if len(lines) != len(FILES) or expected.keys() != FILES.keys():
+        raise ValueError('incomplete manifest')
+    for name, dest in FILES.items():
+        src = path / (name if staged else dest)
+        if src.is_symlink() or not src.is_file() or digest(src) != expected[name]:
+            raise ValueError(f'invalid file {src}')
+    if not staged:
+        check_config(path, final)
+
+
+def select(name, path):
+    tmp = ROOT / f'.{name}-{os.getpid()}'
+    tmp.symlink_to(path.name)
+    tmp.replace(ROOT / name)
+
+
+def environment(base):
+    return {
+        'VK_DRIVER_FILES': str(base / 'icd.json'),
+        'MESA_VK_WSI_DEBUG': 'sw',
+        'MOJITO_X11_SHM': '1',
+        'GALLIUM_DRIVER': 'zink',
+        'MESA_LOADER_DRIVER_OVERRIDE': 'zink',
+        'LIBGL_KOPPER_DRI2': '1',
+        '__EGL_VENDOR_LIBRARY_FILENAMES': str(base / 'egl.json'),
+        '__GLX_VENDOR_LIBRARY_NAME': 'mojito',
+        'OCL_ICD_VENDORS': str(base / RUSTICL),
+        'RUSTICL_ENABLE': 'zink',
+        'LIBVA_DRIVERS_PATH': str(base / 'va/dri'),
+        'MOJITO_VA_DEFAULT': 'iris3',
+        'MOJITO_GPU_RELEASE': base.name,
+    }
+
+
+def config_files(base, manifest):
+    configs = {}
+    for name, lib in [
+        ('egl', FILES['libmojito_desktop_egl.so']),
+        ('icd', FILES['libmojito_chrome_turnip.so']),
+    ]:
+        icd = {'library_path': str(base / lib)}
+        if name == 'icd':
+            icd['api_version'] = '1.3.0'
+        configs[name + '.json'] = json.dumps({'file_format_version': '1.0.0', 'ICD': icd})
+    stock, custom = manifest.read_text().splitlines()
+    configs['Xwayland.sha256'] = (
+        f'{stock.split()[0]}  /usr/bin/Xwayland\n{custom.split()[0]}  {base}/Xwayland\n'
+    )
+    lines = [
+        'if [ -c /dev/dri/renderD129 ] && [ -r /usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so ] && '
+        '[ -r /etc/glvnd/egl_vendor.d/10_mojito.json ] && '
+        '[ -r /etc/vulkan/icd.d/freedreno_icd.aarch64.json ] && '
+        '[ -r /usr/lib/aarch64-linux-gnu/libGLX_mojito.so.0 ] && '
+        '[ "${MOJITO_GPU_PREVIEW:-0}" != 1 ]; then',
+        '  unset LIBGL_ALWAYS_SOFTWARE VK_ICD_FILENAMES VK_DRIVER_FILES MESA_VK_WSI_DEBUG '
+        'MOJITO_WSI_DMA MOJITO_X11_SHM LIBGL_KOPPER_DRI2 GALLIUM_DRIVER '
+        'MESA_LOADER_DRIVER_OVERRIDE __EGL_VENDOR_LIBRARY_FILENAMES '
+        '__GLX_VENDOR_LIBRARY_NAME LIBVA_DRIVERS_PATH '
+        'LP_NUM_THREADS RUSTICL_DEVICE_TYPE',
+    ]
+    env = environment(base)
+    for key in ('OCL_ICD_VENDORS', 'RUSTICL_ENABLE',
+                'MOJITO_VA_DEFAULT', 'MOJITO_GPU_RELEASE'):
+        lines.append(f'  export {key}={shlex.quote(env[key])}')
+    lines += [
+        'else',
+        '  unset LIBGL_ALWAYS_SOFTWARE VK_ICD_FILENAMES LP_NUM_THREADS RUSTICL_DEVICE_TYPE',
+        '  if [ -c /dev/dri/renderD129 ]; then',
+        '    unset MESA_VK_WSI_DEBUG MOJITO_WSI_DMA MOJITO_X11_SHM LIBGL_KOPPER_DRI2',
+        '  else',
+        '    if [ ! -e /etc/mojito-qt-copy ]; then export MOJITO_WSI_DMA=1; else unset MOJITO_WSI_DMA; fi',
+        '    export MESA_VK_WSI_DEBUG=sw',
+        '    export MOJITO_X11_SHM=1',
+        '    export LIBGL_KOPPER_DRI2=1',
+        '  fi',
+    ]
+    for key, val in env.items():
+        if key in ('MESA_VK_WSI_DEBUG', 'MOJITO_X11_SHM', 'LIBGL_KOPPER_DRI2'):
+            continue
+        lines.append(f'  export {key}={shlex.quote(val)}')
+    lines.append('fi')
+    lib = shlex.quote(str(base / 'va'))
+    lines += [
+        'case "${LD_LIBRARY_PATH:-}" in',
+        f'  {lib}|{lib}:*) ;;',
+        f'  *) export LD_LIBRARY_PATH={lib}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}" ;;',
+        'esac',
+    ]
+    configs['env.sh'] = '\n'.join(lines) + '\n'
+    return configs
+
+
+def check_config(base, final=None):
+    for name, content in config_files(final or base, base / 'server.sha256').items():
+        f = base / name
+        if f.is_symlink() or not f.is_file() or f.read_bytes() != content.encode():
+            raise ValueError(f'invalid generated file {f}')
+    va_link = base / 'va/dri/mojito_drv_video.so'
+    if not va_link.is_symlink() or os.readlink(va_link) != 'msm_drm_drv_video.so':
+        raise ValueError(f'invalid generated symlink {va_link}')
+
+
+def server_matches(base):
+    stock = Path('/usr/bin/Xwayland')
+    return (
+        stock.is_file()
+        and os.access(base / 'Xwayland', os.X_OK)
+        and digest(stock) == (base / 'server.sha256').read_text().split()[0]
+    )
+
+
+def revision(manifest):
+    pair = digest(manifest) + digest(Path(__file__))
+    return hashlib.sha256(pair.encode()).hexdigest()[:16]
+
+
+def preview(version):
+    """Bind a preflight to this exact manifest and controller, without selectors."""
+    if not re.fullmatch(r'[a-f0-9]{16}', version):
+        raise ValueError('invalid GPU revision')
+    base = ROOT / version
+    if base.is_symlink() or not base.is_dir() or revision(base / SUMS) != version:
+        raise ValueError('GPU preview does not match this controller')
+    check(base)
+    return base
+
+
+def install(src=None, *, publish=True):
+    if src is None:
+        src = ROOT / 'incoming'
+    check(src, True)
+    version = revision(src / SUMS)
+    base = ROOT / version
+    if not base.exists():
+        with tempfile.TemporaryDirectory(dir=ROOT) as work:
+            temp = Path(work) / version
+            for name, target in FILES.items():
+                dest = temp / target
+                dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                shutil.copyfile(src / name, dest)
+                dest.chmod(0o755 if target == 'Xwayland' else 0o644)
+            shutil.copyfile(src / SUMS, temp / SUMS)
+            for name, content in config_files(base, temp / 'server.sha256').items():
+                (temp / name).write_text(content)
+            (temp / 'va/dri/mojito_drv_video.so').symlink_to('msm_drm_drv_video.so')
+            check(temp, final=base)
+            temp.rename(base)
+    check(base)
+    if publish:
+        select('candidate', base)
+    print('Staged' if publish else 'Prepared', version)
+
+
+def ready():
+    if any(os.access('/dev/dri/' + node, mode)
+           for node in ('card0', 'renderD128') for mode in (os.R_OK, os.W_OK)):
+        return False
+    return os.access('/dev/kgsl-3d0', os.R_OK | os.W_OK) and not any(
+        os.path.exists(p)
+        for p in (
+            '/dev/dri/card0',
+            '/dev/dri/renderD128',
+            '/etc/mojito-kwin-software',
+            '/etc/mojito-qt-software',
+            '/etc/mojito-turnip-a830.enabled',
+        )
+    )
+
+
+def atomic_symlink(link_path, target):
+    tmp = link_path.parent / f'.{link_path.name}.{os.getpid()}'
+    tmp.unlink(missing_ok=True)
+    tmp.symlink_to(target)
+    tmp.replace(link_path)
+
+
+def atomic_write(path, content, mode=0o644):
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = path.parent / f'.{path.name}.{os.getpid()}'
+    tmp.write_text(content)
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def sync_system_links(enable):
+    if ROOT != Path('/usr/local/lib/mojito-gpu'):
+        return
+    egl_json = Path('/etc/glvnd/egl_vendor.d/10_mojito.json')
+    vk_icd = Path('/etc/vulkan/icd.d/freedreno_icd.aarch64.json')
+    gbm_link = Path('/usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so')
+    va_link = Path('/usr/lib/aarch64-linux-gnu/dri/mojito_drv_video.so')
+    glx_link = Path('/usr/lib/aarch64-linux-gnu/libGLX_mojito.so.0')
+    if enable:
+        if gbm_link.parent.is_dir():
+            atomic_symlink(gbm_link, '/usr/local/lib/mojito-gpu/active/gbm/backends/dri/mojito_gbm.so')
+        if va_link.parent.is_dir():
+            atomic_symlink(va_link, '/usr/local/lib/mojito-gpu/active/va/dri/msm_drm_drv_video.so')
+        if glx_link.parent.is_dir():
+            atomic_symlink(glx_link, '/usr/local/lib/mojito-gpu/active/va/libGLX_mojito.so.0')
+        atomic_write(egl_json, json.dumps({
+            'file_format_version': '1.0.0',
+            'ICD': {'library_path': '/usr/local/lib/mojito-gpu/active/egl/libEGL_mojito.so.0'},
+        }) + '\n')
+        atomic_write(vk_icd, json.dumps({
+            'file_format_version': '1.0.0',
+            'ICD': {
+                'library_path': '/usr/local/lib/mojito-gpu/active/libvulkan_freedreno.so',
+                'api_version': '1.3.0',
+            },
+        }) + '\n')
+    else:
+        egl_json.unlink(missing_ok=True)
+        glx_link.unlink(missing_ok=True)
+        chrome_icd = Path('/usr/local/lib/mojito-chrome-mesa/icd.json')
+        if chrome_icd.is_file():
+            vk_icd.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            atomic_symlink(vk_icd, '../../../usr/local/lib/mojito-chrome-mesa/icd.json')
+        else:
+            vk_icd.unlink(missing_ok=True)
+        chrome_gbm = Path('/usr/local/lib/mojito-chrome-mesa/gbm/backends/dri/mojito_gbm.so')
+        if gbm_link.parent.is_dir():
+            if chrome_gbm.is_file():
+                atomic_symlink(gbm_link, str(chrome_gbm))
+            else:
+                gbm_link.unlink(missing_ok=True)
+        if va_link.parent.is_dir():
+            atomic_symlink(va_link, 'msm_drm_drv_video.so')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    # Older callers may put the reporting flags before the subcommand.
+    parser.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--4k', dest='uhd', action='store_true', help=argparse.SUPPRESS)
+    actions = parser.add_subparsers(dest='action', required=True)
+    for name in ('install', 'activate', 'rollback'):
+        actions.add_parser(name)
+    status = actions.add_parser('status')
+    status.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
+    run_cmd = actions.add_parser('run')
+    test = actions.add_parser('test')
+    for action in (run_cmd, test):
+        action.add_argument('--preview', metavar='REVISION',
+                            help='verify a matching staged release without changing the candidate')
+    run_cmd.add_argument('command', nargs=argparse.REMAINDER)
+    test.add_argument('--4k', dest='uhd', action='store_true', default=argparse.SUPPRESS)
+    args = parser.parse_args()
+    active = ROOT / 'active'
+    base = (ROOT / 'candidate').resolve()
+    if args.action == 'status':
+        state = {
+            'candidate': base.name if base.exists() else None,
+            'active': active.resolve().name if active.exists() else 'stable',
+            'session': os.getenv('MOJITO_GPU_RELEASE', 'stable'),
+            'kgsl_ready': ready(),
+            'xwayland_compatible': base.exists() and server_matches(base),
+            'video': [os.access('/dev/video' + n, os.R_OK | os.W_OK) for n in ('32', '33')],
+            'rusticl': (base / RUSTICL).is_file() and all(p.is_file() for p in COMPUTE_DEPS),
+            'valid': False,
+        }
+        if base.exists():
+            check(base)
+            state['valid'] = True
+        print(json.dumps(state, indent=None if args.json else 2))
+        return
+    if args.action in ('install', 'activate', 'rollback'):
+        if os.geteuid():
+            sys.exit('Root required for release management')
+        os.umask(0o022)
+        if args.action == 'install':
+            install()
+        elif args.action == 'rollback':
+            active.unlink(missing_ok=True)
+            sync_system_links(False)
+        else:
+            check(base)
+            if 'mojito-gpu/active/env.sh' not in Path('/usr/local/share/mojito/gpu_env.sh').read_text():
+                sys.exit('Installed ROM lacks GPU release support. Use mojito-gpu run.')
+            if not ready():
+                sys.exit('Cannot activate on this device')
+            if not server_matches(base):
+                sys.exit('Xwayland changed. Rebuild the private server before activation.')
+            missing = [p.name for p in COMPUTE_DEPS if not p.is_file()]
+            if missing:
+                sys.exit('Missing OpenCL dependencies: ' + ', '.join(missing))
+            select('active', base)
+            sync_system_links(True)
+        return
+    if not os.geteuid() or not ready():
+        sys.exit('Run from the unprivileged KGSL workstation session')
+    if args.preview is not None:
+        base = preview(args.preview)
+    if not (base / 'env.sh').is_file():
+        sys.exit('No staged GPU candidate')
+    isolate = args.preview is not None or not active.exists() or active.resolve() != base
+    shell_cmd = (
+        'MOJITO_GPU_PREVIEW=1; . "$1"; unset MOJITO_GPU_PREVIEW; shift; exec "$@"'
+        if isolate else '. "$1"; shift; exec "$@"'
+    )
+    if args.action == 'run':
+        check_config(base)
+        cmd = args.command
+        if cmd[:1] == ['--']:
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error('run requires a command')
+        os.execv('/bin/sh', ['sh', '-ec', shell_cmd, 'gpu', str(base / 'env.sh'), *cmd])
+    if args.preview is None:
+        check(base)
+    with tempfile.TemporaryDirectory(dir=Path.home() / '.cache') as work:
+
+        def run(*argv):
+            subprocess.run(
+                ['/bin/sh', '-ec', shell_cmd, 'gpu', str(base / 'env.sh'), *argv],
+                cwd=work,
+                timeout=300,
+                check=True,
+            )
+
+        run('cc', '-O2', str(base / 'check-egl.c'), '-lepoxy', '-o', 'check-egl')
+        run('./check-egl')
+        run('cc', '-O2', str(base / 'check-opencl.c'), '-l:libOpenCL.so.1', '-o', 'check')
+        run('./check')
+        run('cc', '-Wall', '-O2', str(base / 'check-prime.c'), '-lva', '-lva-drm', '-o', 'check-prime')
+        run('./check-prime')
+        if os.getenv('DISPLAY'):
+            run('vainfo', '--display', 'x11')
+        if os.getenv('WAYLAND_DISPLAY'):
+            run('vainfo', '--display', 'wayland')
+        run('vainfo', '--display', 'drm', '--device', '/dev/video32')
+        if os.access('/dev/dri/renderD129', os.R_OK | os.W_OK):
+            run('vainfo', '--display', 'drm', '--device', '/dev/dri/renderD129')
+        run('/usr/bin/python3', '-I', str(base / 'check-vidc.py'), *(['--4k'] if args.uhd else []))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

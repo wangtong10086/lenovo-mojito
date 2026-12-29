@@ -1,0 +1,33 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# System-ext executables
+/system_ext/bin/mojito-linux-setup          u:object_r:mojito_linux_mgr_exec:s0
+/system_ext/bin/mojito-tfcard               u:object_r:mojito_linux_mgr_exec:s0
+/system_ext/bin/mojito-install-linux        u:object_r:mojito_linux_mgr_exec:s0
+/system_ext/bin/start-mojito-gui\.sh        u:object_r:mojito_linux_mgr_exec:s0
+/system_ext/bin/mojito-dp-guard             u:object_r:mojito_extdisplay_exec:s0
+/system_ext/bin/mojito-dock-ctl             u:object_r:mojito_extdisplay_exec:s0
+/system_ext/bin/mojito-extdisplay-daemon    u:object_r:mojito_extdisplay_exec:s0
+/system_ext/bin/mojito-hotkey               u:object_r:mojito_extdisplay_exec:s0
+
+# Read-only staged Debian workstation binaries & configs
+/system_ext/share/mojito-linux(/.*)?        u:object_r:mojito_linux_ro_file:s0
+
+# Persistent workstation & external display data
+/data/misc/mojito(/.*)?                     u:object_r:mojito_linux_data_file:s0
+/data/misc/mojito/linux(/.*)?               u:object_r:mojito_linux_data_file:s0
+/data/misc/mojito/extdisplay(/.*)?          u:object_r:mojito_extdisplay_data_file:s0
+
+# Mount points
+/mnt/deb_root(/.*)?                         u:object_r:mojito_linux_rootfs_file:s0
+/mnt/linux_ipc(/.*)?                        u:object_r:mojito_linux_ipc_file:s0
+
+# Linux-dedicated virtual DRM render node (minor 129, strictly separate from Android msm_drm card0/renderD128)
+/dev/dri/renderD129                         u:object_r:mojito_drm_device:s0
+
+# Linux container/sandbox & QEMU virtio-net character devices
+/dev/full                                   u:object_r:mojito_full_device:s0
+/dev/vhost-net                              u:object_r:mojito_vhost_net_device:s0

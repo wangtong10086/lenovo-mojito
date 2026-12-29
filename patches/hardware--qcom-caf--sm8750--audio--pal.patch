@@ -1,0 +1,18 @@
+diff --git a/utils/inc/ChargerListener.h b/utils/inc/ChargerListener.h
+index 22b4dac9da2cc3206495f7d051583e784910d36d..91c949415a3363099d7b2a1f363ff69b060eb322 100644
+--- a/utils/inc/ChargerListener.h
++++ b/utils/inc/ChargerListener.h
+@@ -30,13 +30,9 @@
+ #define _CHARGER_LISTENER_H_
+ 
+ #include <sys/epoll.h>
+-#ifdef ANDROID
+-#include <bits/epoll_event.h>
+-#else
+ #include <fcntl.h>
+ #include <cstring>
+ #include <functional>
+-#endif
+ 
+ #define MAX_EVENTS 3
+ 

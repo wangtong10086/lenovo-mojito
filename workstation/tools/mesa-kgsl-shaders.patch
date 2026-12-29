@@ -1,0 +1,54 @@
+Disable the nonfunctional A830 shader clock and expose the validated GS local memory interface on KGSL.
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -234,7 +234,10 @@
+       .KHR_sampler_ycbcr_conversion = true,
+       .KHR_separate_depth_stencil_layouts = true,
+       .KHR_shader_atomic_int64 = device->info->props.has_64b_ssbo_atomics,
+-      .KHR_shader_clock = true,
++      /* The A830 KGSL UCHE trap page returns zero to both OpReadClockKHR
++       * scopes, including volatile loads. Command buffer timestamps work. */
++      .KHR_shader_clock = !is_kgsl(device->instance) ||
++                          (device->dev_id.chip_id & 0xffffff00u) != 0x44050000u,
+       .KHR_shader_draw_parameters = true,
+       .KHR_shader_expect_assume = true,
+       .KHR_shader_float16_int8 = true,
+@@ -584,8 +587,8 @@
+ #endif
+
+    /* VK_KHR_shader_clock */
+-   features->shaderSubgroupClock = true;
+-   features->shaderDeviceClock = true;
++   features->shaderSubgroupClock = pdevice->vk.supported_extensions.KHR_shader_clock;
++   features->shaderDeviceClock = pdevice->vk.supported_extensions.KHR_shader_clock;
+
+    /* VK_KHR_shader_expect_assume */
+    features->shaderExpectAssume = true;
+@@ -929,7 +932,12 @@
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+-   if (pdevice->info->chip >= 7) {
++   if (is_kgsl(pdevice->instance) &&
++       (pdevice->dev_id.chip_id & 0xffffff00u) == 0x44050000u) {
++      /* No complete Vulkan CTS run on this modified driver. This does
++       * not change the physical device API version. */
++      p->conformanceVersion = {};
++   } else if (pdevice->info->chip >= 7) {
+       p->conformanceVersion = (VkConformanceVersion) {
+          .major = 1,
+          .minor = 4,
+@@ -1141,7 +1149,11 @@
+       props->maxTessellationEvaluationInputComponents = 128;
+       props->maxTessellationEvaluationOutputComponents = 128;
+       props->maxGeometryShaderInvocations = 32;
+-      props->maxGeometryInputComponents = 64;
++      /* A830 supports the full 32-slot VS/TES interface via local
++       * memory. This path does not use the fragment input linkage. */
++      props->maxGeometryInputComponents =
++         is_kgsl(pdevice->instance) &&
++         (pdevice->dev_id.chip_id & 0xffffff00u) == 0x44050000u ? 128 : 64;
+       props->maxGeometryOutputComponents = 128;
+       props->maxGeometryOutputVertices = 256;
+       props->maxGeometryTotalOutputComponents = 1024;

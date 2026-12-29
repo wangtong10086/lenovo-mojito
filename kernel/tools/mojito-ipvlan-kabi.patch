@@ -1,0 +1,12 @@
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -194,7 +194,8 @@ config MACVTAP
+ config IPVLAN_L3S
+ 	depends on NETFILTER
+ 	depends on IPVLAN
+-	def_bool y
++	bool "IP-VLAN L3S mode"
++	default n
+ 	select NET_L3_MASTER_DEV
+ 
+ config IPVLAN

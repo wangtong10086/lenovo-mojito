@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Exact stock 2.5.10.076 MojitoPrcFrameworksOverlay.apk rounded corners (13dp = ~33px @ 400dpi) -->
+    <dimen name="rounded_corner_radius">13dp</dimen>
+    <dimen name="rounded_corner_radius_top">13dp</dimen>
+    <dimen name="rounded_corner_radius_bottom">13dp</dimen>
+</resources>

@@ -1,0 +1,48 @@
+diff --git a/libsyscall/os/tsd.h b/libsyscall/os/tsd.h
+index 44dfd67..c752c7b 100644
+--- a/libsyscall/os/tsd.h
++++ b/libsyscall/os/tsd.h
+@@ -63,6 +63,7 @@ extern "C" {
+ extern int __linux_syscall(int nr, ...);
+ #ifdef __arm64__
+ extern long sys_thread_get_rseq_cpu_id_offset(void);
++__attribute__((visibility("default"))) extern unsigned long __darling_tsd_slot_offset;
+ #endif
+ #ifdef __cplusplus
+ }
+@@ -125,6 +126,35 @@ _os_cpu_number(void)
+ 		if (__builtin_expect(cpu >= 0, 1))
+ 			return (unsigned int)cpu;
+ 	}
++	// Fallback when the host kernel lacks CONFIG_RSEQ (e.g. Android/GKI kernels
++	// with CONFIG_RSEQ=n): cache SYS_getcpu in Darling TSD slot 231
++	// (__PTK_DARLING_CPU_CACHE), tagged with (cntvct_el0 >> 18) (~13.6 ms on a
++	// 19.2 MHz ARM64 generic timer) so libmalloc/libdispatch do not trap into
++	// SYS_getcpu tens of thousands of times per second.
++	{
++		unsigned long tsd_offset = __atomic_load_n(&__darling_tsd_slot_offset, __ATOMIC_RELAXED);
++		if (__builtin_expect(tsd_offset != ~0UL, 1)) {
++			void **tsd = (void **)__atomic_load_n(
++				(void *const *)((uintptr_t)__builtin_thread_pointer() + tsd_offset),
++				__ATOMIC_RELAXED);
++			if (__builtin_expect(tsd != 0, 1)) {
++				uint64_t ticks;
++				__asm__ volatile ("mrs %0, cntvct_el0" : "=r" (ticks));
++				uint64_t epoch = (ticks >> 18) & 0xFFFFFFFFFFFFULL;
++				uint64_t cached = (uint64_t)(uintptr_t)tsd[231];
++				if (__builtin_expect((cached & 0xFFFFULL) != 0 && (cached >> 16) == epoch, 1)) {
++					return (unsigned int)((cached & 0xFFFFULL) - 1);
++				}
++				unsigned int cpu_num = 0;
++				int status = ((int (*)(int, long, long, long, long, long, long))__linux_syscall)(
++					__NR_getcpu, (long)&cpu_num, 0, 0, 0, 0, 0);
++				if (status < 0)
++					return 0;
++				tsd[231] = (void *)(uintptr_t)((epoch << 16) | ((uint64_t)(cpu_num + 1) & 0xFFFFULL));
++				return cpu_num;
++			}
++		}
++	}
+ #endif
+ 
+ 	unsigned int cpu_num = 0;

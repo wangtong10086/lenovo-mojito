@@ -1,0 +1,9 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Character device labels matching live TB522FU ls -Z output (#18)
+#
+
+type lenovo_device, dev_type;
+type lenovo_keyboard_device, dev_type;

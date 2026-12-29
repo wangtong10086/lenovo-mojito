@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stock QTI audio HAL probes debugfs root; vendor HALs do not need debugfs access.
+dontaudit hal_audio_default debugfs:dir read;
+
+# Awinic aw882xx speaker calibration under /mnt/vendor/persist/factory/audio/aw_cali.bin
+allow hal_audio_default mnt_vendor_file:dir search;
+r_dir_file(hal_audio_default, vendor_persist_audio_file)

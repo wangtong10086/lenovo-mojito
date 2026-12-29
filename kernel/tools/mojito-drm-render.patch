@@ -1,0 +1,176 @@
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -73,6 +73,7 @@ drm-$(CONFIG_DRM_PRIVACY_SCREEN) += \
+ 	drm_privacy_screen_x86.o
+ drm-$(CONFIG_DRM_ACCEL) += ../../accel/drm_accel.o
+ obj-$(CONFIG_DRM)	+= drm.o
++obj-$(CONFIG_DRM)	+= mojito_drm.o
+ 
+ obj-$(CONFIG_DRM_PANEL_ORIENTATION_QUIRKS) += drm_panel_orientation_quirks.o
+ 
+--- a/drivers/gpu/drm/drm_drv.c
++++ b/drivers/gpu/drm/drm_drv.c
+@@ -138,6 +138,7 @@ static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
+ static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
+ {
+ 	struct drm_minor *minor;
++	struct xa_limit limit = DRM_MINOR_LIMIT(type);
+ 	int r;
+ 
+ 	minor = drmm_kzalloc(dev, sizeof(*minor), GFP_KERNEL);
+@@ -147,8 +148,14 @@ static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
+ 	minor->type = type;
+ 	minor->dev = dev;
+ 
++	/* Reserve minor 0 / 128 for Android's vendor display driver (msm_drm). */
++	if (dev->driver && dev->driver->name &&
++	    !strcmp(dev->driver->name, "mojito") &&
++	    type == DRM_MINOR_RENDER)
++		limit = XA_LIMIT(64 * type + 1, 64 * type + 63);
++
+ 	r = xa_alloc(drm_minor_get_xa(type), &minor->index,
+-		     NULL, DRM_MINOR_LIMIT(type), GFP_KERNEL);
++		     NULL, limit, GFP_KERNEL);
+ 	if (r == -EBUSY && (type == DRM_MINOR_PRIMARY || type == DRM_MINOR_RENDER))
+ 		r = xa_alloc(&drm_minors_xa, &minor->index,
+ 			     NULL, DRM_EXTENDED_MINOR_LIMIT, GFP_KERNEL);
+@@ -670,9 +677,11 @@ static int drm_dev_init(struct drm_device *dev,
+ 				goto err;
+ 		}
+ 
+-		ret = drm_minor_alloc(dev, DRM_MINOR_PRIMARY);
+-		if (ret)
+-			goto err;
++		if (!driver->name || strcmp(driver->name, "mojito")) {
++			ret = drm_minor_alloc(dev, DRM_MINOR_PRIMARY);
++			if (ret)
++				goto err;
++		}
+ 	}
+ 
+ 	ret = drm_legacy_create_map_hash(dev);
+@@ -948,7 +957,8 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
+ 		 driver->name, driver->major, driver->minor,
+ 		 driver->patchlevel, driver->date,
+ 		 dev->dev ? dev_name(dev->dev) : "virtual device",
+-		 dev->primary ? dev->primary->index : dev->accel->index);
++		 dev->primary ? dev->primary->index :
++		 (dev->accel ? dev->accel->index : dev->render->index));
+ 
+ 	goto out_unlock;
+ 
+--- /dev/null
++++ b/drivers/gpu/drm/mojito_drm.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Virtual render-only DRM node for the Mojito Linux workstation.
++ *
++ * Registers strictly on render minor 129 (/dev/dri/renderD129) with no primary
++ * card node, leaving Android's msm_drm (card0 / renderD128) completely
++ * untouched. Imported dma-bufs (KGSL dma-heap, msm_vidc Iris3, udmabuf) are
++ * tracked by reference without DMA attachment so no SMMU mapping or cache
++ * maintenance is performed on behalf of this virtual device.
++ */
++
++#include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
++#include <linux/init.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_prime.h>
++
++#define DRIVER_NAME	"mojito"
++#define DRIVER_DESC	"Mojito Virtual Render Node"
++#define DRIVER_DATE	"20261220"
++#define DRIVER_MAJOR	1
++#define DRIVER_MINOR	0
++
++struct mojito_drm_device {
++	struct drm_device drm;
++	struct platform_device *platform;
++};
++
++static struct mojito_drm_device *mojito_drm_dev;
++
++static void mojito_gem_free(struct drm_gem_object *obj)
++{
++	if (obj->dma_buf) {
++		dma_buf_put(obj->dma_buf);
++		obj->dma_buf = NULL;
++	}
++	drm_gem_object_release(obj);
++	kfree(obj);
++}
++
++static const struct drm_gem_object_funcs mojito_gem_object_funcs = {
++	.free = mojito_gem_free,
++};
++
++static struct drm_gem_object *
++mojito_gem_prime_import(struct drm_device *dev, struct dma_buf *dma_buf)
++{
++	struct drm_gem_object *obj;
++
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return ERR_PTR(-ENOMEM);
++
++	obj->funcs = &mojito_gem_object_funcs;
++	drm_gem_private_object_init(dev, obj, dma_buf->size);
++	obj->resv = dma_buf->resv;
++	return obj;
++}
++
++DEFINE_DRM_GEM_FOPS(mojito_drm_fops);
++
++static const struct drm_driver mojito_drm_driver = {
++	.driver_features	= DRIVER_GEM | DRIVER_RENDER |
++				  DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
++	.fops			= &mojito_drm_fops,
++	.gem_prime_import	= mojito_gem_prime_import,
++
++	.name			= DRIVER_NAME,
++	.desc			= DRIVER_DESC,
++	.date			= DRIVER_DATE,
++	.major			= DRIVER_MAJOR,
++	.minor			= DRIVER_MINOR,
++};
++
++static int __init mojito_drm_init(void)
++{
++	struct platform_device *pdev;
++	int ret;
++
++	pdev = platform_device_register_simple("mojito-drm", -1, NULL, 0);
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++
++	dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
++
++	mojito_drm_dev = devm_drm_dev_alloc(&pdev->dev, &mojito_drm_driver,
++					    struct mojito_drm_device, drm);
++	if (IS_ERR(mojito_drm_dev)) {
++		ret = PTR_ERR(mojito_drm_dev);
++		mojito_drm_dev = NULL;
++		platform_device_unregister(pdev);
++		return ret;
++	}
++	mojito_drm_dev->platform = pdev;
++
++	ret = drm_dev_register(&mojito_drm_dev->drm, 0);
++	if (ret) {
++		mojito_drm_dev = NULL;
++		platform_device_unregister(pdev);
++		return ret;
++	}
++
++	return 0;
++}
++late_initcall(mojito_drm_init);

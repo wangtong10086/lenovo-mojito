@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pure-native per-app privacy service ("mojito_app_environment") for TB522FU / mojito.
+# Tablet-scoped (no cellular radio, no NFC, no eSE, no custom-kernel BPF ioctls).
+type mojito_app_environment_service, system_server_service, service_manager_type;
+
+# Restrict service discovery strictly to verified system, provider, connectivity, and GMS consumers.
+allow {
+    system_app
+    platform_app
+    priv_app
+    permissioncontroller_app
+    mediaprovider
+    mediaprovider_app
+    bluetooth
+    network_stack
+    shell
+    system_server
+} mojito_app_environment_service:service_manager find;
+
+dontaudit {
+    untrusted_app_all
+    isolated_app_all
+    ephemeral_app
+    sdk_sandbox_all
+} mojito_app_environment_service:service_manager find;

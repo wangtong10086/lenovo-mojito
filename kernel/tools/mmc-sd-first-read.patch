@@ -1,0 +1,206 @@
+Subject: [PATCH] mmc: sd: retry one general-info data timeout after a tuning restart
+
+A positive tuning restart can be followed by an accepted CMD48 whose
+data phase times out on the first UHS attach. Re-negotiate once before
+returning the failure to card detection. Keep the original CID and
+reduced mode set. Never add a retry after a command error, a second
+timeout, a previous CRC retry or an error reading a specific extension.
+The extra status is internal to MMC core and does not change its ABI.
+
+---
+diff --git a/drivers/mmc/core/mmc_ops.h b/drivers/mmc/core/mmc_ops.h
+--- a/drivers/mmc/core/mmc_ops.h
++++ b/drivers/mmc/core/mmc_ops.h
+@@ -30,6 +30,9 @@
+ int mmc_set_relative_addr(struct mmc_card *card);
+ int mmc_send_adtc_data(struct mmc_card *card, struct mmc_host *host, u32 opcode,
+ 		       u32 args, void *buf, unsigned len);
++int mmc_send_adtc_data_status(struct mmc_card *card, struct mmc_host *host,
++			      u32 opcode, u32 args, void *buf, unsigned int len,
++			      bool *data_error);
+ int mmc_send_csd(struct mmc_card *card, u32 *csd);
+ int __mmc_send_status(struct mmc_card *card, u32 *status, unsigned int retries);
+ int mmc_send_cid(struct mmc_host *host, u32 *cid);
+diff --git a/drivers/mmc/core/mmc_ops.c b/drivers/mmc/core/mmc_ops.c
+--- a/drivers/mmc/core/mmc_ops.c
++++ b/drivers/mmc/core/mmc_ops.c
+@@ -281,8 +281,9 @@
+  * NOTE: void *buf, caller for the buf is required to use DMA-capable
+  * buffer or on-stack buffer (with some overhead in callee).
+  */
+-int mmc_send_adtc_data(struct mmc_card *card, struct mmc_host *host, u32 opcode,
+-		       u32 args, void *buf, unsigned len)
++int mmc_send_adtc_data_status(struct mmc_card *card, struct mmc_host *host,
++			      u32 opcode, u32 args, void *buf, unsigned int len,
++			      bool *data_error)
+ {
+ 	struct mmc_request mrq = {};
+ 	struct mmc_command cmd = {};
+@@ -322,12 +323,22 @@
+
+ 	mmc_wait_for_req(host, &mrq);
+
++	/* Keep a failed command distinct from a failed data transfer. */
++	if (data_error)
++		*data_error = !cmd.error && data.error;
++
+ 	if (cmd.error)
+ 		return cmd.error;
+ 	if (data.error)
+ 		return data.error;
+
+ 	return 0;
++}
++
++int mmc_send_adtc_data(struct mmc_card *card, struct mmc_host *host, u32 opcode,
++		       u32 args, void *buf, unsigned int len)
++{
++	return mmc_send_adtc_data_status(card, host, opcode, args, buf, len, NULL);
+ }
+
+ static int mmc_spi_send_cxd(struct mmc_host *host, u32 *cxd, u32 opcode)
+diff --git a/drivers/mmc/core/sd.c b/drivers/mmc/core/sd.c
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -1101,7 +1101,8 @@
+ }
+
+ static int sd_read_ext_reg(struct mmc_card *card, u8 fno, u8 page,
+-			   u16 offset, u16 len, u8 *reg_buf)
++			   u16 offset, u16 len, u8 *reg_buf,
++			   bool *data_error)
+ {
+ 	u32 cmd_args;
+
+@@ -1116,8 +1117,8 @@
+ 	 */
+ 	cmd_args = fno << 27 | page << 18 | offset << 9 | (len -1);
+
+-	return mmc_send_adtc_data(card, card->host, SD_READ_EXTR_SINGLE,
+-				  cmd_args, reg_buf, 512);
++	return mmc_send_adtc_data_status(card, card->host, SD_READ_EXTR_SINGLE,
++					 cmd_args, reg_buf, 512, data_error);
+ }
+
+ static int sd_parse_ext_reg_power(struct mmc_card *card, u8 fno, u8 page,
+@@ -1131,7 +1132,7 @@
+ 		return -ENOMEM;
+
+ 	/* Read the extension register for power management function. */
+-	err = sd_read_ext_reg(card, fno, page, offset, 512, reg_buf);
++	err = sd_read_ext_reg(card, fno, page, offset, 512, reg_buf, NULL);
+ 	if (err) {
+ 		pr_warn("%s: error %d reading PM func of ext reg\n",
+ 			mmc_hostname(card->host), err);
+@@ -1172,7 +1173,7 @@
+ 	if (!reg_buf)
+ 		return -ENOMEM;
+
+-	err = sd_read_ext_reg(card, fno, page, offset, 512, reg_buf);
++	err = sd_read_ext_reg(card, fno, page, offset, 512, reg_buf, NULL);
+ 	if (err) {
+ 		pr_warn("%s: error %d reading PERF func of ext reg\n",
+ 			mmc_hostname(card->host), err);
+@@ -1262,7 +1263,7 @@
+ 	return 0;
+ }
+
+-static int sd_read_ext_regs(struct mmc_card *card)
++static int sd_read_ext_regs(struct mmc_card *card, bool *info_data_error)
+ {
+ 	int err, i;
+ 	u8 num_ext, *gen_info_buf;
+@@ -1282,7 +1283,8 @@
+ 	 * Read 512 bytes of general info, which is found at function number 0,
+ 	 * at page 0 and with no offset.
+ 	 */
+-	err = sd_read_ext_reg(card, 0, 0, 0, 512, gen_info_buf);
++	err = sd_read_ext_reg(card, 0, 0, 0, 512, gen_info_buf,
++			      info_data_error);
+ 	if (err) {
+ 		pr_err("%s: error %d reading general info of SD ext reg\n",
+ 			mmc_hostname(card->host), err);
+@@ -1372,7 +1374,7 @@
+ 	 * Read the Flush Cache bit. The card shall reset it, to confirm that
+ 	 * it's has completed the flushing of the cache.
+ 	 */
+-	err = sd_read_ext_reg(card, fno, page, offset, 1, reg_buf);
++	err = sd_read_ext_reg(card, fno, page, offset, 1, reg_buf, NULL);
+ 	if (err) {
+ 		pr_warn("%s: error %d reading Cache Flush bit\n",
+ 			mmc_hostname(host), err);
+@@ -1433,6 +1435,8 @@
+ 	u32 cid[4];
+ 	u32 rocr = 0;
+ 	bool v18_fixup_failed = false;
++	u32 timeout_cid[4];
++	bool timeout_retried = false;
+ 	unsigned int ext_crc_retries = 0;
+ 	unsigned int tune_retries = 0;
+ 	u32 uhs_limit = MMC_CAP_UHS;
+@@ -1443,6 +1447,9 @@
+ 	err = mmc_sd_get_cid_uhs(host, ocr, cid, &rocr, uhs_limit != 0);
+ 	if (err)
+ 		return err;
++
++	if (timeout_retried && memcmp(cid, timeout_cid, sizeof(cid)))
++		return -ENOENT;
+
+ 	if (oldcard) {
+ 		if (memcmp(cid, oldcard->raw_cid, sizeof(cid)) != 0) {
+@@ -1614,21 +1621,35 @@
+ 	}
+ cont:
+ 	if (!oldcard) {
+-		/* Read/parse the extension registers. */
+-		err = sd_read_ext_regs(card);
++		bool info_data_error = false;
++		bool retry_timeout;
++
++		err = sd_read_ext_regs(card, &info_data_error);
+ 		/*
+-		 * The first CMD48 after tuning can fail CRC on a removable
+-		 * UHS card. A failed attach otherwise leaves the slot empty
+-		 * until another card-detect edge. Discard partial extension
+-		 * state and negotiate again before enabling the cache or
+-		 * publishing the card. Never retry I/O on a live card here.
++		 * Some removable UHS hosts request a tuning restart and
++		 * then time out on the data phase of the first CMD48.
++		 * Only retry the general information read in this case.
++		 * Never retry a command timeout, a later extension timeout
++		 * or an error on a published card. Do not stack the timeout
++		 * and CRC retry budgets. Discard the unpublished card, keep
++		 * the negotiated mode limit and check the CID on return.
+ 		 */
+-		if (err == -EILSEQ && ext_crc_retries < 2 &&
++		retry_timeout = err == -ETIMEDOUT && info_data_error &&
++				tune_retries && !ext_crc_retries;
++		if (!timeout_retried &&
++		    (retry_timeout || (err == -EILSEQ && ext_crc_retries < 2)) &&
+ 		    mmc_card_is_removable(host) && mmc_sd_use_tuning(card) &&
+ 		    host->ops->get_cd && host->ops->get_cd(host) > 0) {
+-			ext_crc_retries++;
+-			pr_warn("%s: SD extension CRC, retrying init (%u/2)\n",
+-				mmc_hostname(host), ext_crc_retries);
++			if (retry_timeout) {
++				timeout_retried = true;
++				memcpy(timeout_cid, cid, sizeof(cid));
++				pr_warn("%s: SD general info data timeout after tuning restart, retrying init (1/1)\n",
++					mmc_hostname(host));
++			} else {
++				ext_crc_retries++;
++				pr_warn("%s: SD extension CRC, retrying init (%u/2)\n",
++					mmc_hostname(host), ext_crc_retries);
++			}
+ 			mmc_remove_card(card);
+ 			mmc_power_cycle(host, ocr);
+ 			goto retry;
+@@ -1732,7 +1753,7 @@
+ 	 * Ready is bit 0.
+ 	 */
+ 	err = sd_read_ext_reg(card, card->ext_power.fno, card->ext_power.page,
+-			      card->ext_power.offset + 1, 1, data->reg_buf);
++			      card->ext_power.offset + 1, 1, data->reg_buf, NULL);
+ 	if (err) {
+ 		pr_warn("%s: error %d reading status reg of PM func\n",
+ 			mmc_hostname(card->host), err);

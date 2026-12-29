@@ -1,0 +1,352 @@
+Link GL sync objects to OpenCL and import a fence for the next GL access.
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -2397,7 +2397,10 @@
+    GLuint StatusFlag:1;       /**< Has the sync object been signaled? */
+
+    struct pipe_fence_handle *fence;
+-   simple_mtx_t mutex; /**< protects "fence" */
++   simple_mtx_t mutex; /**< protects "fence" and sync_fd */
++   int sync_fd;
++   int link_refs; /* GL owner plus linked CL events, atomic */
++   bool exportable;
+ };
+
+
+@@ -2409,6 +2412,9 @@
+    simple_mtx_t Mutex;		   /**< for thread safety */
+    GLint RefCount;			   /**< Reference count */
+    bool DisplayListsAffectGLThread;
++   int cl_fences; /* set atomically by the first MCLE interop client */
++   struct util_queue *cl_waits;
++   int cl_waits_closing;
+
+    struct list_head Contexts;   /**< gl_context objects */
+    struct set ReleaseResources; /**< in use by some context */
+--- a/src/mesa/main/syncobj.h
++++ b/src/mesa/main/syncobj.h
+@@ -51,6 +51,9 @@
+ _mesa_get_and_ref_sync(struct gl_context *ctx, GLsync sync, bool incRefCount);
+
+ extern void
++_mesa_unlink_cl_sync(GLsync sync);
++
++extern void
+ _mesa_unref_sync_object(struct gl_context *ctx, struct gl_sync_object *syncObj,
+                         int amount);
+
+--- a/src/mesa/main/syncobj.c
++++ b/src/mesa/main/syncobj.c
+@@ -56,6 +56,7 @@
+  */
+
+ #include <inttypes.h>
++#include <unistd.h>
+ #include "util/glheader.h"
+
+ #include "context.h"
+@@ -98,8 +99,26 @@
+ {
+    struct gl_sync_object *so = CALLOC_STRUCT(gl_sync_object);
+
++   if (!so)
++      return NULL;
++   so->sync_fd = -1;
++   so->link_refs = 1;
+    simple_mtx_init(&so->mutex, mtx_plain);
+    return so;
++}
++
++/* The last event may be released after the GL name (even after the
++ * context). Its reference needs only the payload, never the pipe.
++ */
++void
++_mesa_unlink_cl_sync(GLsync sync)
++{
++   struct gl_sync_object *obj = (struct gl_sync_object *)sync;
++   if (p_atomic_dec_zero(&obj->link_refs)) {
++      if (obj->sync_fd >= 0)
++         close(obj->sync_fd);
++      FREE(obj);
++   }
+ }
+
+ static void
+@@ -111,7 +130,7 @@
+    screen->fence_reference(screen, &obj->fence, NULL);
+    simple_mtx_destroy(&obj->mutex);
+    free(obj->Label);
+-   FREE(obj);
++   _mesa_unlink_cl_sync((GLsync)obj);
+ }
+
+ static void
+@@ -293,8 +312,14 @@
+       assert(condition == GL_SYNC_GPU_COMMANDS_COMPLETE && flags == 0);
+       assert(syncObj->fence == NULL);
+
+-      /* Deferred flush are only allowed when there's a single context. See issue 1430 */
+-      ctx->pipe->flush(ctx->pipe, &syncObj->fence, ctx->Shared->RefCount == 1 ? PIPE_FLUSH_DEFERRED : 0);
++      /* A linked event can be created on another thread without
++       * a current context. Only opt-in share groups need exportable
++       * fences. All other GL clients retain deferred flushes.
++       */
++      syncObj->exportable = p_atomic_read(&ctx->Shared->cl_fences);
++      unsigned flush = syncObj->exportable ? PIPE_FLUSH_FENCE_FD | PIPE_FLUSH_ASYNC :
++                       ctx->Shared->RefCount == 1 ? PIPE_FLUSH_DEFERRED : 0;
++      ctx->pipe->flush(ctx->pipe, &syncObj->fence, flush);
+
+       simple_mtx_lock(&ctx->Shared->Mutex);
+       _mesa_set_add(ctx->Shared->SyncObjects, syncObj);
+--- a/src/mesa/main/shared.c
++++ b/src/mesa/main/shared.c
+@@ -40,6 +40,7 @@
+ #include "shaderapi.h"
+ #include "shaderobj.h"
+ #include "syncobj.h"
++#include "util/u_queue.h"
+ #include "texobj.h"
+ #include "texturebindless.h"
+ #include "pipe/p_screen.h"
+@@ -342,6 +343,18 @@
+ {
+    GLuint i;
+
++   if (shared->cl_waits) {
++      /* Drain the last GL context before releasing the screen. A job
++       * already running when closing was set can enqueue one last retry.
++       */
++      ctx->pipe->flush(ctx->pipe, NULL, 0);
++      p_atomic_set(&shared->cl_waits_closing, 1);
++      util_queue_finish(shared->cl_waits);
++      util_queue_finish(shared->cl_waits);
++      util_queue_destroy(shared->cl_waits);
++      FREE(shared->cl_waits);
++   }
++
+    /* Free the dummy/fallback texture objects */
+    for (i = 0; i < NUM_TEXTURE_TARGETS; i++) {
+       for (unsigned j = 0; j < ARRAY_SIZE(shared->FallbackTex[0]); j++) {
+--- a/src/mesa/state_tracker/st_interop.c
++++ b/src/mesa/state_tracker/st_interop.c
+@@ -32,6 +32,12 @@
+ #include "texobj.h"
+ #include "teximage.h"
+ #include "syncobj.h"
++#include "util/os_file.h"
++#include "util/u_queue.h"
++#include "util/os_time.h"
++#include <sys/eventfd.h>
++#include <errno.h>
++#include <unistd.h>
+
+ int
+ st_interop_query_device_info(struct st_context *st,
+@@ -65,8 +71,10 @@
+    if (out->version >= 3 && screen->get_device_uuid)
+       screen->get_device_uuid(screen, out->device_uuid);
+
+-   /* Instruct the caller that we support up-to version four of the interface */
+-   out->version = MIN2(out->version, 4);
++   if (out->version == MESA_GLINTEROP_CL_EVENTS && screen->interop_release)
++      p_atomic_set(&st->ctx->Shared->cl_fences, 1);
++   else
++      out->version = MIN2(out->version, 4);
+
+    return MESA_GLINTEROP_SUCCESS;
+ }
+@@ -378,6 +386,150 @@
+    return MESA_GLINTEROP_SUCCESS;
+ }
+
++/* A fence can predate clCreateContext. There is no Vulkan export
++ * semaphore in that case. Wait on the original fence outside EGL/GLX
++ * locks and let the same epoll monitor observe an eventfd instead.
++ * This queue exists only for in-flight, non-exportable fences.
++ */
++struct cl_legacy_wait {
++   struct pipe_screen *screen;
++   struct pipe_fence_handle *fence;
++   int fd;
++};
++
++static void
++wait_legacy_fence(void *data, void *global_data, int thread_index)
++{
++   struct cl_legacy_wait *job = data;
++   struct gl_shared_state *shared = global_data;
++   struct util_queue *queue = shared->cl_waits;
++   bool closing = p_atomic_read(&shared->cl_waits_closing);
++   uint64_t wait = closing ? OS_TIMEOUT_INFINITE : 1000000;
++   if (!job->screen->fence_finish(job->screen, NULL, job->fence, wait) &&
++       !closing) {
++      os_time_sleep(250);
++      /* The owner may not have issued glFlush yet. Do not hold up
++       * completion of a fence from an unrelated context.
++       */
++      util_queue_add_job(queue, job, NULL, wait_legacy_fence, NULL, sizeof(*job));
++      return;
++   }
++   job->screen->fence_reference(job->screen, &job->fence, NULL);
++   while (eventfd_write(job->fd, 1) && errno == EINTR)
++      ;
++   close(job->fd);
++   FREE(job);
++}
++
++static int
++watch_legacy_fence(struct gl_context *ctx, struct pipe_fence_handle *fence)
++{
++   struct gl_shared_state *shared = ctx->Shared;
++   simple_mtx_lock(&shared->Mutex);
++   struct util_queue *queue = shared->cl_waits;
++   if (!queue) {
++      queue = CALLOC_STRUCT(util_queue);
++      if (queue && util_queue_init(queue, "clgl", 8, 1,
++                                   UTIL_QUEUE_INIT_RESIZE_IF_FULL, shared)) {
++         shared->cl_waits = queue;
++      } else {
++         FREE(queue);
++         queue = NULL;
++      }
++   }
++   simple_mtx_unlock(&shared->Mutex);
++   if (!queue)
++      return -1;
++   struct cl_legacy_wait *job = CALLOC_STRUCT(cl_legacy_wait);
++   if (!job)
++      return -1;
++   int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++   if (fd == -1 || (job->fd = os_dupfd_cloexec(fd)) < 0) {
++      if (fd != -1)
++         close(fd);
++      FREE(job);
++      return -1;
++   }
++   job->screen = ctx->screen;
++   job->screen->fence_reference(job->screen, &job->fence, fence);
++   util_queue_add_job(queue, job, NULL, wait_legacy_fence, NULL, sizeof(*job));
++   return fd;
++}
++
++static int
++link_cl_sync(struct gl_context *ctx, struct gl_context *current,
++             struct mesa_glinterop_flush_out *out)
++{
++   if (!out->fence_fd)
++      return MESA_GLINTEROP_INVALID_OPERATION;
++   struct gl_sync_object *obj = _mesa_get_and_ref_sync(ctx, out->link, true);
++   if (!obj)
++      return MESA_GLINTEROP_INVALID_OBJECT;
++
++   /* Export the original GL fence, never a snapshot of a later batch.
++    * VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT consumes its payload.
++    * Retain the first export and duplicate it for subsequent imports.
++    */
++   int ret = MESA_GLINTEROP_SUCCESS;
++   struct pipe_screen *screen = ctx->screen;
++   simple_mtx_lock(&obj->mutex);
++   *out->fence_fd = -1;
++   if (obj->fence) {
++      if (obj->exportable && obj->sync_fd < 0)
++         obj->sync_fd = screen->fence_get_fd(screen, obj->fence);
++      if (obj->sync_fd < 0 &&
++          !screen->fence_finish(screen, current ? current->pipe : NULL, obj->fence, 0)) {
++         obj->sync_fd = watch_legacy_fence(ctx, obj->fence);
++         if (obj->sync_fd < 0)
++            ret = MESA_GLINTEROP_OUT_OF_RESOURCES;
++      }
++      if (obj->sync_fd >= 0) {
++         *out->fence_fd = os_dupfd_cloexec(obj->sync_fd);
++         if (*out->fence_fd < 0)
++            ret = MESA_GLINTEROP_OUT_OF_RESOURCES;
++      }
++   }
++   if (ret == MESA_GLINTEROP_SUCCESS) {
++      p_atomic_inc(&obj->link_refs);
++      out->unlink_sync = _mesa_unlink_cl_sync;
++   }
++   simple_mtx_unlock(&obj->mutex);
++   _mesa_unref_sync_object(ctx, obj, 1);
++   return ret;
++}
++
++static int
++release_cl_objects(struct gl_context *ctx, unsigned count,
++                   struct mesa_glinterop_export_in *objects, int fd)
++{
++   if (!ctx || !count)
++      return MESA_GLINTEROP_SUCCESS;
++   if (fd < 0 || !ctx->screen->interop_release)
++      return MESA_GLINTEROP_INVALID_OPERATION;
++
++   _mesa_glthread_finish(ctx);
++   struct pipe_resource **resources = CALLOC(count, sizeof(*resources));
++   if (!resources)
++      return MESA_GLINTEROP_OUT_OF_HOST_MEMORY;
++   int ret = MESA_GLINTEROP_SUCCESS;
++   simple_mtx_lock(&ctx->Shared->Mutex);
++   for (unsigned i = 0; i < count; i++) {
++      struct pipe_resource *res = NULL;
++      ret = lookup_object(ctx, &objects[i], NULL, &res);
++      if (ret != MESA_GLINTEROP_SUCCESS)
++         break;
++      pipe_resource_reference(&resources[i], res);
++   }
++   simple_mtx_unlock(&ctx->Shared->Mutex);
++   if (ret == MESA_GLINTEROP_SUCCESS &&
++       !ctx->screen->interop_release(ctx->pipe, count, resources, fd))
++      ret = MESA_GLINTEROP_OUT_OF_RESOURCES;
++   for (unsigned i = 0; i < count; i++)
++      pipe_resource_reference(&resources[i], NULL);
++   FREE(resources);
++   return ret;
++}
++
+ int
+ st_interop_flush_objects(struct st_context *st,
+                          unsigned count, struct mesa_glinterop_export_in *objects,
+@@ -395,6 +547,22 @@
+          flush_out_struct = true;
+          break;
+       }
++   }
++
++   if (cur_ctx && cur_ctx->Shared != ctx->Shared)
++      cur_ctx = NULL;
++
++   if (flush_out_struct && out && out->version == MESA_GLINTEROP_CL_EVENTS) {
++      if (out->operation == MESA_GLINTEROP_CL_LINK)
++         return link_cl_sync(ctx, cur_ctx, out);
++      if (out->operation == MESA_GLINTEROP_CL_RELEASE && out->fence_fd) {
++         if (*out->fence_fd == -1) {
++            *out->fence_fd = cur_ctx != NULL;
++            return MESA_GLINTEROP_SUCCESS;
++         }
++         return release_cl_objects(cur_ctx, count, objects, *out->fence_fd);
++      }
++      return MESA_GLINTEROP_INVALID_OPERATION;
+    }
+
+    /* If we don't have a current context bound, there is nothing to flush */
+@@ -414,7 +582,8 @@
+    }
+
+    /* Wait for glthread to finish to get up-to-date GL object lookups. */
+-   _mesa_glthread_finish(st->ctx);
++   ctx = cur_ctx;
++   _mesa_glthread_finish(ctx);
+
+    simple_mtx_lock(&ctx->Shared->Mutex);
+
+@@ -433,7 +602,9 @@
+          if (out->sync) {
+             *out->sync = _mesa_fence_sync(ctx, GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+          }
+-         if (out->fence_fd) {
++         if (out->fence_fd && ctx->screen->interop_idle && ctx->screen->interop_idle(ctx->pipe)) {
++            *out->fence_fd = -1;
++         } else if (out->fence_fd) {
+             struct pipe_fence_handle *fence = NULL;
+             ctx->pipe->flush(ctx->pipe, &fence, PIPE_FLUSH_FENCE_FD | PIPE_FLUSH_ASYNC);
+             *out->fence_fd = ctx->screen->fence_get_fd(ctx->screen, fence);

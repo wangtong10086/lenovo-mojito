@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# This script is sourced from workstation/tools/build-* in a prepared checkout.
+w=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+cd "$w/../../.."
+[[ "$PWD/vendor/mojito/workstation" == "$w" && -f build/soong/soong_ui.bash ]]
+[[ "${MOJITO_BUILDER:-}" =~ ^[a-f0-9]{64}$ ]] || {
+    echo 'Run tools/build-desktop to start the isolated arm64 builder.' >&2
+    exit 2
+}
+[[ $(docker inspect --type container --format '{{index .Config.Labels "mojito.role"}}:{{.HostConfig.NetworkMode}}' "$MOJITO_BUILDER") == desktop-build:none ]]
+mkdir -p "$w/prebuilt" out/mojito-gpu
+
+guest() {
+    docker exec -i --user 1000:1000 "$MOJITO_BUILDER" /usr/bin/env -i \
+        PATH=/usr/bin:/bin HOME=/tmp LANG=C.UTF-8 \
+        /bin/bash -e -o pipefail -c "umask 022; $1"
+}
+
+guest_file() {
+    [[ "$1" == /opt/mojito-build/* && "$1" != *..* ]]
+    docker exec --user 1000:1000 "$MOJITO_BUILDER" /bin/cat -- "$1"
+}

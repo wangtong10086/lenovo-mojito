@@ -1,0 +1,18 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5ba76b8..58da10a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -694,7 +694,12 @@ if (COMPONENT_gui)
+ 	# /Applications
+ 	add_subdirectory(external/TextEdit)
+ 	add_subdirectory(external/Console)
+-	add_subdirectory(external/Chess)
++	# Keep this optional demo out of the package until its readback
++	# buffer matches the Metal sample count.
++	option(DARLING_BUILD_CHESS "Bundle the optional Chess demo" OFF)
++	if (DARLING_BUILD_CHESS)
++		add_subdirectory(external/Chess)
++	endif()
+ 	add_subdirectory(external/iterm)
+ 	add_subdirectory(SystemPreferences)
+ 	add_subdirectory(prefpanes)

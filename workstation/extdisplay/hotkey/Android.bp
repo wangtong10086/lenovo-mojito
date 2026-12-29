@@ -1,0 +1,16 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "mojito-hotkey",
+    srcs: ["mojito_hotkey.c"],
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    system_ext_specific: true,
+}

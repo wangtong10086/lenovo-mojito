@@ -1,0 +1,37 @@
+FROM mojito-darling-builder:trixie-amd64
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY && \
+    apt-get purge -y libc6-dev-i386 gcc-multilib libc6-i386 2>/dev/null || true && \
+    dpkg --add-architecture arm64 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        crossbuild-essential-arm64 \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+        qemu-user strace \
+        libssl-dev:arm64 \
+        libxml2-dev:arm64 \
+        libxxhash-dev:arm64 \
+        libfmt-dev:arm64 \
+        libheif-dev:arm64 \
+        librsvg2-dev:arm64 \
+        libcairo2-dev:arm64 \
+        libcap-dev:arm64 \
+        libbsd-dev:arm64 \
+        libelf-dev:arm64 \
+        libdbus-1-dev:arm64 \
+        libfreetype-dev:arm64 \
+        libfontconfig-dev:arm64 \
+        libpng-dev:arm64 \
+        libjpeg-dev:arm64 \
+        libgif-dev:arm64 \
+        libtiff-dev:arm64 \
+        libx11-dev:arm64 \
+        libxrandr-dev:arm64 \
+        libxi-dev:arm64 \
+        libxcursor-dev:arm64 \
+        libxext-dev:arm64 && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

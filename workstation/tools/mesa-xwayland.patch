@@ -1,0 +1,561 @@
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -52,6 +52,7 @@
+     * export file descriptor.
+     */
+    int shared_fd;
++   bool host_imported : 1;
+ #endif
+
+    bool implicit_sync : 1;
+@@ -256,6 +257,11 @@
+ void tu_sparse_vma_finish(struct tu_device *device,
+                           struct tu_sparse_vma *vma);
+
++#ifdef TU_HAS_KGSL
++VkResult tu_kgsl_import_host(struct tu_device *dev, struct tu_bo **bo,
++                             void *ptr, uint64_t len);
++#endif
++
+ VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
+
+ struct _drmVersion;
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -321,6 +321,60 @@
+       TU_RMV(resource_name, dev, bo, name);
+    }
+
++   return VK_SUCCESS;
++}
++
++/* The private X11 WSI and KWin's unpack buffers own their mappings.
++ * There is no kernel copy to synchronize. Accept only page-aligned,
++ * explicitly I/O-coherent mappings of at most one panel-sized transfer.
++ */
++VkResult
++tu_kgsl_import_host(struct tu_device *dev, struct tu_bo **out_bo,
++                    void *ptr, uint64_t len)
++{
++   if (!ptr || !len || len > 40u * 1024u * 1024u ||
++       !dev->physical_device->has_cached_coherent_memory)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   const uint64_t size = align64(len, os_page_size);
++   if ((uintptr_t)ptr % os_page_size)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   const int fd = dev->physical_device->local_fd;
++   struct kgsl_map_user_mem map = {
++      .fd = -1,
++      .len = size,
++      .hostptr = (uintptr_t)ptr,
++      .memtype = KGSL_USER_MEM_TYPE_ADDR,
++      .flags = KGSL_MEMFLAGS_IOCOHERENT,
++   };
++   if (safe_ioctl(fd, IOCTL_KGSL_MAP_USER_MEM, &map))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   struct kgsl_gpumem_get_info info = { .gpuaddr = map.gpuaddr };
++   if (safe_ioctl(fd, IOCTL_KGSL_GPUMEM_GET_INFO, &info) ||
++       !info.id || info.size != size || info.gpuaddr != map.gpuaddr ||
++       !(info.flags & KGSL_MEMFLAGS_IOCOHERENT)) {
++      struct kgsl_sharedmem_free release = { .gpuaddr = map.gpuaddr };
++      safe_ioctl(fd, IOCTL_KGSL_SHAREDMEM_FREE, &release);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   struct tu_bo *bo = tu_device_lookup_bo(dev, info.id);
++   assert(bo && !bo->gem_handle);
++   *bo = (struct tu_bo) {
++      .gem_handle = info.id,
++      .size = info.size,
++      .iova = info.gpuaddr,
++      .map = ptr,
++      .name = tu_debug_bos_add(dev, info.size, "shm"),
++      .refcnt = 1,
++      .shared_fd = -1,
++      .host_imported = true,
++      .never_unmap = true,
++      .unique_id = info.id,
++   };
++   tu_dump_bo_init(dev, bo);
++   *out_bo = bo;
+    return VK_SUCCESS;
+ }
+
+@@ -430,7 +484,7 @@
+    tu_debug_bos_del(dev, bo);
+    tu_dump_bo_del(dev, bo);
+
+-   if (bo->map) {
++   if (bo->map && !bo->host_imported) {
+       TU_RMV(bo_unmap, dev, bo);
+       munmap(bo->map, bo->size);
+    }
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -290,6 +290,9 @@
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_host = is_kgsl(device->instance) &&
++         device->has_cached_coherent_memory &&
++         debug_get_bool_option("MOJITO_PINNED_UPLOAD", false),
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -1364,6 +1367,7 @@
+    /* VK_EXT_map_memory_placed */
+    os_get_page_size(&os_page_size);
+    props->minPlacedMemoryMapAlignment = os_page_size;
++   props->minImportedHostPointerAlignment = os_page_size;
+
+    /* VK_EXT_multi_draw */
+    props->maxMultiDrawCount = 2048;
+@@ -3540,6 +3544,22 @@
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(VkDevice device,
++                                     VkExternalMemoryHandleTypeFlagBits handleType,
++                                     const void *pHostPointer,
++                                     VkMemoryHostPointerPropertiesEXT *pProperties)
++{
++   VK_FROM_HANDLE(tu_device, dev, device);
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !pHostPointer || (uintptr_t)pHostPointer % os_page_size ||
++       !dev->physical_device->has_cached_coherent_memory)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   /* The cached coherent type follows uncached device memory. */
++   pProperties->memoryTypeBits = 1u << 1;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
+ tu_AllocateMemory(VkDevice _device,
+                   const VkMemoryAllocateInfo *pAllocateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+@@ -3574,6 +3594,15 @@
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+
++#ifdef TU_HAS_KGSL
++   const VkImportMemoryHostPointerInfoEXT *host =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++   if (host && is_kgsl(device->instance) &&
++       host->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      result = tu_kgsl_import_host(device, &mem->bo, host->pHostPointer,
++                                   pAllocateInfo->allocationSize);
++   } else
++#endif
+    if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -33,6 +33,9 @@
+ #include <xcb/dri3.h>
+ #include <xcb/present.h>
+ #include <xcb/shm.h>
++#include <sys/mman.h>
++#include <fcntl.h>
++#include <unistd.h>
+
+ #include "util/macros.h"
+ #include <stdatomic.h>
+@@ -1092,6 +1095,12 @@
+    struct xshmfence *                        shm_fence;
+    uint32_t                                  sync_fence;
+    xcb_shm_seg_t                             shmseg;
++   /* Local, coherent, sealed Xwayland transfer. The server must signal
++    * Present Idle before this storage may be given back to the GPU. */
++   bool                                      upload_copy;
++   int                                       upload_fd;
++   uint8_t *                                 upload_ptr;
++   size_t                                    upload_size;
+    int                                       shmid;
+    uint8_t *                                 shmaddr;
+    uint64_t                                  present_id;
+@@ -1121,6 +1130,7 @@
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
++   bool                                         log_present;
+
+    xcb_connection_t *                           conn;
+    xcb_window_t                                 window;
+@@ -1339,6 +1349,11 @@
+    case XCB_PRESENT_EVENT_COMPLETE_NOTIFY: {
+       xcb_present_complete_notify_event_t *complete = (void *) event;
+       if (complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP) {
++         if (chain->log_present) {
++            fprintf(stdout, "x11-present %lld %u\n", (long long)os_time_get_nano(),
++                    complete->mode);
++            fflush(stdout);
++         }
+          unsigned i, j;
+          for (i = 0; i < chain->base.image_count; i++) {
+             struct x11_image *image = &chain->images[i];
+@@ -1397,13 +1412,12 @@
+
+    return VK_SUCCESS;
+ }
+-#ifdef HAVE_X11_DRM
+ /**
+- * Send image to X server via Present extension.
++ * Send an ordinary, shared-memory or DRI3 pixmap via Present.
+  */
+ static VkResult
+-x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
+-                        uint64_t target_msc, VkPresentModeKHR present_mode)
++x11_present_pixmap(struct x11_swapchain *chain, uint32_t image_index,
++                   uint64_t target_msc, VkPresentModeKHR present_mode)
+ {
+    struct x11_image *image = &chain->images[image_index];
+
+@@ -1433,7 +1447,22 @@
+        !wsi_device->x11.ignore_suboptimal)
+       options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
+
+-   xshmfence_reset(image->shm_fence);
++#ifdef HAVE_X11_DRM
++   if (image->shm_fence)
++      xshmfence_reset(image->shm_fence);
++#endif
++   if (image->upload_ptr && image->upload_copy) {
++      xcb_void_cookie_t put = xcb_shm_put_image_checked(
++         chain->conn, image->pixmap, chain->gc,
++         image->base.row_pitches[0] / 4, chain->extent.height, 0, 0,
++         chain->extent.width, chain->extent.height, 0, 0, chain->depth,
++         XCB_IMAGE_FORMAT_Z_PIXMAP, 0, image->shmseg, 0);
++      xcb_generic_error_t *error = xcb_request_check(chain->conn, put);
++      if (error || xcb_connection_has_error(chain->conn)) {
++         free(error);
++         return VK_ERROR_SURFACE_LOST_KHR;
++      }
++   }
+
+    if (!chain->base.image_info.explicit_sync) {
+       ++chain->sent_image_count;
+@@ -1476,7 +1505,8 @@
+    } else
+ #endif
+    {
+-      cookie = xcb_present_pixmap(chain->conn,
++      cookie = (image->upload_ptr ? xcb_present_pixmap_checked : xcb_present_pixmap)(
++                                  chain->conn,
+                                   chain->window,
+                                   image->pixmap,
+                                   serial,
+@@ -1492,11 +1522,21 @@
+                                   divisor,
+                                   remainder, 0, NULL);
+    }
+-   xcb_discard_reply(chain->conn, cookie.sequence);
+-   xcb_flush(chain->conn);
++   if (image->upload_ptr) {
++      /* A failed request never produces Idle. Report the error instead of
++       * waiting for the release of a pixmap that was never submitted. */
++      xcb_generic_error_t *error = xcb_request_check(chain->conn, cookie);
++      if (error || xcb_connection_has_error(chain->conn)) {
++         free(error);
++         return VK_ERROR_SURFACE_LOST_KHR;
++      }
++   } else {
++      xcb_discard_reply(chain->conn, cookie.sequence);
++      xcb_flush(chain->conn);
++   }
+    return x11_swapchain_result(chain, VK_SUCCESS);
+ }
+-#endif
++
+ /**
+  * Send image to X server unaccelerated (software drivers).
+  */
+@@ -1719,14 +1759,11 @@
+    x11_capture_trace(chain);
+
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->base.wsi->sw && !chain->has_mit_shm &&
++       !chain->images[image_index].upload_ptr)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+-#ifdef HAVE_X11_DRM
+-      result = x11_present_to_x11_dri3(chain, image_index, target_msc, present_mode);
+-#else
+-      UNREACHABLE("X11 missing DRI3 support!");
+-#endif
++      result = x11_present_pixmap(chain, image_index, target_msc, present_mode);
+
+    if (result < 0)
+       x11_swapchain_notify_error(chain, result);
+@@ -2093,6 +2130,91 @@
+ #endif
+ }
+
++static void
++x11_drop_upload(struct x11_image *image)
++{
++   if (image->upload_fd >= 0)
++      close(image->upload_fd);
++   image->upload_fd = -1;
++   if (image->upload_ptr)
++      munmap(image->upload_ptr, image->upload_size);
++   image->upload_ptr = NULL;
++}
++
++static uint8_t *
++x11_alloc_upload(struct wsi_image *base, unsigned size)
++{
++   struct x11_image *image = (struct x11_image *)base;
++   if (!size || size > 40u * 1024u * 1024u)
++      return NULL;
++   uint64_t page;
++   if (!os_get_page_size(&page))
++      return NULL;
++   const size_t len = align64(size, page);
++   int fd = memfd_create("mojito-x11", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++   if (fd < 0)
++      return NULL;
++   if (ftruncate(fd, len) ||
++       fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
++      close(fd);
++      return NULL;
++   }
++   void *ptr = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (ptr == MAP_FAILED) {
++      close(fd);
++      return NULL;
++   }
++   image->upload_fd = fd;
++   image->upload_size = len;
++   image->upload_ptr = ptr;
++   return ptr;
++}
++
++/* A shared pixmap is possible only when X11 and Vulkan agree on pitch.
++ * Otherwise upload the visible rows into an ordinary server pixmap. Both
++ * paths present the entire window in one operation, including on resize.
++ */
++static bool
++x11_attach_upload(struct x11_swapchain *chain, struct x11_image *image)
++{
++   const uint32_t pitch = image->base.row_pitches[0];
++   if (image->base.cpu_map != image->upload_ptr ||
++       pitch < chain->extent.width * 4 || pitch % 4 || pitch / 4 > UINT16_MAX ||
++       (uint64_t)pitch * chain->extent.height > image->upload_size)
++      return false;
++
++   image->shmseg = xcb_generate_id(chain->conn);
++   image->upload_copy = pitch != chain->extent.width * 4;
++   xcb_void_cookie_t cookie =
++      xcb_shm_attach_fd_checked(chain->conn, image->shmseg, image->upload_fd,
++                                image->upload_copy);
++   image->upload_fd = -1; /* XCB consumes the fd, even on failure. */
++   xcb_generic_error_t *error = xcb_request_check(chain->conn, cookie);
++   if (error || xcb_connection_has_error(chain->conn)) {
++      free(error);
++      return false;
++   }
++
++   image->pixmap = xcb_generate_id(chain->conn);
++   if (!image->upload_copy) {
++      cookie = xcb_shm_create_pixmap_checked(chain->conn, image->pixmap,
++                                             chain->window, chain->extent.width,
++                                             chain->extent.height, chain->depth,
++                                             image->shmseg, 0);
++   } else {
++      cookie = xcb_create_pixmap_checked(chain->conn, chain->depth, image->pixmap,
++                                         chain->window, chain->extent.width,
++                                         chain->extent.height);
++   }
++   error = xcb_request_check(chain->conn, cookie);
++   if (error || xcb_connection_has_error(chain->conn)) {
++      xcb_shm_detach(chain->conn, image->shmseg);
++      free(error);
++      return false;
++   }
++   return true;
++}
++
+ static VkResult
+ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+                const VkSwapchainCreateInfoKHR *pCreateInfo,
+@@ -2101,11 +2223,29 @@
+ {
+    VkResult result;
+
++   /* No mapping may outlive its owner. Destroy the Vulkan import before
++    * unmapping, including partial allocation and attachment failures. */
++   image->upload_fd = -1;
++   image->upload_ptr = NULL;
+    result = wsi_create_image(&chain->base, &chain->base.image_info,
+                              &image->base);
++   if (chain->base.image_info.alloc_shm == x11_alloc_upload) {
++      if (result == VK_SUCCESS && image->upload_ptr &&
++          !x11_attach_upload(chain, image)) {
++         wsi_destroy_image(&chain->base, &image->base);
++         result = VK_ERROR_INITIALIZATION_FAILED;
++      }
++      if (result != VK_SUCCESS) {
++         x11_drop_upload(image);
++         if (result != VK_ERROR_DEVICE_LOST) {
++            struct wsi_image_info local = chain->base.image_info;
++            local.alloc_shm = NULL;
++            result = wsi_create_image(&chain->base, &local, &image->base);
++         }
++      }
++   }
+    if (result != VK_SUCCESS)
+       return result;
+-
+    image->update_region = None;
+    if (chain->base.wsi->sw && !chain->has_mit_shm)
+       return VK_SUCCESS;
+@@ -2283,7 +2423,12 @@
+ #endif
+    }
+
++   if (image->upload_ptr) {
++      xcb_free_pixmap(chain->conn, image->pixmap);
++      xcb_shm_detach(chain->conn, image->shmseg);
++   }
+    wsi_destroy_image(&chain->base, &image->base);
++   x11_drop_upload(image);
+ #ifdef HAVE_SYS_SHM_H
+    if (image->shmaddr)
+       shmdt(image->shmaddr);
+@@ -2440,6 +2585,18 @@
+    return memcmp(hash, chain->dri3_modifier_hash, sizeof(hash)) != 0;
+ }
+ #endif
++static void
++x11_unregister_present(struct x11_swapchain *chain)
++{
++   if (chain->special_event) {
++      xcb_unregister_for_special_event(chain->conn, chain->special_event);
++      xcb_void_cookie_t cookie =
++         xcb_present_select_input_checked(chain->conn, chain->event_id, chain->window,
++                                           XCB_PRESENT_EVENT_MASK_NO_EVENT);
++      xcb_discard_reply(chain->conn, cookie.sequence);
++   }
++}
++
+ static VkResult
+ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+                       const VkAllocationCallbacks *pAllocator)
+@@ -2462,16 +2619,7 @@
+
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       x11_image_finish(chain, pAllocator, &chain->images[i]);
+-#ifdef HAVE_X11_DRM
+-   xcb_void_cookie_t cookie;
+-   xcb_unregister_for_special_event(chain->conn, chain->special_event);
+-   cookie = xcb_present_select_input_checked(chain->conn, chain->event_id,
+-                                             chain->window,
+-                                             XCB_PRESENT_EVENT_MASK_NO_EVENT);
+-   xcb_discard_reply(chain->conn, cookie.sequence);
+-#endif
+-   mtx_destroy(&chain->present_progress_mutex);
+-   u_cnd_monotonic_destroy(&chain->present_progress_cond);
++   x11_unregister_present(chain);
+    mtx_destroy(&chain->thread_state_lock);
+    u_cnd_monotonic_destroy(&chain->thread_state_cond);
+
+@@ -2686,6 +2834,23 @@
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
+       };
++      if (wsi_conn->is_xwayland && wsi_conn->has_present &&
++          !wsi_conn->has_mit_shm && !(WSI_DEBUG & WSI_DEBUG_NOSHM) &&
++          debug_get_bool_option("MOJITO_X11_SHM", false) &&
++          (bit_depth == 24 || bit_depth == 32) &&
++          pCreateInfo->imageArrayLayers == 1 &&
++          !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
++          (pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
++           pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB ||
++           pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
++           pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB)) {
++         xcb_shm_query_version_reply_t *shm =
++            xcb_shm_query_version_reply(conn, xcb_shm_query_version(conn), NULL);
++         if (shm && shm->shared_pixmaps &&
++             (shm->major_version > 1 || (shm->major_version == 1 && shm->minor_version >= 2)))
++            cpu_image_params.alloc_shm = x11_alloc_upload;
++         free(shm);
++      }
+       image_params = &cpu_image_params.base;
+    } else {
+ #ifdef HAVE_X11_DRM
+@@ -2775,28 +2940,38 @@
+     * 'PresentOptionSuboptimal' complete mode.
+     */
+    chain->copy_is_suboptimal = false;
+-#ifdef HAVE_X11_DRM
+-   /* For our swapchain we need to listen to following Present extension events:
+-    * - Configure: Window dimensions changed. Images in the swapchain might need
+-    *              to be reallocated.
+-    * - Complete: An image from our swapchain was presented on the output.
+-    * - Idle: An image from our swapchain is not anymore accessed by the X
+-    *         server and can be reused.
+-    */
+-   chain->event_id = xcb_generate_id(chain->conn);
+-   uint32_t event_mask = XCB_PRESENT_EVENT_MASK_CONFIGURE_NOTIFY |
+-                         XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY;
+-   if (!chain->base.image_info.explicit_sync)
+-      event_mask |= XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY;
+-   xcb_present_select_input(chain->conn, chain->event_id, chain->window, event_mask);
+-
+-   /* Create an XCB event queue to hold present events outside of the usual
+-    * application event queue
+-    */
+-   chain->special_event =
+-      xcb_register_for_special_xge(chain->conn, &xcb_present_id,
+-                                   chain->event_id, NULL);
+-#endif
++   chain->log_present = debug_get_bool_option("MOJITO_X11_PRESENT_LOG", false);
++   /* Software WSI normally needs no events. FD-backed transfers use
++    * Present even on KGSL systems without DRM or DRI3. */
++   if (!wsi_device->sw || chain->has_mit_shm ||
++       chain->base.image_info.alloc_shm == x11_alloc_upload) {
++      chain->event_id = xcb_generate_id(chain->conn);
++      uint32_t event_mask = XCB_PRESENT_EVENT_MASK_CONFIGURE_NOTIFY |
++                            XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY;
++      if (!chain->base.image_info.explicit_sync)
++         event_mask |= XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY;
++      chain->special_event =
++         xcb_register_for_special_xge(chain->conn, &xcb_present_id,
++                                      chain->event_id, NULL);
++      if (chain->special_event) {
++         xcb_void_cookie_t select =
++            xcb_present_select_input_checked(chain->conn, chain->event_id,
++                                              chain->window, event_mask);
++         xcb_generic_error_t *error = xcb_request_check(chain->conn, select);
++         if (error || xcb_connection_has_error(chain->conn)) {
++            free(error);
++            xcb_unregister_for_special_event(chain->conn, chain->special_event);
++            chain->special_event = NULL;
++         }
++      }
++      if (!chain->special_event) {
++         if (chain->base.image_info.alloc_shm != x11_alloc_upload) {
++            result = VK_ERROR_SURFACE_LOST_KHR;
++            goto fail_register;
++         }
++         chain->base.image_info.alloc_shm = NULL;
++      }
++   }
+    /* Create the graphics context. */
+    chain->gc = xcb_generate_id(chain->conn);
+    if (!chain->gc) {
+@@ -2880,9 +3055,7 @@
+       x11_image_finish(chain, pAllocator, &chain->images[j]);
+
+ fail_register:
+-#ifdef HAVE_X11_DRM
+-   xcb_unregister_for_special_event(chain->conn, chain->special_event);
+-#endif
++   x11_unregister_present(chain);
+    wsi_swapchain_finish(&chain->base);
+
+ fail_alloc:

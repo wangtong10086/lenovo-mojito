@@ -1,0 +1,81 @@
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index cc76f8d..eb4354f 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -1331,6 +1331,21 @@ CGLContextObj CGLGetCurrentContext(void) {
+
+ static void initDefaultBuffers(CGLContextObj context, EGLSurface surface);
+
++static EGLSurface bindPrivateSurface(CGLContextObj context, EGLConfig config) {
++    EGLint types = 0;
++    if (p_eglGetConfigAttrib(context->egl_display, config, EGL_SURFACE_TYPE, &types)
++        && !(types & EGL_PBUFFER_BIT))
++        return EGL_NO_SURFACE;
++    const EGLint attrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
++    EGLSurface pbuf = p_eglCreatePbufferSurface(context->egl_display, config, attrs);
++    if (pbuf == EGL_NO_SURFACE)
++        return EGL_NO_SURFACE;
++    if (p_eglMakeCurrent(context->egl_display, pbuf, pbuf, context->egl_context))
++        return pbuf;
++    p_eglDestroySurface(context->egl_display, pbuf);
++    return EGL_NO_SURFACE;
++}
++
+ // The EGL part of making context current on this thread.
+ static CGLError bindCurrentContext(CGLContextObj context) {
+     // A context exists only if EGL was loaded, and without EGL nothing can be current.
+@@ -1341,36 +1356,24 @@ static CGLError bindCurrentContext(CGLContextObj context) {
+     if (context != NULL) {
+         EGLSurface surface = atomic_load_explicit(&context->egl_surface, memory_order_acquire);
+         if (surface == EGL_NO_SURFACE) {
+-            // A drawable-less CGL context still has a complete default framebuffer.
+-            // EGL surfaceless contexts do not: framebuffer commands fail with
+-            // GL_INVALID_FRAMEBUFFER_OPERATION. Give every such context the same
+-            // private backing surface that is used when EGL lacks surfaceless contexts.
+-            const EGLint pbufferAttribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+-            EGLSurface pbuf = p_eglCreatePbufferSurface(context->egl_display, context->egl_config, pbufferAttribs);
+-            if (pbuf != EGL_NO_SURFACE && p_eglMakeCurrent(context->egl_display, pbuf, pbuf, context->egl_context)) {
+-                context->fallback_pbuffer = pbuf;
+-                atomic_store_explicit(&context->egl_surface, pbuf, memory_order_release);
+-                surface = pbuf;
+-            } else {
+-                if (pbuf != EGL_NO_SURFACE)
+-                    p_eglDestroySurface(context->egl_display, pbuf);
+-                EGLint pbufConfAttrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 1, EGL_NONE };
+-                EGLConfig pbufConfig = NULL;
+-                EGLint numPbuf = 0;
+-                if (p_eglChooseConfig(context->egl_display, pbufConfAttrs, &pbufConfig, 1, &numPbuf) && numPbuf > 0) {
+-                    pbuf = p_eglCreatePbufferSurface(context->egl_display, pbufConfig, pbufferAttribs);
+-                    if (pbuf != EGL_NO_SURFACE && p_eglMakeCurrent(context->egl_display, pbuf, pbuf, context->egl_context)) {
+-                        context->fallback_pbuffer = pbuf;
+-                        atomic_store_explicit(&context->egl_surface, pbuf, memory_order_release);
+-                        surface = pbuf;
+-                    } else {
+-                        if (pbuf != EGL_NO_SURFACE)
+-                            p_eglDestroySurface(context->egl_display, pbuf);
+-                        return kCGLBadContext;
+-                    }
+-                } else {
+-                    return kCGLBadContext;
+-                }
++            // Prefer a complete private framebuffer. A Wayland EGL display
++            // may advertise window-only configs. In that case allow a
++            // drawable-less context for capability queries, shaders and
++            // application-owned FBOs until the window is attached.
++            surface = bindPrivateSurface(context, context->egl_config);
++            if (surface == EGL_NO_SURFACE) {
++                EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 1, EGL_NONE };
++                EGLConfig alternate = NULL;
++                EGLint count = 0;
++                if (p_eglChooseConfig(context->egl_display, attrs, &alternate, 1, &count)
++                    && count > 0 && alternate != context->egl_config)
++                    surface = bindPrivateSurface(context, alternate);
++            }
++            if (surface != EGL_NO_SURFACE) {
++                context->fallback_pbuffer = surface;
++                atomic_store_explicit(&context->egl_surface, surface, memory_order_release);
++            } else if (!p_eglMakeCurrent(context->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, context->egl_context)) {
++                return kCGLBadContext;
+             }
+         } else {
+             if (!p_eglMakeCurrent(context->egl_display, surface, surface, context->egl_context)) {

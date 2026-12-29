@@ -1,0 +1,142 @@
+Support GLX_MESA_copy_sub_buffer in Kopper on KGSL (MIT).
+https://registry.khronos.org/OpenGL/extensions/MESA/GLX_MESA_copy_sub_buffer.txt
+Requires the swapchain blit and presentation fixes in mesa-zink-present.
+A partial present must preserve both the untouched front and the back.
+
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -627,13 +627,98 @@
+    return pscreen;
+ }
+
++/* A Present damage hint cannot preserve the untouched front pixels.
++ * Construct the new front from the previous front and the clipped back
++ * rectangle. Don't present or exchange the application's back buffer. */
++static void
++kopper_copy_sub_buffer(struct dri_context *ctx, struct dri_drawable *draw,
++                       int x, int y, int w, int h)
++{
++   if (!ctx || !draw->is_window || w <= 0 || h <= 0)
++      return;
++   _mesa_glthread_finish(ctx->st->ctx);
++   struct pipe_context *pipe = ctx->st->pipe;
++   if (!draw->textures[ST_ATTACHMENT_BACK_LEFT])
++      return;
++   if (!draw->textures[ST_ATTACHMENT_FRONT_LEFT]) {
++      const enum st_attachment_type atts[] = {
++         ST_ATTACHMENT_BACK_LEFT, ST_ATTACHMENT_FRONT_LEFT,
++      };
++      draw->allocate_textures(ctx, draw, atts, ARRAY_SIZE(atts));
++   }
++
++   struct pipe_resource **color = draw->stvis.samples > 1 ?
++                                  draw->msaa_textures : draw->textures;
++   struct pipe_resource *back = color[ST_ATTACHMENT_BACK_LEFT];
++   struct pipe_resource *front = color[ST_ATTACHMENT_FRONT_LEFT];
++   if (!back || !front || back == front ||
++       front->format != back->format || front->width0 != back->width0 ||
++       front->height0 != back->height0)
++      return;
++   const int x0 = MAX2(0, x), y0 = MAX2(0, y);
++   const int x1 = MIN2((int64_t)x + w, back->width0);
++   const int y1 = MIN2((int64_t)y + h, back->height0);
++   if (x1 <= x0 || y1 <= y0)
++      return;
++
++   const int top = (int)back->height0 - y1;
++   struct pipe_box box;
++   u_box_2d(x0, top, x1 - x0, y1 - y0, &box);
++   /* blit handles swapchain acquisition and pending clears for both
++    * resources. resource_copy_region alone assumes acquired images. */
++   struct pipe_blit_info blit = {
++      .src = { .resource = back, .format = back->format, .box = box },
++      .dst = { .resource = front, .format = front->format, .box = box },
++      .mask = PIPE_MASK_RGBA,
++      .filter = PIPE_TEX_FILTER_NEAREST,
++   };
++   if (draw->stvis.samples > 1 ||
++       (box.width == (int)back->width0 && box.height == (int)back->height0)) {
++      pipe->blit(pipe, &blit);
++   } else {
++      struct pipe_resource desc = {
++         .target = PIPE_TEXTURE_2D,
++         .format = front->format,
++         .width0 = front->width0,
++         .height0 = front->height0,
++         .depth0 = 1,
++         .array_size = 1,
++         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
++      };
++      struct pipe_resource *tmp = pipe->screen->resource_create(pipe->screen, &desc);
++      if (!tmp)
++         return;
++      dri_pipe_blit(pipe, tmp, front);
++      blit.dst.resource = tmp;
++      pipe->blit(pipe, &blit);
++      dri_pipe_blit(pipe, front, tmp);
++      pipe_resource_reference(&tmp, NULL);
++   }
++   draw->flush_frontbuffer(ctx, draw, ST_ATTACHMENT_FRONT_LEFT);
++}
++
+ /* swrast copy sub buffer entrypoint. */
+ void
+ driswCopySubBuffer(struct dri_drawable *drawable, int x, int y, int w, int h)
+ {
+    assert(drawable->screen->swrast_loader);
+
+-   drisw_copy_sub_buffer(drawable, x, y, w, h);
++   if (!dri_screen_get_kopper(drawable->screen)) {
++      drisw_copy_sub_buffer(drawable, x, y, w, h);
++      return;
++   }
++
++   struct dri_context *ctx = dri_get_current();
++   if (ctx && ctx->draw == drawable) {
++      kopper_copy_sub_buffer(ctx, drawable, x, y, w, h);
++   } else {
++      /* Expose events can target a window that isn't current. */
++      ctx = driCreateNewContext(drawable->screen, NULL, NULL, NULL, true);
++      if (ctx) {
++         kopper_copy_sub_buffer(ctx, drawable, x, y, w, h);
++         driDestroyContext(ctx);
++      }
++   }
+ }
+
+ /* vim: set sw=3 ts=8 sts=3 expandtab: */
+--- a/src/gallium/frontends/dri/kopper.c
++++ b/src/gallium/frontends/dri/kopper.c
+@@ -511,7 +511,7 @@
+          screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+       }
+       drawable->throttle_fence = new_fence;
+-      kopper_copy_to_front(st->pipe, ctx->draw, ptex, 0, NULL);
++      kopper_copy_to_front(st->pipe, drawable, ptex, 0, NULL);
+    }
+
+    return true;
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -665,8 +665,7 @@
+    psp->createDrawable = driswCreateDrawable;
+    psp->swapBuffers = driswSwapBuffers;
+
+-   if (!glx_driver)
+-      psp->copySubBuffer = drisw_copy_sub_buffer;
++   psp->copySubBuffer = drisw_copy_sub_buffer;
+
+    if (psc->kopper) {
+       psp->setSwapInterval = driswKopperSetSwapInterval;
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -770,8 +770,7 @@
+       if (psc->display->driver == GLX_DRIVER_DRI3)
+          __glXEnableDirectExtension(psc, "GLX_EXT_swap_control_tear");
+    }
+-   if (psc->display->driver != GLX_DRIVER_ZINK_YES)
+-      __glXEnableDirectExtension(psc, "GLX_MESA_copy_sub_buffer");
++   __glXEnableDirectExtension(psc, "GLX_MESA_copy_sub_buffer");
+    __glXEnableDirectExtension(psc, "GLX_SGI_make_current_read");
+
+    if (psc->can_EXT_texture_from_pixmap)

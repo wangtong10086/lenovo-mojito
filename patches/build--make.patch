@@ -1,0 +1,1810 @@
+diff --git a/core/Makefile b/core/Makefile
+index 65c45cb835d01281314fd418cc4f52947e337d92..3cb5cecb5b004628bb4ec4a71f75b28622a28b1c 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -6101,7 +6101,9 @@ define misc_boot_size
+ $(subst .img,_size,$(1))=$(BOARD_KERNEL$(call to-upper,$(subst boot,,$(subst .img,,$(1))))_BOOTIMAGE_PARTITION_SIZE)
+ endef
+ 
+-$(INSTALLED_MISC_INFO_TARGET):
++# AVB footer arguments below expand the product fingerprint at recipe time.
++# The recipe text does not change when an incremental build gets a new ID.
++$(INSTALLED_MISC_INFO_TARGET): $(BUILD_FINGERPRINT_FILE) $(BUILD_THUMBPRINT_FILE)
+ 	rm -f $@
+ 	$(call pretty,"Target misc_info.txt: $@")
+ 	$(hide) echo "recovery_api_version=$(RECOVERY_API_VERSION)" >> $@
+@@ -6373,6 +6375,21 @@ define package_files-copy-root
+   fi
+ endef
+ 
++# Use the same installed inputs for partition images and target-files.
++# Independent module builds may have staged other files in PRODUCT_OUT.
++ifeq ($(BOARD_TARGET_FILES_USE_PARTITION_LISTS),true)
++target_files_list_partitions := system product system_ext vendor odm vendor_dlkm odm_dlkm system_dlkm
++$(BUILT_TARGET_FILES_DIR): $(HOST_OUT_EXECUTABLES)/stage_target_partition \
++    $(foreach part,$(target_files_list_partitions),$(if $($(part)image_intermediates),$($(part)image_intermediates)/file_list.txt))
++define package_files-copy-partition
++  $(HOST_OUT_EXECUTABLES)/stage_target_partition $(strip $(1)) $(strip $(2)) $($(3)image_intermediates)/file_list.txt
++endef
++else
++define package_files-copy-partition
++  $(call package_files-copy-root,$(1),$(2))
++endef
++endif
++
+ built_ota_tools :=
+ 
+ 
+@@ -6888,8 +6905,8 @@ ifneq ($(SOONG_DEFINED_SYSTEM_IMAGE_PATH),)
+ 	$(hide) $(call package_files-copy-root, \
+ 	    $(SOONG_DEFINED_SYSTEM_IMAGE_BASE)/system/system,$(zip_root)/SYSTEM)
+ else
+-	$(hide) $(call package_files-copy-root, \
+-	    $(SYSTEMIMAGE_SOURCE_DIR),$(zip_root)/SYSTEM)
++	$(hide) $(call package_files-copy-partition, \
++	    $(SYSTEMIMAGE_SOURCE_DIR),$(zip_root)/SYSTEM,system)
+ endif
+ 	@# Content of the root folder
+ 	$(hide) mkdir -p $(zip_root)/ROOT
+@@ -6909,38 +6926,38 @@ ifdef BUILDING_USERDATA_IMAGE
+ endif
+ ifdef BUILDING_VENDOR_IMAGE
+ 	@# Contents of the vendor image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_VENDOR),$(zip_root)/VENDOR)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_VENDOR),$(zip_root)/VENDOR,vendor)
+ endif
+ ifdef BUILDING_PRODUCT_IMAGE
+ 	@# Contents of the product image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_PRODUCT),$(zip_root)/PRODUCT)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_PRODUCT),$(zip_root)/PRODUCT,product)
+ endif
+ ifdef BUILDING_SYSTEM_EXT_IMAGE
+ 	@# Contents of the system_ext image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_SYSTEM_EXT),$(zip_root)/SYSTEM_EXT)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_SYSTEM_EXT),$(zip_root)/SYSTEM_EXT,system_ext)
+ endif
+ ifdef BUILDING_ODM_IMAGE
+ 	@# Contents of the odm image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_ODM),$(zip_root)/ODM)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_ODM),$(zip_root)/ODM,odm)
+ endif
+ ifdef BUILDING_VENDOR_DLKM_IMAGE
+ 	@# Contents of the vendor_dlkm image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_VENDOR_DLKM),$(zip_root)/VENDOR_DLKM)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_VENDOR_DLKM),$(zip_root)/VENDOR_DLKM,vendor_dlkm)
+ endif
+ ifdef BUILDING_ODM_DLKM_IMAGE
+ 	@# Contents of the odm_dlkm image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_ODM_DLKM),$(zip_root)/ODM_DLKM)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_ODM_DLKM),$(zip_root)/ODM_DLKM,odm_dlkm)
+ endif
+ ifdef BUILDING_SYSTEM_DLKM_IMAGE
+ 	@# Contents of the system_dlkm image
+-	$(hide) $(call package_files-copy-root, \
+-	    $(TARGET_OUT_SYSTEM_DLKM),$(zip_root)/SYSTEM_DLKM)
++	$(hide) $(call package_files-copy-partition, \
++	    $(TARGET_OUT_SYSTEM_DLKM),$(zip_root)/SYSTEM_DLKM,system_dlkm)
+ endif
+ ifdef BUILDING_SYSTEM_OTHER_IMAGE
+ 	@# Contents of the system_other image
+diff --git a/core/sysprop.mk b/core/sysprop.mk
+index 04bc2732f062c52d509a3713680e805899bad22a..0ec6b89572cd6d6bfe8214cd42deeec16eb295be 100644
+--- a/core/sysprop.mk
++++ b/core/sysprop.mk
+@@ -211,6 +211,11 @@ _prop_vars_ :=
+ endif
+ 
+ INSTALLED_VENDOR_BUILD_PROP_TARGET := $(TARGET_OUT_VENDOR)/build.prop
++# generate-common-build-props reads these files at execution time. As with
++# Soong-built partitions, changes to the build identity must invalidate the
++# vendor properties even when vendor.prop itself is unchanged. The clock
++# alone should not trigger a rebuild on every local invocation.
++$(INSTALLED_VENDOR_BUILD_PROP_TARGET): $(BUILD_NUMBER_FILE) $(BUILD_FINGERPRINT_FILE) $(BUILD_UUID_FILE)
+ $(eval $(call build-properties,\
+     vendor,\
+     $(INSTALLED_VENDOR_BUILD_PROP_TARGET),\
+diff --git a/tools/releasetools/Android.bp b/tools/releasetools/Android.bp
+index 1357c8442bfdad237b1ef7952cf7df87a0b12655..8dbad19a26c55ae0dfa4ccd6c8ccdc4e2a6c6d77 100644
+--- a/tools/releasetools/Android.bp
++++ b/tools/releasetools/Android.bp
+@@ -360,6 +360,11 @@ python_binary_host {
+     ],
+ }
+ 
++python_binary_host {
++    name: "stage_target_partition",
++    srcs: ["stage_target_partition.py"],
++}
++
+ python_binary_host {
+     name: "build_image",
+     defaults: [
+diff --git a/tools/releasetools/common.py b/tools/releasetools/common.py
+index fef646f3aec7e8fc2b75a8a8341a3762d6b94668..d4d7e59f8c3e0469bce07139e8c426bf7830ac58 100644
+--- a/tools/releasetools/common.py
++++ b/tools/releasetools/common.py
+@@ -17,7 +17,7 @@ from __future__ import print_function
+ import base64
+ import collections
+ import copy
+-import datetime
++import contextlib
+ import errno
+ import fnmatch
+ import getopt
+@@ -2553,7 +2553,8 @@ def GetMinSdkVersionInt(apk_name, codename_to_api_level_map):
+ 
+ def SignFile(input_name, output_name, key, password, min_api_level=None,
+              codename_to_api_level_map=None, whole_file=False,
+-             extra_signapk_args=None, log_on_success=False):
++             extra_signapk_args=None, log_on_success=False,
++             v4_signature_file=None):
+   """Sign the input_name zip/jar/apk, producing output_name.  Use the
+   given key and password (the latter may be None if the key does not
+   have a password.
+@@ -2572,9 +2573,14 @@ def SignFile(input_name, output_name, key, password, min_api_level=None,
+   Caller may optionally specify extra args to be passed to SignApk, which
+   defaults to OPTIONS.extra_signapk_args if omitted.
+ 
++  v4_signature_file, if provided, receives the detached v4 signature
++  generated together with the final APK.
++
+   log_on_success can be provided to log output of signing file on success,
+   default behavior is to skip logging when signing is successful.
+   """
++  if v4_signature_file is not None and whole_file:
++    raise ValueError("APK v4 signing is incompatible with whole-file signing")
+   if codename_to_api_level_map is None:
+     codename_to_api_level_map = {}
+   if extra_signapk_args is None:
+@@ -2598,9 +2604,13 @@ def SignFile(input_name, output_name, key, password, min_api_level=None,
+   if min_sdk_version is not None:
+     cmd.extend(["--min-sdk-version", str(min_sdk_version)])
+ 
++  if v4_signature_file is not None:
++    cmd.append("--enable-v4")
+   cmd.extend([key + OPTIONS.public_key_suffix,
+               key + OPTIONS.private_key_suffix,
+               input_name, output_name])
++  if v4_signature_file is not None:
++    cmd.append(v4_signature_file)
+ 
+   proc = Run(cmd, stdin=subprocess.PIPE)
+   if password is not None:
+@@ -3025,49 +3035,56 @@ class PasswordManager(object):
+     return result
+ 
+ 
+-def ZipWrite(zip_file, filename, arcname=None, perms=0o644,
+-             compress_type=None):
++# b/18015246: keep non-Zip64 entries up to the 32-bit limit. zipfile
++# consults its process-wide limit both while writing and at close. Overlapping
++# writers must not restore it until the last one leaves, even on exceptions.
++_zip_limit_lock = threading.Lock()
++_zip_users = 0
++_saved_zip_limit = None
+ 
+-  # http://b/18015246
+-  # Python 2.7's zipfile implementation wrongly thinks that zip64 is required
+-  # for files larger than 2GiB. We can work around this by adjusting their
+-  # limit. Note that `zipfile.writestr()` will not work for strings larger than
+-  # 2GiB. The Python interpreter sometimes rejects strings that large (though
+-  # it isn't clear to me exactly what circumstances cause this).
+-  # `zipfile.write()` must be used directly to work around this.
+-  #
+-  # This mess can be avoided if we port to python3.
+-  saved_zip64_limit = zipfile.ZIP64_LIMIT
+-  zipfile.ZIP64_LIMIT = (1 << 32) - 1
+-
+-  if compress_type is None:
+-    compress_type = zip_file.compression
+-  if arcname is None:
+-    arcname = filename
+-
+-  saved_stat = os.stat(filename)
+ 
++@contextlib.contextmanager
++def _LargeZipEntries():
++  global _zip_users, _saved_zip_limit
++  with _zip_limit_lock:
++    if not _zip_users:
++      _saved_zip_limit = zipfile.ZIP64_LIMIT
++      zipfile.ZIP64_LIMIT = (1 << 32) - 1
++    _zip_users += 1
+   try:
+-    # `zipfile.write()` doesn't allow us to pass ZipInfo, so just modify the
+-    # file to be zipped and reset it when we're done.
+-    os.chmod(filename, perms)
+-
+-    # Use a fixed timestamp so the output is repeatable.
+-    # Note: Use of fromtimestamp without specifying a timezone here is
+-    # intentional. zip stores datetimes in local time without a time zone
+-    # attached, so we need "epoch" but in the local time zone to get 2009/01/01
+-    # in the zip archive.
+-    local_epoch = datetime.datetime.fromtimestamp(0)
+-    timestamp = (datetime.datetime(2009, 1, 1) - local_epoch).total_seconds()
+-    os.utime(filename, (timestamp, timestamp))
+-
+-    zip_file.write(filename, arcname=arcname, compress_type=compress_type)
++    yield
+   finally:
+-    os.chmod(filename, saved_stat.st_mode)
+-    os.utime(filename, (saved_stat.st_atime, saved_stat.st_mtime))
+-    zipfile.ZIP64_LIMIT = saved_zip64_limit
++    with _zip_limit_lock:
++      _zip_users -= 1
++      if not _zip_users:
++        zipfile.ZIP64_LIMIT = _saved_zip_limit
+ 
+ 
++@_LargeZipEntries()
++def ZipWrite(zip_file, filename, arcname=None, perms=0o644,
++             compress_type=None):
++  """Write deterministic metadata without changing the source or link target."""
++  info = zipfile.ZipInfo.from_file(filename, arcname, strict_timestamps=False)
++  info.date_time = (2009, 1, 1, 0, 0, 0)
++  # Retain the entry type and DOS directory flag supplied by from_file().
++  info.external_attr &= ~(0o7777 << 16)
++  info.external_attr |= stat.S_IMODE(perms) << 16
++  if info.is_dir():
++    zip_file.writestr(info, b"")
++    return
++
++  info.compress_type = (zip_file.compression if compress_type is None
++                        else compress_type)
++  if hasattr(info, 'compress_level'):
++    info.compress_level = zip_file.compresslevel
++  else:
++    # Python < 3.13 uses the private spelling in ZipFile.write().
++    info._compresslevel = zip_file.compresslevel
++  with open(filename, 'rb') as src, zip_file.open(info, 'w') as dst:
++    shutil.copyfileobj(src, dst, 256 * 1024)
++
++
++@_LargeZipEntries()
+ def ZipWriteStr(zip_file: zipfile.ZipFile, zinfo_or_arcname, data, perms=None,
+                 compress_type=None):
+   """Wrap zipfile.writestr() function to work around the zip64 limit.
+@@ -3081,9 +3098,6 @@ def ZipWriteStr(zip_file: zipfile.ZipFile, zinfo_or_arcname, data, perms=None,
+   when we know the string won't be too long.
+   """
+ 
+-  saved_zip64_limit = zipfile.ZIP64_LIMIT
+-  zipfile.ZIP64_LIMIT = (1 << 32) - 1
+-
+   if not isinstance(zinfo_or_arcname, zipfile.ZipInfo):
+     zinfo = zipfile.ZipInfo(filename=zinfo_or_arcname)
+     zinfo.compress_type = zip_file.compression
+@@ -3116,7 +3130,7 @@ def ZipWriteStr(zip_file: zipfile.ZipFile, zinfo_or_arcname, data, perms=None,
+   zinfo.date_time = (2009, 1, 1, 0, 0, 0)
+ 
+   zip_file.writestr(zinfo, data)
+-  zipfile.ZIP64_LIMIT = saved_zip64_limit
++
+ 
+ def ZipExclude(input_zip, output_zip, entries, force=False):
+   """Deletes entries from a ZIP file.
+@@ -3163,17 +3177,13 @@ def ZipDelete(zip_filename, entries, force=False):
+   ZipExclude(zip_filename, zip_filename, entries, force)
+ 
+ 
++@_LargeZipEntries()
+ def ZipClose(zip_file):
+   # http://b/18015246
+   # zipfile also refers to ZIP64_LIMIT during close() when it writes out the
+   # central directory.
+-  saved_zip64_limit = zipfile.ZIP64_LIMIT
+-  zipfile.ZIP64_LIMIT = (1 << 32) - 1
+-
+   zip_file.close()
+ 
+-  zipfile.ZIP64_LIMIT = saved_zip64_limit
+-
+ 
+ class DeviceSpecificParams(object):
+   module = None
+diff --git a/tools/releasetools/ota_from_target_files.py b/tools/releasetools/ota_from_target_files.py
+index aaace2b638af8c2342970bf5f426a5c107c85687..49ff5fd24d12fac9bfd4e084d9cf2304167461bd 100755
+--- a/tools/releasetools/ota_from_target_files.py
++++ b/tools/releasetools/ota_from_target_files.py
+@@ -253,6 +253,11 @@ A/B OTA specific options
+   --enable_replace_zstd=<true|false>
+       Whether to enable zstd compression for replace. Defaults to false.
+ 
++  --payload_chunk_mib=<size>
++      Set delta_generator's hard chunk size in MiB (1–512). Larger chunks
++      can reduce patch generation for large files at the cost of memory.
++      Defaults to the generator's built-in limit.
++
+   --disable_replace_compression
+       Whether to disable compression for replace. Defaults to false.
+ 
+@@ -362,6 +367,7 @@ OPTIONS.full_ota_partitions = None
+ OPTIONS.disable_ublk = False
+ OPTIONS.enable_replace_zstd = False
+ OPTIONS.disable_replace_compression = False
++OPTIONS.payload_chunk_mib = None
+ 
+ 
+ POSTINSTALL_CONFIG = 'META/postinstall_config.txt'
+@@ -487,7 +493,7 @@ def GetTargetFilesZipForSecondaryImages(input_file, skip_postinstall=False):
+   /postinstall to /data .
+ 
+   Args:
+-    input_file: The input target-files.zip file.
++    input_file: The extracted target-files directory.
+     skip_postinstall: Whether to skip copying the postinstall config file.
+ 
+   Returns:
+@@ -509,13 +515,12 @@ def GetTargetFilesZipForSecondaryImages(input_file, skip_postinstall=False):
+   target_zip = zipfile.ZipFile(target_file, 'w', allowZip64=True)
+ 
+   fileslist = []
+-  for (root, dirs, files) in os.walk(input_file):
+-    root = root.lstrip(input_file).lstrip("/")
+-    fileslist.extend([os.path.join(root, d) for d in dirs])
+-    fileslist.extend([os.path.join(root, d) for d in files])
++  for root, _, files in os.walk(input_file):
++    fileslist.extend(os.path.relpath(os.path.join(root, name), input_file)
++                     for name in files)
+ 
+   input_tmp = input_file
+-  for filename in fileslist:
++  for filename in sorted(fileslist):
+     unzipped_file = os.path.join(input_tmp, *filename.split('/'))
+     if filename == 'IMAGES/system_other.img':
+       common.ZipWrite(target_zip, unzipped_file, arcname='IMAGES/system.img')
+@@ -526,7 +531,7 @@ def GetTargetFilesZipForSecondaryImages(input_file, skip_postinstall=False):
+       pass
+ 
+     # Copy images that are not in SECONDARY_PAYLOAD_SKIPPED_IMAGES.
+-    elif filename.startswith(('IMAGES/', 'RADIO/')):
++    elif filename.partition("/")[0] in TARGET_FILES_IMAGES_SUBDIR:
+       image_name = os.path.basename(filename)
+       if image_name not in ['{}.img'.format(partition) for partition in
+                             SECONDARY_PAYLOAD_SKIPPED_IMAGES]:
+@@ -625,44 +630,65 @@ def GetTargetFilesZipForCustomVABCCompression(input_file, vabc_compression_param
+   return ModifyTargetFilesDynamicPartitionInfo(input_file, "virtual_ab_compression_method", vabc_compression_param)
+ 
+ 
+-def GetTargetFilesZipForPartialUpdates(input_file, ab_partitions):
+-  """Returns a target-files.zip for partial ota update package generation.
++def GetPartialUpdatePartitions(target_info, source_info=None):
++  """Returns the nonempty set of partitions selected by both builds."""
++  key = "partial_ota_update_partitions_list"
++  selected = set((target_info.get(key) or "").split())
++  if not selected:
++    raise ValueError("Missing target partial OTA partition list")
++  if source_info is not None:
++    selected.intersection_update((source_info.get(key) or "").split())
++    if not selected:
++      raise ValueError("No common partial OTA partitions in source and target")
++  return sorted(selected)
+ 
+-  This function modifies ab_partitions list with the desired partitions before
+-  calling the brillo_update_payload script. It also cleans up the reference to
+-  the excluded partitions in the info file, e.g. misc_info.txt.
+ 
+-  Args:
+-    input_file: The input target-files.zip filename.
+-    ab_partitions: A list of partitions to include in the partial update
++def GetTargetFilesZipForPartialUpdates(input_file, ab_partitions):
++  """Filters the staged target-files directory and returns its path.
+ 
+-  Returns:
+-    The filename of target-files.zip used for partial ota update.
++  Use the output of ExtractOrCopyTargetFiles. Unlink only staged image
++  entries. In particular, a copied .img may be a symlink to the original.
+   """
+-
+-  original_ab_partitions = common.ReadFromInputFile(input_file, AB_PARTITIONS)
+-
+-  unrecognized_partitions = [partition for partition in ab_partitions if
+-                             partition not in original_ab_partitions]
+-  if unrecognized_partitions:
+-    raise ValueError("Unrecognized partitions when generating partial updates",
+-                     unrecognized_partitions)
++  if not os.path.isdir(input_file) or os.path.islink(input_file):
++    raise ValueError("Partial updates require a staged target-files directory")
++  meta = os.path.join(input_file, "META")
++  if os.path.islink(meta) or not os.path.isdir(meta):
++    raise ValueError("Expected staged metadata directory")
++  CARE_MAP_ENTRY = "META/care_map.pb"
++  for entry in (AB_PARTITIONS, CARE_MAP_ENTRY, MISC_INFO,
++                DYNAMIC_PARTITION_INFO, POSTINSTALL_CONFIG):
++    if os.path.islink(os.path.join(input_file, entry)):
++      raise ValueError("Linked partial update metadata", entry)
++  available = common.ReadFromInputFile(input_file, AB_PARTITIONS).splitlines()
++  if (not ab_partitions or len(set(ab_partitions)) != len(ab_partitions)
++      or len(set(available)) != len(available)):
++    raise ValueError("Empty or duplicate partial update partitions")
++  unrecognized = [p for p in ab_partitions
++                  if not p or '/' in p or p not in available]
++  if unrecognized:
++    raise ValueError("Unrecognized partial update partitions", unrecognized)
+ 
+   logger.info("Generating partial updates for %s", ab_partitions)
+-  for subdir in ["IMAGES", "RADIO", "PREBUILT_IMAGES"]:
+-    image_dir = os.path.join(subdir)
+-    if not os.path.exists(image_dir):
++  image_dirs = [os.path.join(input_file, subdir)
++                for subdir in TARGET_FILES_IMAGES_SUBDIR]
++  if any(os.path.islink(path) or
++         (os.path.exists(path) and not os.path.isdir(path))
++         for path in image_dirs):
++    raise ValueError("Expected staged image directories")
++  # Resolve each input before removing anything else from the staging area.
++  for part in ab_partitions:
++    path = ota_utils.LocatePartitionPath(input_file, part, allow_empty=False)
++    if not os.path.isfile(path):
++      raise ValueError("Missing staged image", part)
++  for image_dir in image_dirs:
++    if not os.path.isdir(image_dir):
+       continue
+     for filename in os.listdir(image_dir):
+-      filepath = os.path.join(image_dir, filename)
+-      if filename.endswith(".img"):
+-        partition_name = filename.removesuffix(".img")
+-        if partition_name not in ab_partitions:
+-          os.unlink(filepath)
+-
+-  common.WriteToInputFile(input_file, 'META/ab_partitions.txt',
+-                          '\n'.join(ab_partitions))
+-  CARE_MAP_ENTRY = "META/care_map.pb"
++      if (filename.endswith(".img") and
++          filename.removesuffix(".img") not in ab_partitions):
++        os.unlink(os.path.join(image_dir, filename))
++
++  common.WriteToInputFile(input_file, AB_PARTITIONS, '\n'.join(ab_partitions))
+   if DoesInputFileContain(input_file, CARE_MAP_ENTRY):
+     caremap = care_map_pb2.CareMap()
+     caremap.ParseFromString(
+@@ -674,7 +700,7 @@ def GetTargetFilesZipForPartialUpdates(input_file, ab_partitions):
+     common.WriteBytesToInputFile(input_file, CARE_MAP_ENTRY,
+                                  caremap.SerializeToString())
+ 
+-  for info_file in ['META/misc_info.txt', DYNAMIC_PARTITION_INFO]:
++  for info_file in [MISC_INFO, DYNAMIC_PARTITION_INFO]:
+     if not DoesInputFileContain(input_file, info_file):
+       logger.warning('Cannot find %s in input zipfile', info_file)
+       continue
+@@ -687,22 +713,16 @@ def GetTargetFilesZipForPartialUpdates(input_file, ab_partitions):
+           modified_info, OPTIONS.vabc_compression_param)
+     common.WriteToInputFile(input_file, info_file, modified_info)
+ 
+-  def IsInPartialList(postinstall_line: str):
+-    idx = postinstall_line.find("=")
+-    if idx < 0:
+-      return False
+-    key = postinstall_line[:idx]
+-    logger.info("%s %s", key, ab_partitions)
+-    for part in ab_partitions:
+-      if key.endswith("_" + part):
+-        return True
+-    return False
+-
+   if common.DoesInputFileContain(input_file, POSTINSTALL_CONFIG):
+-    postinstall_config = common.ReadFromInputFile(
+-        input_file, POSTINSTALL_CONFIG)
++    # Match complete field names. Selecting system should not keep
++    # POSTINSTALL_PATH_vbmeta_system.
++    prefixes = ("RUN_POSTINSTALL_", "POSTINSTALL_PATH_", "FILESYSTEM_TYPE_",
++                "POSTINSTALL_OPTIONAL_")
++    selected_keys = {prefix + p for prefix in prefixes for p in ab_partitions}
+     postinstall_config = [
+-        line for line in postinstall_config.splitlines() if IsInPartialList(line)]
++        line for line in common.ReadFromInputFile(
++            input_file, POSTINSTALL_CONFIG).splitlines()
++        if "=" in line and line.partition("=")[0].strip() in selected_keys]
+     if postinstall_config:
+       postinstall_config = "\n".join(postinstall_config)
+       common.WriteToInputFile(
+@@ -959,31 +979,6 @@ def GenerateAbOtaPackage(target_file, output_file, source_file=None):
+                 target_info.vendor_api_level))
+         vabc_compression_param = "gz"
+ 
+-  if OPTIONS.partial == []:
+-    logger.info(
+-        "Automatically detecting partial partition list from input target files.")
+-    OPTIONS.partial = target_info.get(
+-        "partial_ota_update_partitions_list").split()
+-    assert OPTIONS.partial, "Input target_file does not have"
+-    " partial_ota_update_partitions_list defined, failed to auto detect partial"
+-    " partition list. Please specify list of partitions to update manually via"
+-    " --partial=a,b,c , or generate a complete OTA by removing the --partial"
+-    " option"
+-    OPTIONS.partial.sort()
+-    if source_info:
+-      source_partial_list = source_info.get(
+-          "partial_ota_update_partitions_list").split()
+-      if source_partial_list:
+-        source_partial_list.sort()
+-        if source_partial_list != OPTIONS.partial:
+-          logger.warning("Source build and target build have different partial partition lists. Source: %s, target: %s, taking the intersection.",
+-                         source_partial_list, OPTIONS.partial)
+-          OPTIONS.partial = list(
+-              set(OPTIONS.partial) and set(source_partial_list))
+-          OPTIONS.partial.sort()
+-    logger.info("Automatically deduced partial partition list: %s",
+-                OPTIONS.partial)
+-
+   if target_info.vendor_suppressed_vabc:
+     logger.info("Vendor suppressed VABC. Disabling")
+     OPTIONS.disable_vabc = True
+@@ -1120,6 +1115,8 @@ def GenerateAbOtaPackage(target_file, output_file, source_file=None):
+ 
+   if OPTIONS.enable_vabc_xor:
+     additional_args += ["--enable_vabc_xor=true"]
++  if OPTIONS.payload_chunk_mib is not None:
++    additional_args += ["--chunk_size", str(OPTIONS.payload_chunk_mib << 20)]
+   if OPTIONS.disable_replace_compression:
+     if OPTIONS.enable_replace_zstd:
+       logger.warning("--disable_replace_compression is set, disabling replace zstd")
+@@ -1345,6 +1342,10 @@ def main(argv):
+       assert a.lower() in ["true", "false"], \
+           "Cannot parse value %r for option %r - expecting 'true' or 'false'" % (a, o)
+       OPTIONS.enable_replace_zstd = a.lower() != "false"
++    elif o == "--payload_chunk_mib":
++      if not (a.isascii() and a.isdigit() and 1 <= int(a) <= 512):
++        raise ValueError("--payload_chunk_mib must be an integer from 1 to 512")
++      OPTIONS.payload_chunk_mib = int(a)
+     elif o == "--disable_replace_compression":
+       OPTIONS.disable_replace_compression = True
+     else:
+@@ -1402,6 +1403,7 @@ def main(argv):
+                                  "full_ota_partitions=",
+                                  "disable_ublk",
+                                  "enable_replace_zstd=",
++                                 "payload_chunk_mib=",
+                                  "disable_replace_compression",
+                              ], extra_option_handler=[option_handler, payload_signer.signer_options])
+   common.InitLogging()
+@@ -1456,17 +1458,16 @@ def main(argv):
+     logger.info("--- source info ---")
+     common.DumpInfoDict(OPTIONS.source_info_dict)
+ 
++  # Resolve automatic selection before filtering either side's metadata.
++  if OPTIONS.partial == []:
++    OPTIONS.partial = GetPartialUpdatePartitions(
++        OPTIONS.info_dict, OPTIONS.source_info_dict)
++    logger.info("Automatically selected partial partitions: %s", OPTIONS.partial)
+   if OPTIONS.partial:
+-    OPTIONS.info_dict['ab_partitions'] = \
+-        list(
+-        set(OPTIONS.info_dict['ab_partitions']) & set(OPTIONS.partial)
+-    )
+-    if OPTIONS.source_info_dict:
+-      OPTIONS.source_info_dict['ab_partitions'] = \
+-          list(
+-          set(OPTIONS.source_info_dict['ab_partitions']) &
+-          set(OPTIONS.partial)
+-      )
++    for info in (OPTIONS.info_dict, OPTIONS.source_info_dict):
++      if info is not None:
++        info['ab_partitions'] = [p for p in info['ab_partitions']
++                                 if p in OPTIONS.partial]
+ 
+   # Load OEM dicts if provided.
+   OPTIONS.oem_dicts = _LoadOemDicts(OPTIONS.oem_source)
+diff --git a/tools/releasetools/ota_utils.py b/tools/releasetools/ota_utils.py
+index d94c5c37c0ca04130056fdf48a2a5459b4ea42f7..2660a8219c15bcca89d100adb8b0cd1efeae570c 100644
+--- a/tools/releasetools/ota_utils.py
++++ b/tools/releasetools/ota_utils.py
+@@ -45,10 +45,11 @@ OPTIONS.boot_variable_file = None
+ 
+ METADATA_NAME = 'META-INF/com/android/metadata'
+ METADATA_PROTO_NAME = 'META-INF/com/android/metadata.pb'
+-UNZIP_PATTERN = ['IMAGES/*', 'INSTALL/*', 'META/*', 'OTA/*',
+-                 'RADIO/*', '*/build.prop', '*/default.prop', '*/build.default', "*/etc/vintf/*"]
+-SECURITY_PATCH_LEVEL_PROP_NAME = "ro.build.version.security_patch"
+ TARGET_FILES_IMAGES_SUBDIR = ["IMAGES", "PREBUILT_IMAGES", "RADIO"]
++UNZIP_PATTERN = [subdir + '/*' for subdir in TARGET_FILES_IMAGES_SUBDIR] + [
++    'INSTALL/*', 'META/*', 'OTA/*', '*/build.prop', '*/default.prop',
++    '*/build.default', '*/etc/vintf/*']
++SECURITY_PATCH_LEVEL_PROP_NAME = "ro.build.version.security_patch"
+ 
+ 
+ # Key is the compression algorithm, value is minimum API level required to
+diff --git a/tools/releasetools/sign_target_files_apks.py b/tools/releasetools/sign_target_files_apks.py
+index 32e3208ae4603f78ecb433f9f5fa7c9dbc9251f2..4c14c99b9f664b9add8665ce61cae1dbfd049479 100755
+--- a/tools/releasetools/sign_target_files_apks.py
++++ b/tools/releasetools/sign_target_files_apks.py
+@@ -541,7 +541,7 @@ def CheckApkAndApexKeysAvailable(input_tf_zip, known_keys,
+ 
+ 
+ def SignApk(data, keyname, pw, platform_api_level, codename_to_api_level_map,
+-            is_compressed, apk_name):
++            is_compressed, apk_name, v4_signature_file=None):
+   unsigned = tempfile.NamedTemporaryFile(suffix='_' + apk_name)
+   unsigned.write(data)
+   unsigned.flush()
+@@ -583,7 +583,8 @@ def SignApk(data, keyname, pw, platform_api_level, codename_to_api_level_map,
+   common.SignFile(unsigned.name, signed.name, keyname, pw,
+                   min_api_level=min_api_level,
+                   codename_to_api_level_map=codename_to_api_level_map,
+-                  log_on_success=OPTIONS.apk_logging_on_success)
++                  log_on_success=OPTIONS.apk_logging_on_success,
++                  v4_signature_file=v4_signature_file)
+ 
+   data = None
+   if is_compressed:
+@@ -737,10 +738,111 @@ def WriteOutputFile(directory: str, srcfile: str, entryname: str):
+   shutil.copyfile(srcfile, dst)
+ 
+ 
++# core/Makefile generates these metadata-only packages before release signing.
++# The ordinary files, including the framework resource APKs, must be final
++# before either the digest manifest or its detached APK signature is produced.
++_FSVERITY_MANIFESTS = {
++    "SYSTEM/etc/security/fsverity/BuildManifest.apk": "system",
++    "SYSTEM_EXT/etc/security/fsverity/BuildManifestSystemExt.apk": "system_ext",
++}
++
++
++def RegenerateFsverityManifest(input_zip, output_dir, manifest, allow_resign):
++  """Recreate unsigned fs-verity metadata and the corresponding manifest asset."""
++  from fsverity_digests_pb2 import FSVerityDigests
++  from fsverity_metadata_generator import FSVerityMetadataGenerator
++
++  part = _FSVERITY_MANIFESTS[manifest]
++  prefix = part.upper() + "/"
++  suffix = ".fsv_meta"
++  asset = "assets/build_manifest.pb"
++  root = os.path.realpath(output_dir)
++  generator = FSVerityMetadataGenerator(common.FindHostToolPath("fsverity"))
++  data = input_zip.read(manifest)
++  with zipfile.ZipFile(io.BytesIO(data)) as package:
++    members = [i for i in package.infolist()
++               if not i.filename.startswith("META-INF/")]
++    if sorted(i.filename for i in members) != [
++        "AndroidManifest.xml", asset, "resources.arsc"]:
++      raise common.ExternalError("Unexpected fs-verity package layout: " + manifest)
++    digests = FSVerityDigests()
++    original = package.read(asset)
++    digests.ParseFromString(original)
++    items = {}
++    for name in input_zip.namelist():
++      if not name.startswith(prefix) or not name.endswith(suffix):
++        continue
++      base = name[:-len(suffix)]
++      rel = part + "/" + base[len(prefix):]
++      if (rel in items or not base[len(prefix):] or
++          os.path.normpath(base) != base or
++          base in (manifest, manifest + ".idsig")):
++        raise common.ExternalError("Invalid fs-verity output: " + name)
++      items[rel] = base
++    if not items or set(items) != set(digests.digests):
++      raise common.ExternalError("Incomplete fs-verity coverage: " + manifest)
++
++    links = {}
++    with tempfile.TemporaryDirectory() as tmp:
++      generated = os.path.join(tmp, "metadata")
++      for rel, name in sorted(items.items()):
++        path = os.path.join(root, name)
++        meta = path + suffix
++        # Never follow a target-files link on the host.
++        if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
++          raise common.ExternalError("Invalid fs-verity directory: " + name)
++        if os.path.islink(path):
++          dest = os.readlink(path)
++          if (not os.path.islink(meta) or os.path.isabs(dest) or
++              os.readlink(meta) != dest + suffix):
++            raise common.ExternalError("Unpaired fs-verity symlink: " + name)
++          links[rel] = os.path.normpath(os.path.join(os.path.dirname(rel), dest))
++          continue
++        if (os.path.islink(meta) or not os.path.isfile(meta) or
++            not os.path.isfile(path)):
++          raise common.ExternalError("Invalid fs-verity pair: " + name)
++
++        # core/Makefile uses SHA-256, no salt and no embedded signature.
++        # Never strip a signature or reinterpret another metadata format.
++        with open(meta, "rb") as f:
++          before = f.read()
++        if (digests.digests[rel].hash_alg != "sha256" or
++            before[:8] != b"\x01\0\0\0\x01\x01\x0c\0" or
++            before[260:268] != bytes(8)):
++          raise common.ExternalError("Unsupported fs-verity metadata: " + name)
++        generator.generate(path, generated)
++        with open(generated, "rb") as f:
++          after = f.read()
++        if before != after:
++          if not allow_resign:
++            raise common.ExternalError("Changed file in skipped manifest: " + name)
++          WriteOutputData(root, input_zip.getinfo(name + suffix), after)
++        digests.digests[rel].digest = generator.digest(path)
++
++    for rel, dest in links.items():
++      if dest not in items or dest in links:
++        raise common.ExternalError("Invalid fs-verity link target: " + rel)
++      digests.digests[rel].CopyFrom(digests.digests[dest])
++
++    payload = digests.SerializeToString(deterministic=True)
++    if payload == original:
++      return data
++    if not allow_resign:
++      raise common.ExternalError("Cannot sign updated fs-verity manifest: " + manifest)
++    # Reuse the original aapt2 outputs, preserving resource compression and
++    # identity. Only the generated manifest asset depends on the signed tree.
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as out:
++      for info in members:
++        out.writestr(copy.copy(info), payload if info.filename == asset
++                     else package.read(info))
++    return buf.getvalue()
++
++
+ def ProcessTargetFileEntries(input_tf_zip: zipfile.ZipFile, output_tf_dir: str, info: zipfile.ZipInfo, misc_info,
+                        apk_keys, apex_keys, key_passwords,
+                        platform_api_level, codename_to_api_level_map,
+-                       compressed_extension, maxsize):
++                       compressed_extension, maxsize, generated_apk=None):
+     filename = info.filename
+     if filename.startswith("IMAGES/"):
+       return
+@@ -752,7 +854,20 @@ def ProcessTargetFileEntries(input_tf_zip: zipfile.ZipFile, output_tf_dir: str,
+ 
+     (is_apk, is_compressed, should_be_skipped) = GetApkFileInfo(
+         filename, compressed_extension, OPTIONS.skip_apks_with_path_prefix)
+-    data = input_tf_zip.read(filename)
++    # The APK worker owns both outputs. A separate ZIP entry worker must
++    # never race it by copying the old signature over the newly signed one.
++    if filename.endswith(".apk.idsig"):
++      paired_apk = filename[:-len(".idsig")]
++      try:
++        input_tf_zip.getinfo(paired_apk)
++      except KeyError as e:
++        raise common.ExternalError("Orphan APK v4 signature: " + filename) from e
++      _, _, skip = GetApkFileInfo(paired_apk, compressed_extension,
++                                  OPTIONS.skip_apks_with_path_prefix)
++      if not skip and apk_keys[os.path.basename(paired_apk)] not in common.SPECIAL_CERT_STRINGS:
++        return
++
++    data = generated_apk if generated_apk is not None else input_tf_zip.read(filename)
+     out_info = copy.copy(info)
+ 
+     if is_apk and should_be_skipped:
+@@ -771,8 +886,27 @@ def ProcessTargetFileEntries(input_tf_zip: zipfile.ZipFile, output_tf_dir: str,
+       key = apk_keys[name]
+       if key not in common.SPECIAL_CERT_STRINGS:
+         print("    signing: %-*s (%s)" % (maxsize, name, key))
+-        signed_data = SignApk(data, key, key_passwords[key], platform_api_level,
+-                              codename_to_api_level_map, is_compressed, name)
++        try:
++          sidecar = input_tf_zip.getinfo(filename + ".idsig")
++        except KeyError:
++          sidecar = None
++        if sidecar is None:
++          signed_data = SignApk(data, key, key_passwords[key], platform_api_level,
++                                codename_to_api_level_map, is_compressed, name)
++        else:
++          if (is_compressed or
++              stat.S_IFMT(sidecar.external_attr >> 16) not in (0, stat.S_IFREG)):
++            raise common.ExternalError("Invalid APK v4 entry: " + sidecar.filename)
++          with tempfile.TemporaryDirectory() as tmp:
++            signature = os.path.join(tmp, "signed.idsig")
++            signed_data = SignApk(data, key, key_passwords[key], platform_api_level,
++                                  codename_to_api_level_map, False, name,
++                                  v4_signature_file=signature)
++            with open(signature, "rb") as f:
++              signature_data = f.read()
++            if not signature_data:
++              raise common.ExternalError("Missing v4 signature for " + filename)
++            WriteOutputData(output_tf_dir, sidecar, signature_data)
+         WriteOutputData(output_tf_dir, out_info, signed_data)
+       else:
+         # an APK we're not supposed to sign.
+@@ -1089,6 +1223,16 @@ def ProcessTargetFiles(input_tf_zip: zipfile.ZipFile, output_tf_dir: str, misc_i
+     RewriteAvbProps(misc_info)
+ 
+   RegenerateKernelPartitions(input_tf_zip, output_tf_dir, misc_info)
++  manifests = []
++  entries = []
++  for info in input_tf_zip.infolist():
++    if info.filename in _FSVERITY_MANIFESTS:
++      manifests.append(info)
++    else:
++      entries.append(info)
++  if len({i.filename for i in manifests}) != len(manifests):
++    raise common.ExternalError("Duplicate fs-verity manifest")
++
+   threadLocal = threading.local()
+   if OPTIONS.threads is not None and OPTIONS.threads > 1:
+     with ThreadPoolExecutor(OPTIONS.threads, initializer=lambda: setattr(threadLocal, "input_tf_zip", zipfile.ZipFile(input_tf_zip.filename, "r"))) as pool:
+@@ -1098,12 +1242,12 @@ def ProcessTargetFiles(input_tf_zip: zipfile.ZipFile, output_tf_dir: str, misc_i
+       futures = [pool.submit(ProcessWorker, threadLocal, output_tf_dir, misc_info,
+                        apk_keys, apex_keys, key_passwords,
+                        platform_api_level, codename_to_api_level_map,
+-                       compressed_extension, maxsize, chunk) for chunk in input_tf_zip.infolist()]
++                       compressed_extension, maxsize, chunk) for chunk in entries]
+       for future in futures:
+         future.result()
+ 
+   else:
+-    for info in input_tf_zip.infolist():
++    for info in entries:
+       ProcessTargetFileEntries(input_tf_zip, output_tf_dir, info, misc_info,
+                       apk_keys, apex_keys, key_passwords, platform_api_level, codename_to_api_level_map, compressed_extension, maxsize)
+ 
+@@ -1111,6 +1255,19 @@ def ProcessTargetFiles(input_tf_zip: zipfile.ZipFile, output_tf_dir: str, misc_i
+     ReplaceOtaKeys(input_tf_zip, output_tf_dir, misc_info)
+ 
+ 
++  for info in manifests:
++    name = info.filename
++    _, _, skip = GetApkFileInfo(name, compressed_extension,
++                                OPTIONS.skip_apks_with_path_prefix)
++    key = apk_keys[os.path.basename(name)]
++    package = RegenerateFsverityManifest(
++        input_tf_zip, output_tf_dir, name,
++        not skip and key not in common.SPECIAL_CERT_STRINGS)
++    ProcessTargetFileEntries(input_tf_zip, output_tf_dir, info, misc_info,
++                             apk_keys, apex_keys, key_passwords, platform_api_level,
++                             codename_to_api_level_map, compressed_extension,
++                             maxsize, generated_apk=package)
++
+   # Write back misc_info with the latest values.
+   ReplaceMiscInfoTxt(input_tf_zip, output_tf_dir, misc_info)
+ 
+@@ -1336,18 +1493,21 @@ def WriteOutputData(output_dir, filename, data):
+ 
+ 
+ def WriteOtacerts(output_dir, filename, keys):
+-  """Constructs a zipfile from given keys; and writes it to output_zip.
++  """Write only public OTA certificates under host-independent filenames.
+ 
+   Args:
+-    output_zip: The output target_files zip.
++    output_dir: The extracted target_files directory.
+     filename: The archive name in the output zip.
+     keys: A list of public keys to use during OTA package verification.
+   """
+   temp_file = io.BytesIO()
+-  certs_zip = zipfile.ZipFile(temp_file, "w", allowZip64=True)
+-  for k in keys:
+-    common.ZipWrite(certs_zip, k)
+-  common.ZipClose(certs_zip)
++  # Absolute filenames can disclose a signing host's directory structure.
++  # Two independent keys may also have the same basename. Keep their order
++  # and do not change timestamps or permissions in the signing directory.
++  with zipfile.ZipFile(temp_file, "w", allowZip64=True) as certs_zip:
++    for index, k in enumerate(keys):
++      with open(k, "rb") as f:
++        common.ZipWriteStr(certs_zip, "otacert%d.x509.pem" % index, f.read())
+   WriteOutputData(output_dir, filename, temp_file.getvalue())
+ 
+ 
+diff --git a/tools/releasetools/stage_target_partition.py b/tools/releasetools/stage_target_partition.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..63aaa13e6737b16bd435f9198eff49d753718903
+--- /dev/null
++++ b/tools/releasetools/stage_target_partition.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Copy one partition to target-files from build_image's install list."""
++import argparse
++from pathlib import Path
++import shutil
++
++
++def copy_partition(src, dst, manifest):
++    # The previous step creates the zip root. The partition itself must be
++    # fresh, even when its declared contents are empty.
++    if src.is_symlink() or not src.is_dir():
++        raise ValueError(f"missing partition root: {src}")
++    names = set(manifest.read_text(encoding="utf-8").splitlines())
++    entries = []
++    for name in sorted(names):
++        if not name or any(part in ("", ".", "..") for part in name.split("/")):
++            raise ValueError(f"invalid partition path: {name!r}")
++        path = src / name
++        # A symlink may be an entry (system/product, for example). Never
++        # follow one when walking to a child in either tree.
++        parent = path.parent
++        while parent != src:
++            if parent.is_symlink():
++                raise ValueError(f"symlink in partition path: {name}")
++            parent = parent.parent
++        if not (path.is_symlink() or path.is_file() or path.is_dir()):
++            raise ValueError(f"missing or invalid partition entry: {name}")
++        entries.append((path, dst / name))
++    dst.mkdir()
++    for path, out in entries:
++        out.parent.mkdir(exist_ok=True, parents=True)
++        if not path.is_symlink() and path.is_dir():
++            # Listed mount points do not implicitly include stale children.
++            out.mkdir(exist_ok=True)
++        else:
++            shutil.copy2(path, out, follow_symlinks=False)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("src", type=Path)
++    parser.add_argument("dst", type=Path)
++    parser.add_argument("manifest", type=Path)
++    args = parser.parse_args()
++    copy_partition(args.src, args.dst, args.manifest)
+diff --git a/tools/releasetools/test_apex_utils.py b/tools/releasetools/test_apex_utils.py
+index 2aa6f6c58c6130768ca4f4f63059d2c13ba26f23..a15f0e87ea19f925263c3e9cdf20ded4c0a9c2cf 100644
+--- a/tools/releasetools/test_apex_utils.py
++++ b/tools/releasetools/test_apex_utils.py
+@@ -92,6 +92,7 @@ class ApexUtilsTest(test_utils.ReleaseToolsTestCase):
+   def test_SignApexPayload_withSignerHelper(self):
+     payload_file = self._GetTestPayload()
+     signing_helper = os.path.join(self.testdata_dir, 'signing_helper.sh')
++    signing_helper = shutil.copyfile(signing_helper, common.MakeTempFile())
+     os.chmod(signing_helper, 0o700)
+     payload_signer_args = '--signing_helper_with_files {}'.format(
+         signing_helper)
+@@ -169,7 +170,7 @@ class ApexUtilsTest(test_utils.ReleaseToolsTestCase):
+       match = re.search(r"^package:.* name='([\w|\.]+)'", line, re.IGNORECASE)
+       if match:
+         package_name = match.group(1)
+-    self.assertEquals('com.google.android.wifi', package_name)
++    self.assertEqual('com.google.android.wifi', package_name)
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_ApexApkSigner_noAssetDir(self):
+diff --git a/tools/releasetools/test_common.py b/tools/releasetools/test_common.py
+index f9c6aaed13dd16a68de3c6572eecc7b4d0457df6..6231dc6a2351e0aa8e0d0aa66a6bc91387d287f9 100644
+--- a/tools/releasetools/test_common.py
++++ b/tools/releasetools/test_common.py
+@@ -22,6 +22,7 @@ import unittest
+ import zipfile
+ from hashlib import sha1
+ from typing import BinaryIO
++from unittest import mock
+ 
+ import common
+ import test_utils
+@@ -384,7 +385,7 @@ class BuildInfoTest(test_utils.ReleaseToolsTestCase):
+     info_dict = copy.deepcopy(self.TEST_INFO_DICT_PROPERTY_SOURCE_ORDER)
+     info_dict['build.prop'].build_props[
+         'ro.product.property_source_order'] = 'bad-source'
+-    with self.assertRaisesRegexp(common.ExternalError,
++    with self.assertRaisesRegex(common.ExternalError,
+                                  'Invalid ro.product.property_source_order'):
+       info = common.BuildInfo(info_dict, None)
+       info.GetBuildProp('ro.product.device')
+@@ -567,6 +568,67 @@ class CommonZipTest(test_utils.ReleaseToolsTestCase):
+     file_contents = os.urandom(1024)
+     self._test_ZipWrite(file_contents)
+ 
++  def test_ZipWrite_read_only_staged_image(self):
++    folder = common.MakeTempDir()
++    image = os.path.join(folder, "original.img")
++    link = os.path.join(folder, "staged.img")
++    with open(image, "wb") as fp:
++      fp.write(b"image contents")
++    os.chmod(image, 0o400)
++    os.utime(image, ns=(0, 123456789))
++    os.symlink(image, link)
++    before = os.stat(image)
++    with zipfile.ZipFile(common.MakeTempFile(), "w") as out:
++      with mock.patch.object(os, "chmod", side_effect=AssertionError), \
++           mock.patch.object(os, "utime", side_effect=AssertionError):
++        common.ZipWrite(out, link, arcname="image.img", perms=0o640)
++      info = out.getinfo("image.img")
++      self.assertEqual(0o100640, info.external_attr >> 16)
++      self.assertEqual((2009, 1, 1, 0, 0, 0), info.date_time)
++      self.assertEqual(b"image contents", out.read(info))
++    after = os.stat(image)
++    self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
++    self.assertEqual(before.st_mode, after.st_mode)
++
++  def test_ZipWrite_directory(self):
++    with zipfile.ZipFile(common.MakeTempFile(), "w") as out:
++      common.ZipWrite(out, common.MakeTempDir(), "dir", perms=0o750)
++      info = out.getinfo("dir/")
++      self.assertTrue(info.is_dir())
++      self.assertEqual(0o40750, info.external_attr >> 16)
++      self.assertEqual(0x10, info.external_attr & 0x10)
++      self.assertEqual(b"", out.read(info))
++
++  def test_Zip64_limit_restored_on_errors(self):
++    limit = zipfile.ZIP64_LIMIT
++    folder = common.MakeTempDir()
++    out = zipfile.ZipFile(common.MakeTempFile(), "w")
++    out.close()
++    with self.assertRaises(FileNotFoundError):
++      common.ZipWrite(out, os.path.join(folder, 'missing'))
++    self.assertEqual(limit, zipfile.ZIP64_LIMIT)
++    with self.assertRaises(ValueError):
++      common.ZipWriteStr(out, 'name', b'data')
++    self.assertEqual(limit, zipfile.ZIP64_LIMIT)
++    with mock.patch.object(out, 'close', side_effect=OSError):
++      with self.assertRaises(OSError):
++        common.ZipClose(out)
++    self.assertEqual(limit, zipfile.ZIP64_LIMIT)
++
++  def test_Zip64_overlapping_writers(self):
++    # Two unrelated archive writers can finish in the order they began.
++    limit = zipfile.ZIP64_LIMIT
++    first = common._LargeZipEntries()
++    second = common._LargeZipEntries()
++    first.__enter__()
++    second.__enter__()
++    try:
++      first.__exit__(None, None, None)
++      self.assertEqual((1 << 32) - 1, zipfile.ZIP64_LIMIT)
++    finally:
++      second.__exit__(None, None, None)
++    self.assertEqual(limit, zipfile.ZIP64_LIMIT)
++
+   def test_ZipWrite_with_opts(self):
+     file_contents = os.urandom(1024)
+     self._test_ZipWrite(file_contents, {
+@@ -1041,7 +1103,8 @@ class CommonUtilsTest(test_utils.ReleaseToolsTestCase):
+     self.assertDictEqual(
+         {
+             '__COPY': RangeSet("0"),
+-            '__NONZERO-0': RangeSet("1-5 9-12"),
++            # construct_sparse_image appends a hash tree, vbmeta and footer.
++            '__NONZERO-0': RangeSet("1-5 9-15"),
+         },
+         sparse_image.file_map)
+ 
+@@ -1117,9 +1180,13 @@ class CommonUtilsTest(test_utils.ReleaseToolsTestCase):
+ 
+     tempdir = common.UnzipTemp(target_files)
+     with zipfile.ZipFile(target_files, 'r', allowZip64=True) as input_zip:
+-      self.assertRaises(
+-          AssertionError, common.GetSparseImage, 'system', tempdir, input_zip,
+-          False)
++      image = common.GetSparseImage('system', tempdir, input_zip, False)
++
++    # With no optional block map, the complete care map is copied as data.
++    self.assertEqual(16, image.total_blocks)
++    self.assertEqual(RangeSet("0-5 9-15"), image.care_map)
++    self.assertEqual(RangeSet("0"), image.clobbered_blocks)
++    self.assertDictEqual({'__DATA': image.care_map}, image.file_map)
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetSparseImage_sharedBlocks_notAllowed(self):
+@@ -1149,7 +1216,7 @@ class CommonUtilsTest(test_utils.ReleaseToolsTestCase):
+     """Tests the case for target using BOARD_EXT4_SHARE_DUP_BLOCKS := true."""
+     target_files = common.MakeTempFile(prefix='target_files-', suffix='.zip')
+     with zipfile.ZipFile(target_files, 'w', allowZip64=True) as target_files_zip:
+-      # Construct an image with a care_map of "0-5 9-12".
++      # Sixteen fill blocks plus the three AVB blocks.
+       target_files_zip.write(
+           test_utils.construct_sparse_image([(0xCAC2, 16)]),
+           arcname='IMAGES/system.img')
+@@ -1169,7 +1236,7 @@ class CommonUtilsTest(test_utils.ReleaseToolsTestCase):
+     self.assertDictEqual(
+         {
+             '__COPY': RangeSet("0"),
+-            '__NONZERO-0': RangeSet("6-8 13-15"),
++            '__NONZERO-0': RangeSet("6-8 13-18"),
+             '/system/file1': RangeSet("1-5 9-10"),
+             '/system/file2': RangeSet("11-12"),
+         },
+@@ -2246,5 +2313,5 @@ class DeviceSpecificParamsTest(test_utils.ReleaseToolsTestCase):
+ 
+   def test_missingSource(self):
+     common.OPTIONS.device_specific = '/does_not_exist'
+-    ds = DeviceSpecificParams()
++    ds = common.DeviceSpecificParams()
+     self.assertIsNone(ds.module)
+diff --git a/tools/releasetools/test_ota_from_target_files.py b/tools/releasetools/test_ota_from_target_files.py
+index b6fcb1841e3a37aea4cad594864d1bbeb45ef08b..aa3ab606d63ef5978204471b6305663783284471 100644
+--- a/tools/releasetools/test_ota_from_target_files.py
++++ b/tools/releasetools/test_ota_from_target_files.py
+@@ -17,6 +17,7 @@
+ import copy
+ import os
+ import os.path
++import shutil
+ import tempfile
+ import zipfile
+ 
+@@ -70,16 +71,16 @@ def construct_target_files(secondary=False, compressedApex=False):
+         'META/ab_partitions.txt',
+         '\n'.join([partition[1] for partition in ab_partitions]))
+ 
+-    # Create fake images for each of them.
++    # Incremental payload generation requires block-aligned images.
+     for path, partition in ab_partitions:
+       target_files_zip.writestr(
+           '{}/{}.img'.format(path, partition),
+-          os.urandom(len(partition)))
++          os.urandom(4096 * len(partition)))
+ 
+     # system_other shouldn't appear in META/ab_partitions.txt.
+     if secondary:
+       target_files_zip.writestr('IMAGES/system_other.img',
+-                                os.urandom(len("system_other")))
++                                os.urandom(4096 * len("system_other")))
+ 
+     if compressedApex:
+       apex_file_name = 'com.android.apex.compressed.v1.capex'
+@@ -89,6 +90,11 @@ def construct_target_files(secondary=False, compressedApex=False):
+   return target_files
+ 
+ 
++def staged_names(directory):
++  return [os.path.relpath(os.path.join(root, name), directory)
++          for root, _, files in os.walk(directory) for name in files]
++
++
+ class LoadOemDictsTest(test_utils.ReleaseToolsTestCase):
+ 
+   def test_NoneDict(self):
+@@ -304,12 +310,13 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+     self.assertEqual(apex_infos[0].package_name, "com.android.apex.compressed")
+     self.assertEqual(apex_infos[0].version, 1)
+     self.assertEqual(apex_infos[0].is_compressed, True)
+-    # Compare the decompressed APEX size with the original uncompressed APEX
+-    original_apex_name = 'com.android.apex.compressed.v1_original.apex'
+-    original_apex_filepath = os.path.join(
+-        test_utils.get_current_dir(), original_apex_name)
+-    uncompressed_apex_size = os.path.getsize(original_apex_filepath)
+-    self.assertEqual(apex_infos[0].decompressed_size, uncompressed_apex_size)
++    # The CAPEX fixture embeds the original APEX as a compressed ZIP member.
++    path = os.path.join(test_utils.get_current_dir(),
++                        'com.android.apex.compressed.v1.capex')
++    with zipfile.ZipFile(path) as capex:
++      entry = capex.getinfo('original_apex')
++      self.assertGreater(entry.file_size, 0)
++      self.assertEqual(entry.file_size, apex_infos[0].decompressed_size)
+ 
+   @staticmethod
+   def construct_tf_with_apex_info(infos):
+@@ -488,7 +495,8 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetTargetFilesZipForSecondaryImages(self):
+     input_file = construct_target_files(secondary=True)
+-    target_file = GetTargetFilesZipForSecondaryImages(input_file)
++    target_file = GetTargetFilesZipForSecondaryImages(
++        common.UnzipTemp(input_file))
+ 
+     with zipfile.ZipFile(target_file) as verify_zip:
+       namelist = verify_zip.namelist()
+@@ -511,7 +519,7 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+   def test_GetTargetFilesZipForSecondaryImages_skipPostinstall(self):
+     input_file = construct_target_files(secondary=True)
+     target_file = GetTargetFilesZipForSecondaryImages(
+-        input_file, skip_postinstall=True)
++        common.UnzipTemp(input_file), skip_postinstall=True)
+ 
+     with zipfile.ZipFile(target_file) as verify_zip:
+       namelist = verify_zip.namelist()
+@@ -531,7 +539,8 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+     input_file = construct_target_files(secondary=True)
+     common.ZipDelete(input_file, 'RADIO/bootloader.img')
+     common.ZipDelete(input_file, 'RADIO/modem.img')
+-    target_file = GetTargetFilesZipForSecondaryImages(input_file)
++    target_file = GetTargetFilesZipForSecondaryImages(
++        common.UnzipTemp(input_file))
+ 
+     with zipfile.ZipFile(target_file) as verify_zip:
+       namelist = verify_zip.namelist()
+@@ -568,7 +577,8 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+       common.ZipWriteStr(append_zip, 'META/dynamic_partitions_info.txt',
+                          dynamic_partitions_info)
+ 
+-    target_file = GetTargetFilesZipForSecondaryImages(input_file)
++    target_file = GetTargetFilesZipForSecondaryImages(
++        common.UnzipTemp(input_file))
+ 
+     with zipfile.ZipFile(target_file) as verify_zip:
+       namelist = verify_zip.namelist()
+@@ -601,10 +611,10 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+     with zipfile.ZipFile(input_file, 'a', allowZip64=True) as append_zip:
+       common.ZipWriteStr(append_zip, 'IMAGES/system.map', 'fake map')
+ 
+-    target_file = GetTargetFilesZipForPartialUpdates(input_file, ['system'])
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      namelist = verify_zip.namelist()
+-      ab_partitions = verify_zip.read('META/ab_partitions.txt').decode()
++    target_file = GetTargetFilesZipForPartialUpdates(
++        common.UnzipTemp(input_file), ['system'])
++    namelist = staged_names(target_file)
++    ab_partitions = common.ReadFromInputFile(target_file, AB_PARTITIONS)
+ 
+     self.assertIn('META/ab_partitions.txt', namelist)
+     self.assertIn('META/update_engine_config.txt', namelist)
+@@ -622,7 +632,7 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+   def test_GetTargetFilesZipForPartialUpdates_unrecognizedPartition(self):
+     input_file = construct_target_files()
+     self.assertRaises(ValueError, GetTargetFilesZipForPartialUpdates,
+-                      input_file, ['product'])
++                      common.UnzipTemp(input_file), ['product'])
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetTargetFilesZipForPartialUpdates_dynamicPartitions(self):
+@@ -646,14 +656,13 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+       common.ZipWriteStr(append_zip, 'META/dynamic_partitions_info.txt',
+                          dynamic_partitions_info)
+ 
+-    target_file = GetTargetFilesZipForPartialUpdates(input_file,
+-                                                     ['boot', 'system'])
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      namelist = verify_zip.namelist()
+-      ab_partitions = verify_zip.read('META/ab_partitions.txt').decode()
+-      updated_misc_info = verify_zip.read('META/misc_info.txt').decode()
+-      updated_dynamic_partitions_info = verify_zip.read(
+-          'META/dynamic_partitions_info.txt').decode()
++    target_file = GetTargetFilesZipForPartialUpdates(
++        common.UnzipTemp(input_file), ['boot', 'system'])
++    namelist = staged_names(target_file)
++    ab_partitions = common.ReadFromInputFile(target_file, AB_PARTITIONS)
++    updated_misc_info = common.ReadFromInputFile(target_file, 'META/misc_info.txt')
++    updated_dynamic_partitions_info = common.ReadFromInputFile(
++        target_file, 'META/dynamic_partitions_info.txt')
+ 
+     self.assertIn('META/ab_partitions.txt', namelist)
+     self.assertIn('IMAGES/boot.img', namelist)
+@@ -678,17 +687,17 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetTargetFilesZipWithoutPostinstallConfig(self):
+     input_file = construct_target_files()
+-    target_file = GetTargetFilesZipWithoutPostinstallConfig(input_file)
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      self.assertNotIn(POSTINSTALL_CONFIG, verify_zip.namelist())
++    target_file = GetTargetFilesZipWithoutPostinstallConfig(
++        common.UnzipTemp(input_file))
++    self.assertFalse(common.DoesInputFileContain(target_file, POSTINSTALL_CONFIG))
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetTargetFilesZipWithoutPostinstallConfig_missingEntry(self):
+     input_file = construct_target_files()
+     common.ZipDelete(input_file, POSTINSTALL_CONFIG)
+-    target_file = GetTargetFilesZipWithoutPostinstallConfig(input_file)
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      self.assertNotIn(POSTINSTALL_CONFIG, verify_zip.namelist())
++    target_file = GetTargetFilesZipWithoutPostinstallConfig(
++        common.UnzipTemp(input_file))
++    self.assertFalse(common.DoesInputFileContain(target_file, POSTINSTALL_CONFIG))
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+   def test_GetTargetFilesZipForCustomImagesUpdates_oemDefaultImage(self):
+@@ -698,12 +707,11 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+       common.ZipWriteStr(append_zip, 'IMAGES/oem_test.img', 'oem_test')
+ 
+     target_file = GetTargetFilesZipForCustomImagesUpdates(
+-        input_file, {'oem': 'oem.img'})
++        common.UnzipTemp(input_file), {'oem': 'oem.img'})
+ 
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      namelist = verify_zip.namelist()
+-      ab_partitions = verify_zip.read('META/ab_partitions.txt').decode()
+-      oem_image = verify_zip.read('IMAGES/oem.img').decode()
++    namelist = staged_names(target_file)
++    ab_partitions = common.ReadFromInputFile(target_file, AB_PARTITIONS)
++    oem_image = common.ReadFromInputFile(target_file, 'IMAGES/oem.img')
+ 
+     self.assertIn('META/ab_partitions.txt', namelist)
+     self.assertEqual('boot\nsystem\nvendor\nbootloader\nmodem', ab_partitions)
+@@ -718,12 +726,11 @@ class OtaFromTargetFilesTest(test_utils.ReleaseToolsTestCase):
+       common.ZipWriteStr(append_zip, 'IMAGES/oem_test.img', 'oem_test')
+ 
+     target_file = GetTargetFilesZipForCustomImagesUpdates(
+-        input_file, {'oem': 'oem_test.img'})
++        common.UnzipTemp(input_file), {'oem': 'oem_test.img'})
+ 
+-    with zipfile.ZipFile(target_file) as verify_zip:
+-      namelist = verify_zip.namelist()
+-      ab_partitions = verify_zip.read('META/ab_partitions.txt').decode()
+-      oem_image = verify_zip.read('IMAGES/oem.img').decode()
++    namelist = staged_names(target_file)
++    ab_partitions = common.ReadFromInputFile(target_file, AB_PARTITIONS)
++    oem_image = common.ReadFromInputFile(target_file, 'IMAGES/oem.img')
+ 
+     self.assertIn('META/ab_partitions.txt', namelist)
+     self.assertEqual('boot\nsystem\nvendor\nbootloader\nmodem', ab_partitions)
+@@ -1228,7 +1235,8 @@ class PayloadSignerTest(test_utils.ReleaseToolsTestCase):
+     common.OPTIONS.key_passwords = {
+         common.OPTIONS.package_key: 'foo',
+     }
+-    payload_signer = PayloadSigner()
++    payload_signer = PayloadSigner(
++        pw=common.OPTIONS.key_passwords[common.OPTIONS.package_key])
+     self.assertEqual('openssl', payload_signer.signer)
+ 
+   def test_init_withExternalSigner(self):
+@@ -1281,6 +1289,8 @@ class PayloadSignerTest(test_utils.ReleaseToolsTestCase):
+     """Uses testdata/payload_signer.sh as the external payload signer."""
+     external_signer = os.path.join(
+         self.testdata_dir, 'payload_signer.sh')
++    # Test data can be shared across tests or installed read-only.
++    external_signer = shutil.copyfile(external_signer, common.MakeTempFile())
+     os.chmod(external_signer, 0o700)
+     common.OPTIONS.payload_signer_args = [
+         os.path.join(self.testdata_dir, 'testkey.pk8')]
+@@ -1337,10 +1347,8 @@ class PayloadTest(test_utils.ReleaseToolsTestCase):
+     target_file = construct_target_files()
+     source_file = construct_target_files()
+     payload = PayloadGenerator()
+-    # This should work the same as calling payload.Generate(target_file,
+-    # source_file).
+-    payload.Generate(
+-        target_file, additional_args=["--source_image", source_file])
++    payload.Generate(target_file, source_file,
++                     additional_args=["--chunk_size=4096"])
+     self.assertTrue(os.path.exists(payload.payload_file))
+ 
+   @test_utils.SkipIfExternalToolsUnavailable()
+diff --git a/tools/releasetools/test_sign_target_files_apks.py b/tools/releasetools/test_sign_target_files_apks.py
+index c8dfcf7ebbea65cfe8029fea0dd3c37a0c435044..5d00206f5e1b3bf30f78147565b81e7a73767572 100644
+--- a/tools/releasetools/test_sign_target_files_apks.py
++++ b/tools/releasetools/test_sign_target_files_apks.py
+@@ -17,16 +17,182 @@
+ import base64
+ import io
+ import os.path
++import tempfile
++import unittest
++from unittest import mock
+ import zipfile
+ 
+ import common
+ import test_utils
+ from sign_target_files_apks import (
+-    CheckApkAndApexKeysAvailable, EditTags, GetApkFileInfo, ParseAvbInfo,
+-    ReadApexKeysInfo, ReplaceCerts, RewriteAvbProps, RewriteProps,
++    CheckApkAndApexKeysAvailable, EditTags, GetApkFileInfo,
++    ProcessTargetFileEntries, ReadApexKeysInfo, ReplaceCerts, RewriteAvbProps,
++    RewriteProps,
+     WriteOtacerts)
+ 
+ 
++class ApkSidecarTest(unittest.TestCase):
++
++  def process(self, order, key="release", skip=False, emit=True):
++    with tempfile.TemporaryDirectory() as directory, mock.patch.object(
++        common.OPTIONS, "skip_apks_with_path_prefix", ["SYSTEM/"] if skip else []):
++      stream = io.BytesIO()
++      with zipfile.ZipFile(stream, "w") as archive:
++        for filename in order:
++          entry = zipfile.ZipInfo("SYSTEM/" + filename)
++          entry.external_attr = 0o100644 << 16
++          archive.writestr(entry, b"unsigned" if filename.endswith(".apk") else b"old")
++
++      def sign(data, *args, v4_signature_file=None):
++        self.assertEqual(b"unsigned", data)
++        if v4_signature_file:
++          with open(v4_signature_file, "wb") as out:
++            if emit:
++              out.write(b"new")
++        return b"signed"
++
++      with zipfile.ZipFile(stream) as archive, mock.patch(
++          "sign_target_files_apks.SignApk", side_effect=sign) as signer:
++        for entry in archive.infolist():
++          ProcessTargetFileEntries(archive, directory, entry, {}, {"A.apk": key},
++                                   {}, {key: None}, 37, {}, None, 10)
++        result = {}
++        for filename in order:
++          with open(os.path.join(directory, "SYSTEM", filename), "rb") as f:
++            result[filename] = f.read()
++        return result, signer.call_count
++
++  def test_signed_both_orders(self):
++    files = ["A.apk", "A.apk.idsig"]
++    for order in (files, files[::-1]):
++      self.assertEqual(({"A.apk": b"signed", "A.apk.idsig": b"new"}, 1),
++                       self.process(order))
++
++  def test_existing_single_apk(self):
++    self.assertEqual(({"A.apk": b"signed"}, 1), self.process(["A.apk"]))
++
++  def test_presigned_and_skipped(self):
++    files = ["A.apk.idsig", "A.apk"]
++    expected = ({"A.apk": b"unsigned", "A.apk.idsig": b"old"}, 0)
++    self.assertEqual(expected, self.process(files, key="PRESIGNED"))
++    self.assertEqual(expected, self.process(files, skip=True))
++
++  def test_orphan_is_an_error(self):
++    with self.assertRaises(common.ExternalError):
++      self.process(["A.apk.idsig"])
++
++  def test_missing_signature_is_an_error(self):
++    with self.assertRaises(common.ExternalError):
++      self.process(["A.apk", "A.apk.idsig"], emit=False)
++
++  def test_v4_command(self):
++    with mock.patch.object(common, "Run") as run:
++      run.return_value.communicate.return_value = (b"", b"")
++      run.return_value.returncode = 0
++      common.SignFile("input", "out.apk", "example", None, min_api_level=37,
++                      v4_signature_file="out.apk.idsig")
++      command = run.call_args[0][0]
++      self.assertEqual(1, command.count("--enable-v4"))
++      self.assertEqual(["input", "out.apk", "out.apk.idsig"], command[-3:])
++      with self.assertRaises(ValueError):
++        common.SignFile("input", "out", "example", None, whole_file=True,
++                        v4_signature_file="out.apk.idsig")
++
++
++class FsverityManifestTest(unittest.TestCase):
++  apk = "SYSTEM/etc/security/fsverity/BuildManifest.apk"
++  resource = "SYSTEM/framework/a.apk"
++  alias = "SYSTEM/framework/sub/b.apk"
++  asset = "assets/build_manifest.pb"
++
++  def setUp(self):
++    from fsverity_digests_pb2 import FSVerityDigests
++    self.digests = FSVerityDigests()
++    for rel in ["system/framework/a.apk", "system/framework/sub/b.apk"]:
++      record = self.digests.digests[rel]
++      record.hash_alg = "sha256"
++      record.digest = b"o" * 32
++    self.temp = tempfile.TemporaryDirectory()
++    self.addCleanup(self.temp.cleanup)
++    self.root = self.temp.name
++    os.makedirs(os.path.join(self.root, "SYSTEM/framework/sub"))
++    self.path = os.path.join(self.root, self.resource)
++    self.meta = self.path + ".fsv_meta"
++    self.head = b"\x01\0\0\0\x01\x01\x0c" + bytes(261)
++    with open(self.path, "wb") as f:
++      f.write(b"final APK")
++    with open(self.meta, "wb") as f:
++      f.write(self.head + b"old")
++    os.symlink("../a.apk", os.path.join(self.root, self.alias))
++    os.symlink("../a.apk.fsv_meta", os.path.join(self.root, self.alias + ".fsv_meta"))
++
++  def regenerate(self, allow=True, changed=True):
++    from sign_target_files_apks import RegenerateFsverityManifest
++    package = io.BytesIO()
++    with zipfile.ZipFile(package, "w") as apk:
++      apk.writestr("resources.arsc", b"resources")
++      apk.writestr("AndroidManifest.xml", b"xml")
++      apk.writestr(self.asset, self.digests.SerializeToString(deterministic=True))
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as z:
++      z.writestr(self.apk, package.getvalue())
++      z.writestr(self.resource + ".fsv_meta", b"old")
++      z.writestr(self.alias + ".fsv_meta", b"../a.apk.fsv_meta")
++
++    def generate(src, output):
++      self.assertEqual(self.path, src)
++      with open(output, "wb") as f:
++        f.write(self.head + (b"new" if changed else b"old"))
++
++    with zipfile.ZipFile(buf) as z, mock.patch(
++        "fsverity_metadata_generator.FSVerityMetadataGenerator") as generator:
++      generator.return_value.generate.side_effect = generate
++      generator.return_value.digest.return_value = (b"n" if changed else b"o") * 32
++      updated = RegenerateFsverityManifest(z, self.root, self.apk, allow)
++    if not changed:
++      self.assertEqual(package.getvalue(), updated)
++    return updated
++
++  def test_updates_digest_alias_and_metadata(self):
++    data = self.regenerate()
++    with zipfile.ZipFile(io.BytesIO(data)) as apk:
++      self.assertEqual(b"xml", apk.read("AndroidManifest.xml"))
++      self.assertEqual(b"resources", apk.read("resources.arsc"))
++      self.digests.ParseFromString(apk.read(self.asset))
++    self.assertEqual([b"n" * 32] * 2, [d.digest for d in self.digests.digests.values()])
++    with open(self.meta, "rb") as f:
++      self.assertEqual(self.head + b"new", f.read())
++    self.assertTrue(os.path.islink(os.path.join(self.root, self.alias + ".fsv_meta")))
++
++  def test_skipped_unchanged(self):
++    self.regenerate(allow=False, changed=False)
++
++  def test_skipped_changed(self):
++    with self.assertRaisesRegex(common.ExternalError, "skipped manifest"):
++      self.regenerate(allow=False)
++    with open(self.meta, "rb") as f:
++      self.assertEqual(self.head + b"old", f.read())
++
++  def test_missing_coverage(self):
++    del self.digests.digests["system/framework/a.apk"]
++    with self.assertRaisesRegex(common.ExternalError, "coverage"):
++      self.regenerate()
++
++  def test_never_replace_embedded_signatures(self):
++    with open(self.meta, "r+b") as f:
++      f.seek(260)
++      f.write(b"\x01")
++    with self.assertRaisesRegex(common.ExternalError, "Unsupported"):
++      self.regenerate()
++
++  def test_mismatched_link(self):
++    link = os.path.join(self.root, self.alias + ".fsv_meta")
++    os.unlink(link)
++    os.symlink("../other.apk.fsv_meta", link)
++    with self.assertRaisesRegex(common.ExternalError, "Unpaired"):
++      self.regenerate()
++
++
+ class SignTargetFilesApksTest(test_utils.ReleaseToolsTestCase):
+ 
+   MAC_PERMISSIONS_XML = """<?xml version="1.0" encoding="iso-8859-1"?>
+@@ -231,14 +397,14 @@ name="apex.apexd_test_different_app.apex" public_key="system/apex/apexd/apexd_te
+         os.path.join(self.testdata_dir, 'testkey.x509.pem'),
+     ]
+     entry_name = 'SYSTEM/etc/security/otacerts.zip'
+-    output_file = common.MakeTempFile(suffix='.zip')
+-    with zipfile.ZipFile(output_file, 'w', allowZip64=True) as output_zip:
+-      WriteOtacerts(output_zip, entry_name, certs)
+-    with zipfile.ZipFile(output_file) as input_zip:
+-      self.assertIn(entry_name, input_zip.namelist())
+-      otacerts_file = io.BytesIO(input_zip.read(entry_name))
+-      with zipfile.ZipFile(otacerts_file) as otacerts_zip:
+-        self.assertEqual(3, len(otacerts_zip.namelist()))
++    output_dir = common.MakeTempDir()
++    WriteOtacerts(output_dir, entry_name, certs)
++    with zipfile.ZipFile(os.path.join(output_dir, entry_name)) as otacerts_zip:
++      self.assertEqual(['otacert%d.x509.pem' % i for i in range(len(certs))],
++                       otacerts_zip.namelist())
++      for name, cert in zip(otacerts_zip.namelist(), certs):
++        with open(cert, 'rb') as original:
++          self.assertEqual(otacerts_zip.read(name), original.read())
+ 
+   def test_CheckApkAndApexKeysAvailable(self):
+     input_file = common.MakeTempFile(suffix='.zip')
+diff --git a/tools/releasetools/test_stage_target_partition.py b/tools/releasetools/test_stage_target_partition.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..38808f7b75626043ea2bc548920796d1d0c89a78
+--- /dev/null
++++ b/tools/releasetools/test_stage_target_partition.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++import os
++from pathlib import Path
++import tempfile
++import unittest
++
++from stage_target_partition import copy_partition
++
++
++class StageTests(unittest.TestCase):
++    def setUp(self):
++        work = tempfile.TemporaryDirectory()
++        self.addCleanup(work.cleanup)
++        self.root = Path(work.name)
++        self.src = self.root / "system"
++        self.dst = self.root / "SYSTEM"
++        self.files = self.root / "file_list.txt"
++        self.src.mkdir()
++        (self.src / "apex").mkdir()
++        (self.src / "apex/app.apex").write_text("real")
++        (self.src / "priv-app").mkdir()
++        (self.src / "priv-app/stale.apk").write_text("residue")
++
++    def stage(self, *files):
++        self.files.write_text("".join(f + "\n" for f in files))
++        copy_partition(self.src, self.dst, self.files)
++
++    def test_stale_files_and_empty_mount_points(self):
++        self.stage("apex/app.apex", "priv-app", "apex/app.apex")
++        self.assertEqual((self.dst / "apex/app.apex").read_text(), "real")
++        self.assertEqual(list((self.dst / "priv-app").iterdir()), [])
++        self.assertTrue((self.src / "priv-app/stale.apk").exists())
++
++    def test_link_and_modes(self):
++        os.symlink("/vendor", self.src / "vendor")
++        os.symlink("/path/which/does/not/exist", self.src / "missing")
++        (self.src / "program with space").write_text("ok")
++        (self.src / "program with space").chmod(0o755)
++        self.stage("vendor", "missing", "program with space")
++        self.assertEqual(os.readlink(self.dst / "vendor"), "/vendor")
++        self.assertTrue((self.dst / "missing").is_symlink())
++        self.assertEqual((self.dst / "program with space").stat().st_mode & 0o777, 0o755)
++        (self.dst / "program with space").write_text("new")
++        self.assertEqual((self.src / "program with space").read_text(), "ok")
++
++    def test_invalid_source_is_fatal(self):
++        os.symlink("apex", self.src / "alias")
++        for path in ("", "/", "/etc/passwd", "../system", "alias/app.apex",
++                     "./apex", "apex/../priv-app", "apex//app.apex", "absent"):
++            with self.subTest(path=path), self.assertRaises(ValueError):
++                self.stage("apex/app.apex", path)
++            self.assertFalse(self.dst.exists())
++
++    def test_preexisting_destination_is_not_merged(self):
++        self.dst.mkdir()
++        with self.assertRaises(FileExistsError):
++            self.stage("apex/app.apex")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/releasetools/test_staged_images.py b/tools/releasetools/test_staged_images.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..08d77f2cc2f87d40f6feddba7809c7177d76bd6f
+--- /dev/null
++++ b/tools/releasetools/test_staged_images.py
+@@ -0,0 +1,185 @@
++"""Check isolated staging and partition selection on extracted A/B targets."""
++
++import contextlib
++import os
++from pathlib import Path
++import zipfile
++
++import common
++import ota_from_target_files as ota
++import ota_utils
++import test_utils
++
++
++class StagedImageTest(test_utils.ReleaseToolsTestCase):
++  """Verify image selection on the extracted tree used by the A/B generator."""
++
++  def setUp(self):
++    self.root = Path(common.MakeTempDir())
++    self.stage = self.root / 'staged'
++    self.work = self.root / 'work'
++    self.work.mkdir()
++    self.selected = ['system', 'bootloader']
++    self.images = ['IMAGES/system.img', 'IMAGES/boot.img',
++                   'RADIO/modem.img', 'RADIO/bootloader.img',
++                   'PREBUILT_IMAGES/vendor.img']
++    for rel in self.images + ['IMAGES/system.map', 'IMAGES/system_other.img']:
++      for folder in (self.stage, self.work):
++        dest = folder / rel
++        dest.parent.mkdir(parents=True, exist_ok=True)
++        dest.write_bytes((folder.name + rel).encode())
++    (self.stage / 'META').mkdir()
++    self.parts = self.stage / 'META/ab_partitions.txt'
++    self.parts.write_text('system\nboot\nvendor\nbootloader\nmodem\n')
++
++  def _filter(self, selection):
++    with contextlib.chdir(self.work):
++      return ota.GetTargetFilesZipForPartialUpdates(str(self.stage), selection)
++
++  @staticmethod
++  def _contents(directory):
++    return {p.relative_to(directory).as_posix(): p.read_bytes()
++            for p in directory.rglob('*') if p.is_file()}
++
++  def test_caller_files_are_untouched(self):
++    before = self._contents(self.work)
++    self._filter(self.selected)
++    self.assertEqual(before, self._contents(self.work))
++
++  def test_only_requested_images_remain(self):
++    self.assertEqual(str(self.stage), self._filter(self.selected))
++    self.assertEqual(self.selected, self.parts.read_text().splitlines())
++    kept = sorted(path for path in self._contents(self.stage)
++                  if path.endswith('.img'))
++    self.assertEqual(['IMAGES/system.img', 'RADIO/bootloader.img'], kept)
++    self.assertTrue((self.stage / 'IMAGES/system.map').is_file())
++
++  def test_staged_file_links_preserve_originals(self):
++    original = self.root / 'original.img'
++    boot = self.stage / 'IMAGES/boot.img'
++    boot.rename(original)
++    boot.symlink_to(original)
++    self._filter(self.selected)
++    self.assertFalse(os.path.lexists(boot))
++    self.assertEqual(b'stagedIMAGES/boot.img', original.read_bytes())
++
++  def test_rejects_linked_image_directory_before_mutation(self):
++    radio = self.stage / 'RADIO'
++    radio.rename(self.root / 'external')
++    radio.symlink_to(self.root / 'external', target_is_directory=True)
++    before = self._contents(self.root)
++    with self.assertRaises(ValueError):
++      self._filter(self.selected)
++    self.assertEqual(before, self._contents(self.root))
++
++  def test_linked_metadata_is_not_written(self):
++    original = self.root / 'original.txt'
++    self.parts.rename(original)
++    self.parts.symlink_to(original)
++    before = self._contents(self.root)
++    with self.assertRaises(ValueError):
++      self._filter(self.selected)
++    self.assertEqual(before, self._contents(self.root))
++
++  def test_missing_requested_image_leaves_all_other_files_in_place(self):
++    (self.stage / 'IMAGES/system.img').unlink()
++    before = self._contents(self.root)
++    with self.assertRaises(common.ExternalError):
++      self._filter(self.selected)
++    self.assertEqual(before, self._contents(self.root))
++
++  def test_ambiguous_partition_list(self):
++    self.parts.write_text('system\nboot\nsystem\n')
++    before = self._contents(self.root)
++    with self.assertRaises(ValueError):
++      self._filter(['system'])
++    self.assertEqual(before, self._contents(self.root))
++
++  def test_invalid_set_leaves_staging_and_working_directories_intact(self):
++    for selection in [['loader'], ['sys'], ['system', 'system'], [], [''],
++                      ['system', 'other']]:
++      with self.subTest(selection=selection):
++        before = self._contents(self.root)
++        with self.assertRaises(ValueError):
++          self._filter(selection)
++        self.assertEqual(before, self._contents(self.root))
++
++  def test_preserves_requested_postinstall_entries_only(self):
++    cfg = self.stage / 'META/postinstall_config.txt'
++    cfg.write_text('RUN_POSTINSTALL_system=true\n'
++                   'RUN_POSTINSTALL_vendor=true\n'
++                   'POSTINSTALL_PATH_vbmeta_system=excluded\n')
++    self._filter(['system'])
++    self.assertEqual(['RUN_POSTINSTALL_system=true'],
++                     cfg.read_text().splitlines())
++
++  def test_removes_unselected_postinstall_config(self):
++    cfg = self.stage / 'META/postinstall_config.txt'
++    cfg.write_text('RUN_POSTINSTALL_vendor=true\n')
++    self._filter(['system'])
++    self.assertFalse(cfg.exists())
++
++  @test_utils.SkipIfExternalToolsUnavailable()
++  def test_image_lookup_uses_same_priority_for_zip_and_directory(self):
++    # The packaged prebuilt can differ from the final signed IMAGES copy.
++    archive = self.root / 'target.zip'
++    with zipfile.ZipFile(archive, 'w') as zipped:
++      for path, data in self._contents(self.stage).items():
++        zipped.writestr(path, data.ljust(4096, b'\x00'))
++      zipped.writestr('PREBUILT_IMAGES/system.img', b'P' * 4096)
++    extracted = ota.ExtractOrCopyTargetFiles(str(archive))
++    (self.stage / 'PREBUILT_IMAGES/system.img').write_bytes(b'P' * 4096)
++    copied = ota.ExtractOrCopyTargetFiles(str(self.stage))
++    for stage in (extracted, copied):
++      with self.subTest(stage=stage):
++        for part, parent in (('system', 'IMAGES'), ('vendor', 'PREBUILT_IMAGES'),
++                             ('modem', 'RADIO')):
++          image = ota_utils.LocatePartitionPath(stage, part, False)
++          self.assertEqual(os.path.join(stage, parent, part + '.img'), image)
++          self.assertTrue(Path(image).read_bytes().startswith(b'staged'))
++
++  def test_secondary_handles_prebuilt_partition(self):
++    radio = self.stage / 'RADIO/bootloader.img'
++    radio.rename(self.stage / 'PREBUILT_IMAGES/bootloader.img')
++    package = ota.GetTargetFilesZipForSecondaryImages(str(self.stage))
++    with zipfile.ZipFile(package) as z:
++      self.assertEqual(b'stagedRADIO/bootloader.img',
++                       z.read('PREBUILT_IMAGES/bootloader.img'))
++      self.assertNotIn('PREBUILT_IMAGES/vendor.img', z.namelist())
++
++  def test_secondary_preserves_leading_directory_characters(self):
++    # Directory names can contain the same letters as IMAGES and META.
++    stage = self.root / 'IMAGES_META_RADIO'
++    self.stage.rename(stage)
++    with contextlib.chdir(self.work):
++      package = ota.GetTargetFilesZipForSecondaryImages(str(stage))
++    with zipfile.ZipFile(package) as z:
++      self.assertEqual(b'stagedIMAGES/system_other.img',
++                       z.read('IMAGES/system.img'))
++      self.assertEqual(b'system\nbootloader', z.read('META/ab_partitions.txt'))
++      self.assertEqual(b'stagedRADIO/bootloader.img',
++                       z.read('RADIO/bootloader.img'))
++      self.assertNotIn('IMAGES/system_other.img', z.namelist())
++
++
++class PartialPartitionSelectionTest(test_utils.ReleaseToolsTestCase):
++  key = 'partial_ota_update_partitions_list'
++
++  def test_full_source_not_supplied(self):
++    self.assertEqual(['boot', 'system'], ota.GetPartialUpdatePartitions(
++        {self.key: 'system boot'}))
++
++  def test_incremental_uses_common_partitions(self):
++    self.assertEqual(['boot', 'system'], ota.GetPartialUpdatePartitions(
++        {self.key: 'boot system vendor'}, {self.key: 'system product boot'}))
++
++  def test_no_fallback_to_complete_update(self):
++    with self.assertRaises(ValueError):
++      ota.GetPartialUpdatePartitions({self.key: 'system'}, {self.key: 'vendor'})
++
++  def test_missing_list(self):
++    for target, source in [({}, None), ({self.key: ' '}, None),
++                           ({self.key: 'system'}, {})]:
++      with self.subTest(target=target, source=source):
++        with self.assertRaises(ValueError):
++          ota.GetPartialUpdatePartitions(target, source)

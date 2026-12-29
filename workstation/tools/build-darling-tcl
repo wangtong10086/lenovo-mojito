@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Cross-compile upstream Tcl into an ARM64 Mach-O framework. Build from a
+# verified git archive, never a modified checkout or a user's prefix.
+set -euo pipefail
+export LC_ALL=C
+rev=0bac793f7e9b27b48fe873d84693618f37228bd5
+digest=e78c11b9238d3045f80c7f8af6959623c0ff4e9fc0dedcf18e3b30a70073d80a
+if [[ ${1:-} != --inside ]]; then
+    [[ $# == 2 ]] || { echo "usage: $0 TCL_GIT_CHECKOUT NEW_FRAMEWORK_DIR" >&2; exit 2; }
+    work=$(realpath "${MOJITO_DARLING_WORK:-$(dirname "$0")/../../out/mojito-darling}")
+    image=${MOJITO_DARLING_IMAGE:-mojito-darling-builder:trixie-amd64}
+    test -e "$work/build-arm64/build.ninja"
+    dest="$(realpath -e "$(dirname "$2")")/$(basename "$2")"
+    [[ $(basename "$dest") == Tcl.framework && ! -e $dest && ! -L $dest ]] ||
+        { echo "expected a new Tcl.framework directory" >&2; exit 2; }
+    tmp=$(mktemp -d "$(dirname "$dest")/.tcl-build.XXXXXXXX")
+    cleanup() {
+        [[ $(dirname "$tmp") == "$(dirname "$dest")" && ${tmp##*/} == .tcl-build.???????? &&
+            ! -L $tmp && -d $tmp ]] && rm -rf -- "$tmp"
+    }
+    trap cleanup EXIT
+    git -C "$1" archive --format=tar "$rev" > "$tmp/source.tar"
+    echo "$digest  $tmp/source.tar" | sha256sum -c -
+    mkdir "$tmp/tcl8.6.19"
+    tar -xf "$tmp/source.tar" -C "$tmp/tcl8.6.19"
+    docker run --rm --platform linux/amd64 --network=none --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp -v "$work:/work:ro" -v "$tmp:/tcl-work" \
+        -v "$(realpath "$0"):/build-tcl:ro" -w /work "$image" bash /build-tcl --inside
+    mv -Tn "$tmp/Tcl.framework" "$dest"
+    test ! -e "$tmp/Tcl.framework"
+    exit 0
+fi
+
+tcw=/tcl-work
+tc=$tcw/tcl8.6.19
+mkdir "$tcw/build"
+ninja -C /work/build-arm64 -t commands -s src/external/cocotron/AppKit/AppKit_arm64 > "$tcw/build/appkit.ld"
+python3 - "$tcw/build/appkit.ld" "$tcw/build" <<'PY'
+import shlex,sys,pathlib
+l=shlex.split(pathlib.Path(sys.argv[1]).read_text())
+d=[x for x in l if x.startswith('-Wl,-dylib_file,')]
+if len(d) < 100: raise SystemExit('incomplete Darling linker map')
+p=pathlib.Path(sys.argv[2])
+(p/'mapped.rsp').write_text('\n'.join(shlex.quote(a) for a in d))
+PY
+cat > "$tcw/build/mach-cc" <<'EOF'
+#!/bin/bash
+set -e
+b=/work/build-arm64
+src=/work/darling
+sdk=Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+args=(-target arm64-apple-darwin20 -mmacosx-version-min=11.0 -nostdinc -isystem "$(clang -print-resource-dir)/include" -D_DARWIN_C_SOURCE -D_LIBC_NO_FEATURE_VERIFICATION -DDARWIN -DDARLING -DTARGET_OS_MAC=1 -DPLATFORM_MacOSX
+    -I$b/src/include -I$src/src/include -I$src/basic-headers -I$src/$sdk/usr/include -I$b/$sdk/usr/include
+    -I$src/framework-include -I$src/framework-private-include -Wno-nullability-completeness -Wno-deprecated-declarations)
+link=(@/tcl-work/build/mapped.rsp -nostdlib -fuse-ld=$b/src/external/cctools-port/cctools/ld64/src/aarch64-apple-darwin20-ld
+    -L$PWD/dlibs -L$b/src/external/zlib $b/src/external/libsystem/libSystem.B.dylib)
+case " $* " in *" -c "*|*" -E "*|*" -S "*|*" --version "*)link=();;esac
+exec clang "${args[@]}" "$@" "${link[@]}"
+EOF
+chmod +x "$tcw/build/mach-cc"
+
+cd /tcl-work/build
+mkdir -p dlibs
+for lib in dl m pthread; do ln -sfn /work/build-arm64/src/external/libsystem/libSystem.B.dylib "dlibs/lib$lib.dylib";done
+ln -sfn /work/build-arm64/src/external/zlib/libz.1.dylib dlibs/libz.dylib
+export CC="$PWD/mach-cc" CFLAGS="-Os -fPIC" tcl_cv_sys_version=Darwin-20.6.0
+../tcl8.6.19/unix/configure --build=x86_64-pc-linux-gnu --host=aarch64-apple-darwin20 \
+     --prefix=/System/Library/Frameworks/Tcl.framework/Versions/8.6 \
+    --enable-threads --enable-shared --disable-corefoundation --disable-dtrace --disable-symbols
+tcf="$tcw/Tcl.framework";v="$tcf/Versions/8.6"
+mkdir -p "$v/Resources"; test ! -e "$v/Tcl"
+dir=/System/Library/Frameworks/Tcl.framework/Versions/8.6
+make -s -j2 libtcl8.6.dylib TCL_LIBRARY="$dir/Resources/Scripts" \
+    TCL_SHLIB_LD_EXTRAS="-Wl,-install_name,$dir/Tcl -Wl,-compatibility_version,8.5.0 -Wl,-current_version,8.6.19"
+cp libtcl8.6.dylib "$v/Tcl"
+/work/build-arm64/src/buildtools/adhoc-sign --identifier=org.tcltk.tcl "$v/Tcl"
+( cd "$tcf"; ln -s 8.6 Versions/Current;ln -s 8.6 Versions/8.5; ln -s Versions/Current/Tcl Tcl;ln -s Versions/Current/Resources Resources )
+cp -a "$tc/library" "$v/Resources/Scripts"
+cp "$tc/license.terms" "$v/Resources/"
+python3 - "$v/Resources/Info.plist" <<'PY'
+import plistlib,sys
+with open(sys.argv[1],'wb') as f:plistlib.dump(dict(CFBundleIdentifier="org.tcltk.tcl",CFBundlePackageType="FMWK",CFBundleName="Tcl",CFBundleExecutable="Tcl",CFBundleVersion="8.6.19",CFBundleShortVersionString="8.6.19"),f)
+PY
+test -s "$v/Resources/Scripts/init.tcl"
+test -s "$v/Resources/license.terms"

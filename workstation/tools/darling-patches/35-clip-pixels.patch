@@ -1,0 +1,126 @@
+diff --git a/AppKit/NSClipView.m b/AppKit/NSClipView.m
+index 64348ac..2618599 100644
+--- a/AppKit/NSClipView.m
++++ b/AppKit/NSClipView.m
+@@ -36,6 +36,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ @interface NSView (NSClipViewInvalidRects)
+ - (BOOL) _hasOnlyPartialInvalidRects;
+ - (void) _clipInvalidRectsToRect: (NSRect) clipRect;
++- (CGAffineTransform) transformToWindow;
+ @end
+
+ @interface CALayer (ClipDisplayContext)
+@@ -87,6 +88,8 @@ static IMP clipDrawRect;
+         NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
+         unsigned flags = [keyed decodeIntForKey: @"NScvFlags"];
+
++        // The archive stores the negative flag, as in the unkeyed layout.
++        NS_EXTRA(NSClipView, self)->_copiesOnScroll = !(flags & 0x02);
+         NS_EXTRA(NSClipView, self)->_drawsBackground = (flags & 0x04) ? YES : NO;
+         _backgroundColor = [[keyed decodeObjectForKey: @"NSBGColor"] retain];
+         _docView = [[keyed decodeObjectForKey: @"NSDocView"] retain];
+@@ -488,6 +491,28 @@ static BOOL hasOverlappingSiblingAbove(NSView *view) {
+     }
+ }
+
++// NSCopyBits moves whole device pixels. Only translate a fully aligned
++// viewport with a unit transform. For diagonal movement the two strips
++// span the entire viewport, so repaint it in one pass.
++static BOOL canTranslatePixels(NSClipView *clip, NSRect visible, CGFloat dx, CGFloat dy) {
++    if (dx != 0 && dy != 0)
++        return NO;
++    CGFloat scale = [[clip window] backingScaleFactor];
++    if (!isfinite(scale) || scale < 1 || scale != floor(scale))
++        return NO;
++    CGAffineTransform t = [clip transformToWindow];
++    if (t.a != 1 || fabs(t.d) != 1 || t.b != 0 || t.c != 0)
++        return NO;
++    CGFloat edges[] = { t.tx, t.ty, NSMinX(visible), NSMinY(visible),
++                        NSMaxX(visible), NSMaxY(visible), dx, dy };
++    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
++        CGFloat pixel = edges[i] * scale;
++        if (!isfinite(pixel) || pixel != floor(pixel))
++            return NO;
++    }
++    return YES;
++}
++
+ - (void) scrollToPoint: (NSPoint) point {
+     point = [self constrainScrollPoint: point];
+     // Not need for more work and a full redislay if we don't really scroll
+@@ -507,7 +532,7 @@ static BOOL hasOverlappingSiblingAbove(NSView *view) {
+             _layer == nil &&
+             !NSIsEmptyRect(overlap) &&
+             canReusePartial &&
+-            dx == floor(dx) && dy == floor(dy) &&
++            canTranslatePixels(self, oldVisible, dx, dy) &&
+             NSEqualSizes(oldBounds.size, _frame.size) &&
+             ([self isOpaque] || ([[self documentView] isOpaque] && NSContainsRect([_docView frame], overlap))) &&
+             !hasOverlappingSiblingAbove(self) &&
+diff --git a/AppKit/NSScrollView.m b/AppKit/NSScrollView.m
+index 0b57ada..1b5084e 100644
+--- a/AppKit/NSScrollView.m
++++ b/AppKit/NSScrollView.m
+@@ -1863,7 +1863,18 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     }
+     motion->position = clamped;
+     if (!NSEqualPoints(start, clamped)) {
+-        [self _motionMoveTo: clamped];
++        // Align only the intermediate wheel image. Keep position and target
++        // exact, including the final easing, trackpad motion and scroll limits.
++        // A slow tail otherwise pauses for several ticks on a single pixel.
++        NSPoint display = clamped;
++        if (motion->mode == 1 && clamped.x == start.x && fabs(clamped.y - motion->target.y) > 2 &&
++            [_clipView copiesOnScroll] && [_clipView layer] == nil && [documentView isOpaque] &&
++            NSEqualSizes([documentView frame].size, bounds.size)) {
++            CGFloat scale = [[self window] backingScaleFactor];
++            if (isfinite(scale) && scale >= 1 && scale == floor(scale))
++                display.y = round(display.y * scale) / scale;
++        }
++        [self _motionMoveTo: display];
+         // Once the actual viewport has moved, use a fast wheel step to
+         // prepare at most one row. Leave the last quarter viewport of
+         // easing free of extra work. The timer, position and target keep
+diff --git a/AppKit/NSTextView.subproj/NSTextView.m b/AppKit/NSTextView.subproj/NSTextView.m
+index ec96a59..e0e583d 100644
+--- a/AppKit/NSTextView.subproj/NSTextView.m
++++ b/AppKit/NSTextView.subproj/NSTextView.m
+@@ -23,6 +23,7 @@
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSAttributedString.h>
+ #import <AppKit/NSClipView.h>
++#import <objc/runtime.h>
+ #import <AppKit/NSColor.h>
+ #import <AppKit/NSControl.h>
+ #import <AppKit/NSController.h>
+@@ -1311,8 +1312,28 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+ }
+
+ - (void) _insertionPointTimerFired: (NSTimer *) timer {
+-    if ([self shouldDrawInsertionPoint])
+-        [self _displayInsertionPointWithState: !NS_EXTRA(NSTextView, self)->_insertionPointOn];
++    if (![self shouldDrawInsertionPoint])
++        return;
++    BOOL on = !NS_EXTRA(NSTextView, self)->_insertionPointOn;
++    // Custom caret drawing can extend beyond the standard one-point rect.
++    SEL draw = @selector(drawInsertionPointInRect:color:turnedOn:);
++    if (class_getMethodImplementation(object_getClass(self), draw) !=
++        class_getMethodImplementation([NSTextView class], draw)) {
++        [self _displayInsertionPointWithState:on];
++        return;
++    }
++    NSRect rect = NS_EXTRA(NSTextView, self)->_insertionPointRect;
++    if (NSIsEmptyRect(rect) || [self isHiddenOrHasHiddenAncestor])
++        return;
++    rect.origin.x = roundf(rect.origin.x);
++    rect.origin.y = roundf(rect.origin.y);
++    rect = NSIntersectionRect(rect, [self visibleRect]);
++    if (NSIsEmptyRect(rect))
++        return;
++    // Normal drawing clips to this rectangle and coalesces a simultaneous
++    // text edit. Locking focus here damages the entire visible text view.
++    NS_EXTRA(NSTextView, self)->_insertionPointOn = on;
++    [self setNeedsDisplayInRect:rect];
+ }
+
+ - (void) updateInsertionPointStateAndRestartTimer: (BOOL) restartFlag {

@@ -1,0 +1,17 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public SELinux types shared between system_ext (mojito_extdisplay) and vendor HALs.
+# Every type declared here MUST also be listed in
+# sepolicy/private/compat/{202404,202504}/*.ignore.cil.
+#
+
+# SM8750P Type-C DisplayPort sysfs (/sys/devices/platform/soc/af54000.qcom,dp_display/*)
+type sysfs_dp_display, fs_type, sysfs_type;
+
+# SM8750P DRM DP connector sysfs (/sys/devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DP-1/*)
+type sysfs_drm_dp, fs_type, sysfs_type;
+
+# Read-only per-device gauges. Excludes KGSL process, fault and control files.
+type sysfs_mojito_gpu_stats, fs_type, sysfs_type;

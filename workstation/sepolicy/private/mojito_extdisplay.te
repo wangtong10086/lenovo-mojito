@@ -1,0 +1,119 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Domain 3: mojito_extdisplay
+# Pure-native External Display & Type-C DP Guard suite:
+#   - /system_ext/bin/mojito-dp-guard           (sysfs + /dev/drm_dp_aux*, ZERO debugfs!)
+#   - /system_ext/bin/mojito-dock-ctl           (dock quirk CLI)
+#   - /system_ext/bin/mojito-extdisplay-daemon  (4-mode controller + mojito_extdisplay_helper)
+#   - /system_ext/bin/mojito-hotkey             (passive evdev Win+P / media key monitor)
+#
+
+# Type `mojito_extdisplay` is declared public in sepolicy/public/mojito_extdisplay.te
+# so sepolicy/vendor/mojito_extdisplay.te can grant scoped vendor_sysfs_* rules.
+typeattribute mojito_extdisplay coredomain;
+type mojito_extdisplay_exec, system_file_type, exec_type, file_type;
+
+init_daemon_domain(mojito_extdisplay)
+binder_use(mojito_extdisplay)
+binder_call(mojito_extdisplay, system_server)
+binder_call(system_server, mojito_extdisplay)
+binder_call(mojito_extdisplay, surfaceflinger)
+binder_call(mojito_extdisplay, audioserver)
+
+allow mojito_extdisplay self:capability { chown fowner setgid setuid };
+allow mojito_extdisplay self:process { execmem getsched setsched };
+allow mojito_extdisplay self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+
+# Shell, toolbox, app_process / ART runtime (for mojito_extdisplay_helper.jar), and own binaries
+userfaultfd_use(mojito_extdisplay)
+allow mojito_extdisplay shell_exec:file rx_file_perms;
+allow mojito_extdisplay toolbox_exec:file rx_file_perms;
+allow mojito_extdisplay zygote_exec:file rx_file_perms;
+allow mojito_extdisplay system_file:file rx_file_perms;
+allow mojito_extdisplay mojito_extdisplay_exec:file rx_file_perms;
+allow mojito_extdisplay apex_info_file:file r_file_perms;
+allow mojito_extdisplay apex_module_data_file:dir search;
+allow mojito_extdisplay apex_art_data_file:dir search;
+allow mojito_extdisplay apex_art_data_file:file r_file_perms;
+allow mojito_extdisplay dalvikcache_data_file:dir r_dir_perms;
+dontaudit mojito_extdisplay vendor_apex_file:dir { search getattr };
+dontaudit mojito_extdisplay vendor_overlay_file:dir r_dir_perms;
+allow mojito_extdisplay tmpfs:file rw_file_perms;
+dontaudit mojito_extdisplay tmpfs:file execute;
+allow system_server mojito_extdisplay:fd use;
+allow system_server mojito_extdisplay:fifo_file { read write getattr };
+allow surfaceflinger mojito_extdisplay:fd use;
+allow surfaceflinger mojito_extdisplay:fifo_file { write getattr };
+dontaudit mojito_extdisplay idmap_exec:file execute;
+dontaudit mojito_extdisplay oemfs:dir search;
+get_prop(mojito_extdisplay, odsign_prop)
+get_prop(mojito_extdisplay, build_attestation_prop)
+get_prop(mojito_extdisplay, persist_wm_debug_prop)
+get_prop(mojito_extdisplay, packagemanager_config_prop)
+get_prop(mojito_extdisplay, qemu_sf_lcd_density_prop)
+
+# Android Binder services used by mojito_extdisplay_helper (DisplayManager, ATM, SurfaceFlinger, Audio)
+allow mojito_extdisplay {
+    activity_service
+    activity_task_service
+    audio_service
+    display_service
+    input_service
+    package_service
+    permission_service
+    power_service
+    settings_service
+    statusbar_service
+    surfaceflinger_service
+    window_service
+}:service_manager find;
+
+# Persistent state, dock quirks, ext_ctrl.sock, and MojitoExtDisplay (system_app) IPC dir
+allow mojito_extdisplay system_data_file:dir search;
+allow mojito_extdisplay mojito_linux_data_file:dir search;
+allow mojito_extdisplay mojito_extdisplay_data_file:dir create_dir_perms;
+allow mojito_extdisplay mojito_extdisplay_data_file:file create_file_perms;
+allow mojito_extdisplay mojito_extdisplay_data_file:sock_file create_file_perms;
+
+# Read Linux foreground indicator from /mnt/linux_ipc/linux_foreground
+allow mojito_extdisplay mojito_linux_ipc_file:dir r_dir_perms;
+allow mojito_extdisplay mojito_linux_ipc_file:file r_file_perms;
+
+# SM8750P Type-C DP sysfs & DRM DP connector sysfs (ZERO debugfs!)
+allow mojito_extdisplay sysfs:dir r_dir_perms;
+allow mojito_extdisplay sysfs:lnk_file r_file_perms;
+allow mojito_extdisplay sysfs_dp_display:dir r_dir_perms;
+allow mojito_extdisplay sysfs_dp_display:file rw_file_perms;
+allow mojito_extdisplay sysfs_drm_dp:dir r_dir_perms;
+allow mojito_extdisplay sysfs_drm_dp:file r_file_perms;
+allow mojito_extdisplay sysfs_drm_dp:lnk_file r_file_perms;
+allow mojito_extdisplay sysfs_drm_dsi_dpms:file r_file_perms;
+allow mojito_extdisplay sysfs_hid_apple:dir r_dir_perms;
+allow mojito_extdisplay sysfs_hid_apple:file rw_file_perms;
+allow mojito_extdisplay sysfs_typec:dir r_dir_perms;
+allow mojito_extdisplay sysfs_typec:file r_file_perms;
+allow mojito_extdisplay sysfs_net:dir r_dir_perms;
+allow mojito_extdisplay sysfs_net:file rw_file_perms;
+allow mojito_extdisplay sysfs_net:lnk_file r_file_perms;
+allow mojito_extdisplay sysfs_usb:dir r_dir_perms;
+allow mojito_extdisplay sysfs_usb:file r_file_perms;
+allow mojito_extdisplay sysfs_usb:lnk_file r_file_perms;
+allow mojito_extdisplay sysfs_usb_pd:dir r_dir_perms;
+allow mojito_extdisplay sysfs_usb_pd:file r_file_perms;
+
+# DRM DP AUX (/dev/drm_dp_aux*) & GPU/DRM device read-only DPCD probe
+allow mojito_extdisplay gpu_device:dir r_dir_perms;
+allow mojito_extdisplay gpu_device:chr_file r_file_perms;
+
+# Evdev monitoring & T88 consumer brightness keycode remap (EVIOCSKEYCODE_V2) for mojito-hotkey
+allow mojito_extdisplay input_device:dir r_dir_perms;
+allow mojito_extdisplay input_device:chr_file rw_file_perms;
+allow mojito_extdisplay uhid_device:chr_file r_file_perms;
+
+# Peer IPC from mojito_sysctrl and system_app (MojitoExtDisplay)
+allow mojito_extdisplay mojito_sysctrl:unix_stream_socket { read write getattr getopt setopt shutdown };
+allow mojito_extdisplay system_app:unix_stream_socket { read write getattr getopt setopt shutdown };
+
+get_prop(mojito_extdisplay, mojito_workstation_prop)

@@ -1,0 +1,48 @@
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -37,6 +37,8 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/mmdebug.h>
+ #include <linux/perf_event.h>
++#include <linux/pid_namespace.h>
++#include <linux/sizes.h>
+ #include <linux/audit.h>
+ #include <linux/khugepaged.h>
+ #include <linux/uprobes.h>
+@@ -1229,6 +1231,7 @@
+ 			struct list_head *uf)
+ {
+ 	unsigned long file_backed_len = 0;
++	unsigned long search_len;
+ 	struct mm_struct *mm = current->mm;
+ 	int pkey = 0;
+
+@@ -1267,9 +1270,25 @@
+ 	if (mm->map_count > sysctl_max_map_count)
+ 		return -ENOMEM;
+
+-	/* Obtain the address to map to. we verify (or select) it and ensure
+-	 * that it represents a valid section of the address space.
++	/*
++	 * Desktop V8 reserves a power-of-two arena with 4 GiB alignment
++	 * padding. On 39-bit systems it can only partially reserve its
++	 * sandbox. Later shared ArrayBuffers must map ABOVE that arena.
++	 *
++	 * For these native, movable reservations in child PID namespaces,
++	 * search for additional headroom. An exact fit would strand shared
++	 * mappings below the arena, so propagate ENOMEM to let V8 retry at
++	 * half size. Keep its 8 GiB minimum on the normal allocation path.
++	 * The extra space is neither mapped nor charged.
+ 	 */
+-	addr = get_unmapped_area(file, addr, len, pgoff, flags);
++	search_len = len;
++	if (IS_ENABLED(CONFIG_ARM64_VA_BITS_39) && len >= SZ_16G &&
++	    len <= TASK_SIZE - SZ_16G && !file && prot == PROT_NONE &&
++	    flags == (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE) &&
++	    IS_ALIGNED(addr, SZ_4G) && is_power_of_2(len - SZ_4G + PAGE_SIZE) &&
++	    !is_compat_task() && !task_is_in_init_pid_ns(current))
++		search_len += SZ_16G;
++
++	addr = get_unmapped_area(file, addr, search_len, pgoff, flags);
+ 	if (IS_ERR_VALUE(addr))
+ 		return addr;

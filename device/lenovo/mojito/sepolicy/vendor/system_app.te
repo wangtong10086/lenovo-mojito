@@ -1,0 +1,12 @@
+# Bypass charging QS tile (LenovoParts) needs dir search on battery power_supply
+allow system_app vendor_sysfs_battery_supply:dir search;
+
+# Pogo keyboard dock status & UART MCU control (keyboard_status, kb_connect_status) in LenovoParts
+allow system_app vendor_sysfs_kb:dir r_dir_perms;
+allow system_app vendor_sysfs_kb:file rw_file_perms;
+
+# Lenovo Pogo Keyboard AIDL HAL (IKeyboard/default — UART RGB backlight control on /dev/ttyHS1)
+hal_client_domain(system_app, hal_lenovokeyboard)
+
+# Novatek NT36536E stylus & touch procfs (/proc/pen_type, /proc/pen_wakeup_mode, /proc/HighReportRate)
+allow system_app vendor_proc_tp:file rw_file_perms;

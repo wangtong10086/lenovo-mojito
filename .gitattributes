@@ -1,0 +1,12 @@
+# Preserve patch bytes and Linux scripts on every host, including Windows.
+* text=auto eol=lf
+*.patch text eol=lf -whitespace
+*.xml text eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.pub text eol=lf
+LICENSES/** -whitespace
+extract/build/** linguist-generated
+extract/inputs.json linguist-generated
+workstation/locks/** linguist-generated

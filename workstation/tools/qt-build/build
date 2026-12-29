@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the unmodified Debian reference first. Change Flickable and the
+# threaded render loop, then compare both ELF interfaces with Debian's.
+set -euo pipefail
+if [[ $# != 3 ]]; then
+    echo "Usage: $0 QT_DSC_DIR STOCK_LIBQT6QUICK NEW_EXT4_DIR" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+archives=$(realpath -e "$1")
+stock=$(realpath -e "$2")
+out=$(realpath -m "$3")
+jobs=${JOBS:-10}
+builder=${QT_BUILDER:-mojito-qt-builder:q28}
+[[ -d $archives && -f $stock && ! -e $out && ! -L $3 && $out != *[[:space:]:,]* ]]
+[[ $(stat -f -c %T "$(dirname "$out")") == ext2/ext3 ]]
+[[ $jobs =~ ^[1-9][0-9]?$ ]]
+mkdir "$out"
+cd "$out"
+mkdir stock ref patched
+install -m 0755 "$stock" stock/libQt6Quick.so.6
+echo '90f9614419ac7ec2890ba49d5d539b6941fdc73da0b652aa2f6b8f509f93e4a1  stock/libQt6Quick.so.6' | sha256sum -c -
+while read -r sha file; do
+    [[ $sha =~ ^[0-9a-f]{64}$ && $file == qt6-declarative_6.8.2+dfsg* && $file != */* ]]
+    cp "$archives/$file" .
+done < "$here/qt6-declarative.sha256"
+cp "$here"/{qt6-declarative.sha256,pixel-scroll.patch} .
+sha256sum --strict -c qt6-declarative.sha256
+image=$(docker image inspect --format '{{.Id}}' "$builder")
+echo "$image" > build-image
+docker run --network=none --rm --user "$(id -u):$(id -g)" -i \
+    -e HOME=/tmp -e JOBS="$jobs" -e LC_ALL=C.UTF-8 \
+    -v "$out:/work" -w /work "$image" bash -s <<'CONTAINER'
+set -euo pipefail
+# Check the archive signature, the exact uncompressed index and all
+# three files in its signed entry, independently of the local lock.
+lists=/var/lib/apt/lists/deb.debian.org_debian_dists_trixie
+sqv --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+    --output=/tmp/release --message "${lists}_InRelease" > archive-signers
+/usr/lib/apt/apt-helper cat-file "${lists}_main_source_Sources.lz4" > /tmp/Sources
+awk 'length($1)==64 && $3=="main/source/Sources" {print $1 "  /tmp/Sources"}' /tmp/release |
+    sha256sum -c --strict -
+python3 - <<'PY'
+import hashlib, pathlib
+index = pathlib.Path("/tmp/Sources").read_bytes()
+hits = [r for r in index.split(b"\n\n") if r.startswith(b"Package: qt6-declarative\n")
+        and b"\nVersion: 6.8.2+dfsg-7\n" in r]
+if len(hits) != 1:
+    raise SystemExit("Expected one Debian qt6-declarative 6.8.2+dfsg-7 source record")
+record = hits[0].decode()
+pathlib.Path("signed-record").write_text(record + "\n")
+rows = record.split("\nChecksums-Sha256:\n ",1)[1].splitlines()
+actual = {}
+for n, row in enumerate(rows):
+    if n and not row.startswith(" "):
+        break
+    digest, size, filename = row.split()
+    actual[filename] = (digest, int(size))
+expected = {}
+for line in pathlib.Path("qt6-declarative.sha256").read_text().splitlines():
+    digest, filename = line.split()
+    data = pathlib.Path(filename).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SystemExit("Changed archive file")
+    expected[filename] = (digest, len(data))
+if actual != expected or len(actual) != 3:
+    raise SystemExit("Signed Debian record does not match source archives")
+PY
+cp /usr/local/share/qt-quick-build.tsv .
+dpkg-source --require-strong-checksums -x qt6-declarative_6.8.2+dfsg-7.dsc qsrc
+# New shader resources otherwise contribute their build times to .rodata
+# and change the ELF build ID for two identical source trees.
+SOURCE_DATE_EPOCH=$(dpkg-parsechangelog -lqsrc/debian/changelog -S Timestamp)
+[[ $SOURCE_DATE_EPOCH =~ ^[1-9][0-9]+$ ]]
+export SOURCE_DATE_EPOCH
+printf '%s\n' "$SOURCE_DATE_EPOCH" > source-date-epoch
+export DEB_HOST_ARCH=arm64 PKG_CONFIG=aarch64-linux-gnu-pkg-config
+export PATH=/usr/lib/qt6/bin:$PATH
+cmake -S /work/qsrc -B /work/qrel -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+    -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+    -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/aarch64-linux-gnu -DINSTALL_PUBLICBINDIR=/usr/bin \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -flto=auto -ffat-lto-objects -Wdate-time -Wformat -Werror=format-security -DNDEBUG -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fstack-clash-protection -mbranch-protection=standard -ffile-prefix-map=/work/qsrc=." \
+    -DCMAKE_SHARED_LINKER_FLAGS="-flto=auto -ffat-lto-objects -Wl,-z,relro,-z,now,--as-needed" \
+    -DQT_HOST_PATH=/usr -DQT_HOST_PATH_CMAKE_DIR=/usr/lib/x86_64-linux-gnu/cmake \
+    -DPKG_CONFIG_EXECUTABLE=/usr/bin/aarch64-linux-gnu-pkg-config -DBUILD_TESTING=OFF \
+    -DQT_BUILD_TOOLS_WHEN_CROSSCOMPILING=ON -DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=OFF \
+    -DCMAKE_PREFIX_PATH="/usr/lib/aarch64-linux-gnu/cmake" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_SKIP_BUILD_RPATH=ON
+ninja -C /work/qrel -n Quick |tail -3
+for profile in ref patched; do
+    if [[ $profile == patched ]]; then
+        patch --forward --fuzz=0 -d qsrc -p1 < pixel-scroll.patch
+    fi
+    ninja -C /work/qrel -j "$JOBS" Quick
+    p=$profile/libQt6Quick.so.6
+    aarch64-linux-gnu-strip --strip-unneeded qrel/lib/aarch64-linux-gnu/libQt6Quick.so.6.8.2 -o "$p"
+    printf 'file(RPATH_REMOVE FILE "/work/%s")\n' "$p" >/tmp/clean.cmake
+    cmake -P /tmp/clean.cmake
+done
+CONTAINER
+export LC_ALL=C
+for profile in stock ref patched; do
+    p=$profile/libQt6Quick.so.6
+    readelf -d "$p" > "$profile/dynamic"
+    grep -F 'Library soname: [libQt6Quick.so.6]' "$profile/dynamic"
+    if grep -Eq 'RPATH|RUNPATH|TEXTREL' "$profile/dynamic"; then exit 1; fi
+    readelf -h "$p" |grep -E 'Machine: +AArch64'
+    awk '/NEEDED|SONAME/ {print $NF}' "$profile/dynamic" |sort > "$profile/dependencies"
+    nm -D --defined-only "$p" |awk '{print $2,$3}' |sort > "$profile/exports"
+    nm -D --undefined-only "$p" |awk '{print $1,$2}' |sort > "$profile/imports"
+    for f in dependencies exports imports; do
+        test -s "$profile/$f"
+        cmp "stock/$f" "$profile/$f"
+    done
+done
+if cmp -s ref/libQt6Quick.so.6 patched/libQt6Quick.so.6; then exit 1; fi
+sha256sum {stock,ref,patched}/libQt6Quick.so.6 pixel-scroll.patch |tee SHA256SUMS

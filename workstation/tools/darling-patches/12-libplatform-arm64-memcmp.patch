@@ -1,0 +1,112 @@
+diff --git a/src/string/generic/memcmp.c b/src/string/generic/memcmp.c
+index d0188ae..7ebc649 100644
+--- a/src/string/generic/memcmp.c
++++ b/src/string/generic/memcmp.c
+@@ -152,6 +152,42 @@ _platform_memcmp(const void *s1, const void *s2, size_t n)
+ 	}
+ 	return (0);
+ }
++#elif defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
++#include <arm_neon.h>
++
++/* Compare only complete, in-range blocks. On a mismatch the first
++ * unequal byte, not the ordering of a machine word, determines the result.
++ * AArch64 supports unaligned loads from normal memory. */
++typedef uint64_t __attribute__((aligned(1), may_alias)) cmp_uint64;
++
++int
++_platform_memcmp(const void *s1, const void *s2, size_t n)
++{
++	const unsigned char *p1 = s1, *p2 = s2;
++	while (n >= 64) {
++		uint8x16_t a = veorq_u8(vld1q_u8(p1), vld1q_u8(p2));
++		uint8x16_t b = veorq_u8(vld1q_u8(p1 + 16), vld1q_u8(p2 + 16));
++		uint8x16_t c = veorq_u8(vld1q_u8(p1 + 32), vld1q_u8(p2 + 32));
++		uint8x16_t d = veorq_u8(vld1q_u8(p1 + 48), vld1q_u8(p2 + 48));
++		if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))))
++			break;
++		p1 += 64; p2 += 64; n -= 64;
++	}
++	while (n >= 8) {
++		uint64_t diff = *(const cmp_uint64 *)p1 ^ *(const cmp_uint64 *)p2;
++		if (diff) {
++			unsigned i = (unsigned)__builtin_ctzll(diff) / 8;
++			return p1[i] - p2[i];
++		}
++		p1 += 8; p2 += 8; n -= 8;
++	}
++	while (n--) {
++		if (*p1 != *p2)
++			return *p1 - *p2;
++		++p1; ++p2;
++	}
++	return 0;
++}
+ #else
+ int
+ _platform_memcmp(const void *s1, const void *s2, size_t n)
+diff --git a/tests/memcmp-arm64.c b/tests/memcmp-arm64.c
+new file mode 100644
+index 0000000..5a1eae8
+--- /dev/null
++++ b/tests/memcmp-arm64.c
+@@ -0,0 +1,59 @@
++/* Exact first-byte result, alignment and end-of-page coverage for arm64. */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++extern int _platform_memcmp(const void *, const void *, size_t);
++
++static unsigned long checks;
++
++static void check_pair(unsigned char *a, unsigned char *b, size_t n) {
++	for (size_t i = 0; i < n; i++)
++		a[i] = b[i] = (unsigned char)(i * 217 + n * 131);
++	if (_platform_memcmp(a, b, n) || _platform_memcmp(a, a, n))
++		abort();
++	checks += 2;
++	for (size_t i = 0; i < n; ++i) {
++		b[i] ^= 0xf3;
++		if (i + 1 < n)
++			b[i+1] ^= 0x81;
++		int expected = a[i] - b[i];
++		if (_platform_memcmp(a, b, n) != expected ||
++		    _platform_memcmp(b, a, n) != -expected) {
++			fprintf(stderr, "mismatch at %zu of %zu\n", i, n);
++			abort();
++		}
++		checks += 2;
++		b[i] = a[i];
++		if (i + 1 < n)
++			b[i+1] = a[i+1];
++	}
++}
++
++int main(void) {
++	size_t page = (size_t)getpagesize();
++	unsigned char *p = mmap(NULL, page * 5, PROT_NONE,
++	                        MAP_ANON | MAP_PRIVATE, -1, 0);
++	if (p == MAP_FAILED || page < 1024)
++		return 2;
++	unsigned char *a = p + page;
++	unsigned char *b = p + 3 * page;
++	if (mprotect(a, page, PROT_READ | PROT_WRITE) ||
++	    mprotect(b, page, PROT_READ | PROT_WRITE))
++		return 3;
++	for (size_t n = 0; n <= 192; ++n) {
++		for (unsigned i = 0; i < 16; ++i)
++			for (unsigned j = 0; j < 16; ++j)
++				check_pair(a + i, b + j, n);
++		check_pair(a + page - n, b + page - n, n);
++		check_pair(a + page - n, b, n);
++		check_pair(a, b + page - n, n);
++	}
++	check_pair(a, b, page);
++	check_pair(a + 1, b + 7, page - 7);
++	munmap(p, page * 5);
++	printf("PASS %lu comparisons\n", checks);
++	return 0;
++}

@@ -1,0 +1,194 @@
+diff --git a/QuartzCore/CALayerContext.m b/QuartzCore/CALayerContext.m
+index 59a5522..0098cb6 100644
+--- a/QuartzCore/CALayerContext.m
++++ b/QuartzCore/CALayerContext.m
+@@ -17,6 +17,7 @@
+ // CAMetalLayer, including subclasses, in QuartzCore's Objective-C++ code.
+ @interface CAMetalLayer (ContextPrivate)
+ - (BOOL) hasQueuedDrawables;
++- (BOOL) _deferSuspendedCPUFrame: (CFTimeInterval) now;
+ - (void) prepareRender;
+ @end
+ #endif /* __ppc__ */
+@@ -596,6 +597,15 @@ static NSTimeInterval timerIntervalForSubwindow(CGSubWindow *subwindow) {
+     }
+     // Consume requests for this frame before callbacks can request another.
+     _renderRequested = NO;
++#ifndef __ppc__
++    // Only a suspended, single Metal view. Never intercept scheduled
++    // offscreen renders, synchronous nextDrawable progress or a mixed tree.
++    if (_presentationSuspended && !_offscreenDepth && !_renderInProgress &&
++        [_layer isKindOfClass:[CAMetalLayer class]] && ![_layer mask] &&
++        ![[_layer sublayers] count] && ![[_layer animationKeys] count] &&
++        [(CAMetalLayer *)_layer _deferSuspendedCPUFrame:CACurrentMediaTime()])
++        return;
++#endif
+     [_renderer beginFrameAtTime: CACurrentMediaTime() timeStamp: NULL];
+ 
+     [self render];
+diff --git a/QuartzCore/CAMetalDrawable.mm b/QuartzCore/CAMetalDrawable.mm
+index d54dea3..4b85afa 100644
+--- a/QuartzCore/CAMetalDrawable.mm
++++ b/QuartzCore/CAMetalDrawable.mm
+@@ -968,7 +968,7 @@ bool CAMetalDrawableTexture::usesDMABuf() const {
+ 	return _usesDMABuf;
+ };
+ 
+-bool CAMetalDrawableTexture::waitForRendering() {
++bool CAMetalDrawableTexture::waitForRendering(uint64_t timeout) {
+ 	// Every submission that uses the texture signals the next value of its timeline
+ 	// semaphore, so the current value marks the end of all work submitted so far.
+ 	VkSemaphore semaphore;
+@@ -985,7 +985,7 @@ bool CAMetalDrawableTexture::waitForRendering() {
+ 	info.pSemaphores = &semaphore;
+ 	info.pValues = &value;
+ 
+-	return DynamicVK::vkWaitSemaphores(_device->device(), &info, UINT64_MAX) == VK_SUCCESS;
++	return DynamicVK::vkWaitSemaphores(_device->device(), &info, timeout) == VK_SUCCESS;
+ };
+ 
+ //
+diff --git a/QuartzCore/CAMetalDrawableInternal.h b/QuartzCore/CAMetalDrawableInternal.h
+index e0d433d..1d3c37b 100644
+--- a/QuartzCore/CAMetalDrawableInternal.h
++++ b/QuartzCore/CAMetalDrawableInternal.h
+@@ -91,7 +91,7 @@ public:
+ 
+ 	// Blocks until all GPU work submitted so far that uses this texture has completed.
+ 	// Returns false if the wait failed.
+-	bool waitForRendering();
++	bool waitForRendering(uint64_t timeout = UINT64_MAX);
+ 
+ 	virtual VkImageView imageView() override;
+ 	virtual VkImage image() override;
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 6522ad1..c05d72b 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -201,6 +201,11 @@ static const char kCAMetalLayerInternalKey = 0;
+ 	return NO;
+ }
+ 
++- (BOOL)_deferSuspendedCPUFrame:(CFTimeInterval)now
++{
++	return [self class] != [CAMetalLayerInternal class] && [[self _metalInternal] _deferSuspendedCPUFrame:now];
++}
++
+ - (BOOL)_drawLayerContents:(CGRect)bounds opacity:(CGFloat)opacity flipped:(BOOL)flipped
+ {
+ 	if ([self class] != [CAMetalLayerInternal class]) {
+@@ -1294,6 +1299,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		dropped[i] = retired[_queuedDrawables[i]];
+ 	}
+ 	_queuedDrawableCount = 0;
++	_suspendedSince = 0;
+ 
+ 	for (auto& drawable: retired) {
+ 		if (drawable) {
+@@ -1375,6 +1381,52 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	return queued;
+ }
+ 
++- (BOOL)_deferSuspendedCPUFrame:(CFTimeInterval)now
++{
++	static const bool enabled = [] {
++		auto flag = std::getenv("DARLING_METAL_DEFER_SUSPENDED");
++		return flag && !std::strcmp(flag, "1");
++	}();
++	if (!enabled || ![NSThread isMainThread]) return NO;
++
++	// Leave the newest image in the original bounded queue. As soon as
++	// the surface resumes the ordinary render pass sees it. A single-frame
++	// producer still progresses after at most 50 ms plus one display tick.
++	std::shared_ptr<CAMetalDrawableActual> candidate;
++	[_drawableCondition lock];
++	if (_acquireLayer || _maximumDrawableCount < 2 || !_queuedDrawableCount ||
++	    !_drawables[_queuedDrawables[0]]->texture()->usesCPUUpload()) {
++		_suspendedSince = 0;
++		[_drawableCondition unlock];
++		return NO;
++	}
++	if (auto* stats = CAMetalPresentationStats::get()) ++stats->suspended;
++	if (_suspendedSince == 0) _suspendedSince = now;
++	if (_queuedDrawableCount == 1) {
++		bool hold = now >= _suspendedSince && now - _suspendedSince < .050;
++		[_drawableCondition unlock];
++		return hold;
++	}
++	candidate = _drawables[_queuedDrawables[0]];
++	[_drawableCondition unlock];
++
++	// No readback, no blocking GPU wait. Fall through to normal compositing
++	// on an unsignalled point or device loss. Never recycle by slot ID alone.
++	if (!candidate->texture()->waitForRendering(0)) return NO;
++	[_drawableCondition lock];
++	if (_queuedDrawableCount < 2 || _drawables[_queuedDrawables[0]] != candidate) {
++		[_drawableCondition unlock];
++		return NO;
++	}
++	--_queuedDrawableCount;
++	std::copy(_queuedDrawables.begin()+1, _queuedDrawables.end(), _queuedDrawables.begin());
++	_suspendedSince = now;
++	[_drawableCondition unlock];
++	if (auto* stats = CAMetalPresentationStats::get()) ++stats->superseded;
++	candidate->didDrop();
++	return YES;
++}
++
+ - (void)prepareRender
+ {
+ 	// The native surface sits above everything the layer context composites, so the layer goes on it only
+@@ -1421,6 +1473,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	std::shared_ptr<CAMetalDrawableActual> drawable = nullptr;
+ 
+ 	[_drawableCondition lock];
++	_suspendedSince = 0;
+ 	if (_queuedDrawableCount > 0) {
+ 		drawable = _drawables[_queuedDrawables[0]];
+ 		--_queuedDrawableCount;
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index 82f73fb..d36ccf9 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -53,6 +53,7 @@ namespace IndiumKit {
+ 	std::array<std::shared_ptr<CAMetalDrawableActual>, 3> _drawables;
+ 	std::array<NSUInteger, 3> _queuedDrawables;
+ 	NSUInteger _queuedDrawableCount;
++	CFTimeInterval _suspendedSince;
+ 	uint8_t _usableDrawablesBitmap;
+ 	NSCondition* _drawableCondition;
+ 	// YES while the main thread waits for a drawable in -nextDrawable; guarded by _drawableCondition.
+@@ -115,6 +116,7 @@ namespace IndiumKit {
+ - (BOOL)presentsThroughSwapchain;
+ 
+ - (BOOL)hasQueuedDrawables;
++- (BOOL)_deferSuspendedCPUFrame:(CFTimeInterval)now;
+ 
+ - (void)prepareRender;
+ 
+diff --git a/QuartzCore/CAMetalPresentationStats.h b/QuartzCore/CAMetalPresentationStats.h
+index e56628d..b3a1f81 100644
+--- a/QuartzCore/CAMetalPresentationStats.h
++++ b/QuartzCore/CAMetalPresentationStats.h
+@@ -11,6 +11,7 @@
+ struct CAMetalPresentationStats {
+ 	std::atomic<unsigned long long> presented {}, lost {}, cpu {}, dma {}, sharedGL {};
+ 	std::atomic<unsigned long long> noPlane {}, sizeMismatch {}, noSurface {}, noWSI {}, noFormat {};
++	std::atomic<unsigned long long> suspended {}, superseded {};
+ 	static CAMetalPresentationStats* get() {
+ 		static auto* stats = []() -> CAMetalPresentationStats* {
+ 			auto flag = std::getenv("DARLING_METAL_PRESENT_STATS");
+@@ -19,9 +20,11 @@ struct CAMetalPresentationStats {
+ 			std::atexit([] {
+ 				auto* s = get();
+ 				std::fprintf(stderr, "METAL_PRESENT native=%llu dropped=%llu cpu=%llu dmabuf=%llu gl=%llu "
+-					"no_plane=%llu size=%llu no_surface=%llu no_wsi=%llu no_format=%llu\n",
++					"no_plane=%llu size=%llu no_surface=%llu no_wsi=%llu no_format=%llu "
++					"suspended=%llu superseded=%llu\n",
+ 					s->presented.load(), s->lost.load(), s->cpu.load(), s->dma.load(), s->sharedGL.load(),
+-					s->noPlane.load(), s->sizeMismatch.load(), s->noSurface.load(), s->noWSI.load(), s->noFormat.load());
++					s->noPlane.load(), s->sizeMismatch.load(), s->noSurface.load(), s->noWSI.load(), s->noFormat.load(),
++					s->suspended.load(), s->superseded.load());
+ 			});
+ 			return stats;
+ 		}();

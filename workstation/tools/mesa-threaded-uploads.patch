@@ -1,0 +1,85 @@
+Keep threaded texture uploads on the frontend's mapped stream (MIT).
+
+A STREAM buffer passed to buffer_subdata may need its own staged upload
+on a large unified heap. That can record commands and append references
+to the live driver batch while the driver is already recording a draw.
+Use the existing frontend uploader and issue the GPU copy through the
+queue. Retain the usual synchronized fallback on unsupported layouts or
+allocation failure. Measure the payload in blocks, up to the last row.
+
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -3291,14 +3291,12 @@
+    struct threaded_context *tc = threaded_context(_pipe);
+    uint64_t size;
+-   uint32_t last_row_stride;
+
+    assert(box->height >= 1);
+    assert(box->depth >= 1);
+
+-   last_row_stride = box->width * util_format_get_blocksize(resource->format);
+-
+-   size = (box->depth - 1) * layer_stride +
+-          (box->height - 1) * (uint64_t)stride +
+-          last_row_stride;
++   const unsigned block = util_format_get_blocksize(resource->format);
++   const unsigned rows = util_format_get_nblocksy(resource->format, box->height);
++   const unsigned last_row = util_format_get_stride(resource->format, box->width);
++   size = (box->depth - 1) * layer_stride + (rows - 1) * (uint64_t)stride + last_row;
+    if (!size)
+       return;
+@@ -3329,22 +3327,38 @@
+
+       if (!can_unsync && resource->usage != PIPE_USAGE_STAGING &&
+-          tc->options.parse_renderpass_info && tc->in_renderpass) {
+-         /* upload to staging buffer and then buf2img copy */
+-         struct pipe_resource *pres = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_STREAM, layer_stride * box->depth);
+-         pipe->buffer_subdata(pipe, pres, unsync_usage, 0, layer_stride * box->depth, data);
+-         tc->base.image_copy_buffer(&tc->base, resource, pres, 0, stride, layer_stride, level, box);
+-         pipe_resource_reference(&pres, NULL);
+-      } else {
+-         if (can_unsync) {
+-            usage |= unsync_usage;
+-         } else {
+-            tc_sync(tc);
+-            tc_set_driver_thread(tc);
++          tc->options.parse_renderpass_info && tc->in_renderpass &&
++          size <= INT32_MAX && block && !(64 % block) &&
++          stride && stride >= last_row && !(stride % block) &&
++          layer_stride <= UINT32_MAX && !(layer_stride % stride) &&
++          (layer_stride ? layer_stride / stride >= rows : box->depth == 1)) {
++         /* The frontend runs concurrently with the driver. buffer_subdata
++          * on a fresh STREAM buffer may itself record a staged GPU copy
++          * into the driver's live batch. Use the frontend's mapped upload
++          * buffer and queue just the image copy, including its offset.
++          * Both the offset and pitch must be whole texel blocks. Leave
++          * overlapping rows and slices to the ordinary path. The last row
++          * has no guaranteed trailing padding.
++          */
++         unsigned offset;
++         struct pipe_resource *pres = NULL;
++         u_upload_data_ref(tc->base.stream_uploader, 0, size, 64, data, &offset, &pres);
++         if (pres) {
++            u_upload_unmap(tc->base.stream_uploader);
++            tc->base.image_copy_buffer(&tc->base, resource, pres, offset, stride, layer_stride, level, box);
++            pipe_resource_reference(&pres, NULL);
++            return;
+          }
+-         pipe->texture_subdata(pipe, resource, level, usage, box, data,
+-                              stride, layer_stride);
+-         if (!can_unsync)
+-            tc_clear_driver_thread(tc);
+       }
++
++      if (can_unsync) {
++         usage |= unsync_usage;
++      } else {
++         tc_sync(tc);
++         tc_set_driver_thread(tc);
++      }
++      pipe->texture_subdata(pipe, resource, level, usage, box, data,
++                            stride, layer_stride);
++      if (!can_unsync)
++         tc_clear_driver_thread(tc);
+    }
+ }

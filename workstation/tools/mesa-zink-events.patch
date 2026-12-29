@@ -1,0 +1,139 @@
+Share the private GL fence ABI and keep CPU maps ordered with CL releases.
+--- a/include/GL/mesa_glinterop.h
++++ b/include/GL/mesa_glinterop.h
+@@ -102,6 +102,9 @@
+ };
+
+ #define MESA_GLINTEROP_DEVICE_INFO_VERSION 4
++#define MESA_GLINTEROP_CL_EVENTS 0x4d434c45u /* MCLE */
++#define MESA_GLINTEROP_CL_LINK 1u
++#define MESA_GLINTEROP_CL_RELEASE 2u
+
+ #define UUID_SIZE 16
+
+@@ -312,6 +315,14 @@
+
+    /* fence_fd to use in CL, caller set it to non-NULL to be filled */
+    int *fence_fd;
++
++   /* Private extension negotiated with the MCLE device query. A link returns a
++    * retained GL sync and a sync_file (-1 if already complete). For
++    * release, the fd is an input and remains owned by the caller.
++    */
++   uint32_t operation;
++   GLsync link;
++   void (*unlink_sync)(GLsync sync);
+ };
+
+
+--- a/src/gallium/include/pipe/p_screen.h
++++ b/src/gallium/include/pipe/p_screen.h
+@@ -767,6 +767,17 @@
+                                          uint32_t in_data_size,
+                                          void *data);
+
++   /* If GL is already idle, an interop acquire needs no additional
++    * exportable semaphore, empty submission or CL-side wait.
++    */
++   bool (*interop_idle)(struct pipe_context *ctx);
++
++   /* Import a sync_file after a CL release. This orders both submission
++    * and CPU mapping of the named objects on a current GL context.
++    */
++   bool (*interop_release)(struct pipe_context *ctx, unsigned count,
++                           struct pipe_resource **resources, int fd);
++
+    /**
+     * Get additional data for interop_export_object
+     *
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -96,7 +96,7 @@
+ {
+    if (!util_queue_fence_is_signalled(&mfence->ready)) {
+       int64_t abs_timeout = os_time_get_absolute_timeout(*timeout_ns);
+-      if (mfence->tc_token) {
++      if (ctx && mfence->tc_token) {
+          /* Ensure that zink_flush will be called for
+           * this mfence, but only if we're in the API thread
+           * where the context is current.
+@@ -191,6 +191,8 @@
+     */
+    if (submit_diff > 1)
+       return true;
++   if (!pctx && mfence->deferred_ctx && !submit_diff && !p_atomic_read(&fence->submitted))
++      return false;
+
+    /* - if fence is submitted, batch_id is nonzero and can be checked
+     * - if fence is not submitted here, it must be reset; batch_id will be 0 and submitted is false
+@@ -359,7 +361,7 @@
+ fail_sem_import:
+    close(dup_fd);
+ fail_fd_dup:
+-   VKSCR(DestroySemaphore)(screen->dev, mfence->sem, NULL);
++   destroy_fence(screen, mfence);
+ }
+
+ #ifdef _WIN32
+@@ -412,6 +414,53 @@
+    return (struct pipe_fence_handle*)zink_semaphore_fence_create(pscreen, VK_SEMAPHORE_TYPE_BINARY);
+ }
+
++static bool
++zink_interop_idle(struct pipe_context *pctx)
++{
++   struct zink_context *ctx = zink_context(threaded_context_unwrap_sync(pctx));
++   struct zink_batch_state *bs = ctx->bs;
++   if (ctx->clears_enabled || bs->has_work || bs->has_reordered_work || bs->has_unsync)
++      return false;
++   struct zink_batch_state *last = ctx->last_batch_state;
++   return !last ||
++          (p_atomic_read(&last->fence.submitted) &&
++           (last->fence.completed ||
++            zink_screen_check_last_finished(zink_screen(pctx->screen), last->fence.batch_id)));
++}
++
++static bool
++zink_interop_release(struct pipe_context *pctx, unsigned count,
++                     struct pipe_resource **resources, int fd)
++{
++   struct pipe_fence_handle *wait = NULL;
++   pctx = threaded_context_unwrap_sync(pctx);
++   struct zink_context *ctx = zink_context(pctx);
++   zink_create_fence_fd(pctx, &wait, fd, PIPE_FD_TYPE_NATIVE_SYNC);
++   if (!wait)
++      return false;
++
++   /* Keep earlier GL accesses out of the wait batch. In particular, a
++    * preceding acquire may be waiting on just those accesses.
++    */
++   pctx->flush(pctx, NULL, PIPE_FLUSH_ASYNC);
++   zink_fence_server_sync(pctx, wait, 0);
++   pctx->screen->fence_reference(pctx->screen, &wait, NULL);
++   /* This is a local dependency for CPU maps, not a DMA-BUF write.
++    * Publishing the wait batch to dma_resv would make the CL producer
++    * wait for its own release when it acquires a shared image.
++    */
++   for (unsigned i = 0; i < count; ++i) {
++      struct zink_resource *res = zink_resource(resources[i]);
++      zink_batch_reference_resource(ctx, res);
++      zink_resource_usage_set(res, ctx->bs, true);
++   }
++   /* Fold the wait into the next GL submission. Direct CPU maps see
++    * this write dependency and flush that batch before mapping.
++    */
++   ctx->bs->has_work = true;
++   return true;
++}
++
+ void
+ zink_screen_fence_init(struct pipe_screen *pscreen)
+ {
+@@ -419,4 +468,6 @@
+    pscreen->fence_reference = fence_reference;
+    pscreen->fence_finish = fence_finish;
+    pscreen->fence_get_fd = fence_get_fd;
+-}
++   pscreen->interop_idle = zink_interop_idle;
++   pscreen->interop_release = zink_interop_release;
++}

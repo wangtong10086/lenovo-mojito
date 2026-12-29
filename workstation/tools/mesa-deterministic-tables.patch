@@ -1,0 +1,25 @@
+Sort register variants and ISA fields to keep generated code reproducible. (Mesa MIT)
+
+--- a/src/freedreno/registers/gen_header.py
++++ b/src/freedreno/registers/gen_header.py
+@@ -807,7 +807,7 @@
+                         if reg == vreg:
+                             d[(usage, sanitize_variant(variant))].append(reg)
+                 else:
+-                    for variant in self.variants:
++                    for variant in sorted(self.variants):
+                         d[(usage, sanitize_variant(variant))].append(reg)
+
+         print("#ifdef __cplusplus")
+--- a/src/compiler/isaspec/isa.py
++++ b/src/compiler/isaspec/isa.py
+@@ -455,8 +455,8 @@
+             self.name = 'anon_' + str(isa.anon_expression_count)
+             isa.anon_expression_count = isa.anon_expression_count + 1
+         expr = xml.text.strip()
+-        self.fieldnames = list(set(re.findall(r"{([a-zA-Z0-9_]+)}", expr)))
++        self.fieldnames = sorted(set(re.findall(r"{([a-zA-Z0-9_]+)}", expr)))
+         self.expr = re.sub(r"{([a-zA-Z0-9_]+)}", r"\1", expr)
+         dbg("'{}' -> '{}'".format(expr, self.expr))
+
+     def get_c_name(self):

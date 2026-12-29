@@ -1,0 +1,2 @@
+# Stock ZRAM writeback config captured from TB522FU (/vendor/etc/fstab.zram_wb)
+/dev/block/zram0                                        none                   swap    defaults                                             zramsize=80%,zram_backingdev_size=prop

@@ -1,0 +1,221 @@
+--- a/src/compiler/spirv/vtn_opencl.c
++++ b/src/compiler/spirv/vtn_opencl.c
+@@ -813,11 +813,7 @@
+          break;
+       return nir_ldexp(nb, srcs[0], srcs[1]);
+    case OpenCLstd_Fma: {
+-      /* FIXME: the software implementation only supports fp32 for now. */
+-      if (nb->shader->options->lower_ffma32 && srcs[0]->bit_size == 32)
+-         break;
+-
+-      /* OpenCL FMA is not allowed to be split. */
++      /* Lower exact fp32 after Rusticl structurizes the kernel. */
+       const unsigned save_math_ctrl = nb->fp_math_ctrl;
+       nb->fp_math_ctrl |= nir_fp_exact;
+       nir_def *res = srcs[0]->bit_size == 16 ? cl_half_fma(nb, srcs) :
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -711,6 +711,7 @@
+
+     nir_pass!(nir, nir_scale_fdiv);
+     nir.structurize();
++    nir_pass!(nir, rusticl_lower_fma);
+     nir_pass!(
+         nir,
+         nir_lower_variable_initializers,
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -21,5 +21,6 @@
+     size_t num_workgroups_loc;
+ };
+
++bool rusticl_lower_fma(nir_shader *shader);
+ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state);
+ bool rusticl_lower_inputs(nir_shader *nir);
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -11,6 +11,184 @@
+ #include "nir_builder.h"
+
+ #include "rusticl_nir.h"
++
++/* Adreno's mad.f32 is not fused. On the ordinary path use Dekker's
++ * exact product, two FastTwoSum residuals and Boldo & Melquiond's
++ * round-to-odd FMA (Algorithm 1, https://guillaume.melquiond.fr/doc/08-tc.pdf).
++ * Neither reassociation nor contraction is permitted in these operations.
++ */
++static nir_def *
++cl_sum_error(nir_builder *b, nir_def *x, nir_def *y, nir_def *sum)
++{
++    nir_def *larger = nir_fge(b, nir_fabs(b, x), nir_fabs(b, y));
++    nir_def *hi = nir_bcsel(b, larger, x, y);
++    nir_def *lo = nir_bcsel(b, larger, y, x);
++    return nir_fsub(b, lo, nir_fsub(b, sum, hi));
++}
++
++static nir_def *
++cl_fma_ordinary(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
++{
++    /* Round each operand to twelve significant bits. Each partial
++     * product fits exactly in binary32. */
++    nir_def *xh = nir_iand_imm(b, nir_iadd_imm(b, x, 0x800), 0xfffff000);
++    nir_def *yh = nir_iand_imm(b, nir_iadd_imm(b, y, 0x800), 0xfffff000);
++    nir_def *xl = nir_fsub(b, x, xh);
++    nir_def *yl = nir_fsub(b, y, yh);
++    nir_def *p = nir_fmul(b, x, y);
++    nir_def *r = nir_fsub(b, nir_fmul(b, xh, yh), p);
++    r = nir_fadd(b, r, nir_fmul(b, xh, yl));
++    r = nir_fadd(b, r, nir_fmul(b, xl, yh));
++    r = nir_fadd(b, r, nir_fmul(b, xl, yl));
++
++    nir_def *s = nir_fadd(b, p, z);
++    nir_def *t = cl_sum_error(b, p, z, s);
++    nir_def *v = nir_fadd(b, r, t);
++    nir_def *err = cl_sum_error(b, r, t, v);
++    nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, v, 1), 0);
++    nir_def *inexact = nir_fgt_imm(b, nir_fabs(b, err), 0);
++    nir_def *delta = nir_ior_imm(b, nir_ishr_imm(b, nir_ixor(b, v, err), 31), 1);
++    nir_def *odd = nir_bcsel(b, nir_iand(b, even, inexact), nir_iadd(b, v, delta), v);
++    return nir_fadd(b, s, odd);
++}
++
++static nir_def *
++cl_fma_unpack(nir_builder *b, nir_def *x, nir_def **exp)
++{
++    nir_def *frac = nir_iand_imm(b, x, 0x7fffff);
++    nir_def *shift = nir_isub_imm(b, 23, nir_ufind_msb(b, frac));
++    nir_def *tiny = nir_ieq_imm(b, *exp, -127);
++    *exp = nir_bcsel(b, tiny, nir_isub_imm(b, -126, shift), *exp);
++    return nir_bcsel(b, tiny, nir_ishl(b, frac, shift), nir_ior_imm(b, frac, 0x800000));
++}
++
++/* Work in integers outside the safe exponent range. Keep 54 fractional
++ * bits so cancellation is exact. For a large exponent difference only
++ * a sticky bit from the shifted-out portion can affect the rounding. */
++static nir_def *
++cl_fma_full(nir_builder *b, nir_def *x, nir_def *y, nir_def *z,
++            nir_def *ex, nir_def *ey, nir_def *ez)
++{
++    const uint32_t sign = 0x80000000, inf = 0x7f800000;
++    nir_def *mx = cl_fma_unpack(b, x, &ex);
++    nir_def *my = cl_fma_unpack(b, y, &ey);
++    nir_def *mz = cl_fma_unpack(b, z, &ez);
++    nir_def *ps = nir_iand_imm(b, nir_ixor(b, x, y), sign);
++    nir_def *zs = nir_iand_imm(b, z, sign);
++    nir_def *p = nir_ishl_imm(b, nir_umul_2x32_64(b, mx, my), 8);
++    nir_def *a = nir_ishl_imm(b, nir_u2u64(b, mz), 31);
++    nir_def *zero_exp = nir_imm_int(b, -512);
++    nir_def *ep = nir_bcsel(b, nir_ieq_imm(b, p, 0), zero_exp, nir_iadd(b, ex, ey));
++    ez = nir_bcsel(b, nir_ieq_imm(b, mz, 0), zero_exp, ez);
++
++    nir_def *dist = nir_umin_imm(b, nir_iabs(b, nir_isub(b, ep, ez)), 63);
++    nir_def *e = nir_imax(b, ep, ez);
++    nir_def *first = nir_ige(b, ep, ez);
++    nir_def *hi = nir_bcsel(b, first, p, a);
++    nir_def *lo = nir_bcsel(b, first, a, p);
++    nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int64(b, 1), dist), -1);
++    nir_def *sticky = nir_ine_imm(b, nir_iand(b, lo, mask), 0);
++    lo = nir_ior(b, nir_ushr(b, lo, dist), nir_b2i64(b, sticky));
++
++    nir_def *same = nir_ieq(b, ps, zs);
++    nir_def *s = nir_bcsel(b, nir_ixor(b, first, nir_ult(b, hi, lo)), ps, zs);
++    nir_def *diff = nir_iabs(b, nir_isub(b, hi, lo));
++    nir_def *v = nir_bcsel(b, same, nir_iadd(b, hi, lo), diff);
++    nir_def *vh = nir_unpack_64_2x32_split_y(b, v);
++    nir_def *msb = nir_bcsel(b, nir_ine_imm(b, vh, 0),
++                             nir_iadd_imm(b, nir_ufind_msb(b, vh), 32),
++                             nir_ufind_msb(b, nir_unpack_64_2x32_split_x(b, v)));
++    e = nir_iadd(b, e, nir_iadd_imm(b, msb, -54));
++    nir_def *lshift = nir_isub_imm(b, 63, nir_imax_imm(b, msb, 0));
++    nir_def *scaled = nir_ishl(b, v, lshift);
++    nir_def *upper = nir_unpack_64_2x32_split_y(b, scaled);
++    nir_def *lower = nir_unpack_64_2x32_split_x(b, scaled);
++
++    /* Keep one guard bit. Add one before removing it iff the tail is
++     * nonzero or the retained mantissa is odd, including subnormals. */
++    nir_def *sub = nir_imin_imm(b, nir_imax_imm(b, nir_isub_imm(b, -126, e), 0), 24);
++    nir_def *g = nir_iadd_imm(b, sub, 7);
++    nir_def *r = nir_ushr(b, upper, g);
++    nir_def *tail = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), g), -1);
++    tail = nir_ior(b, nir_iand(b, upper, tail), lower);
++    tail = nir_ior(b, tail, nir_iand_imm(b, r, 2));
++    r = nir_ushr_imm(b, nir_iadd(b, r, nir_b2i32(b, nir_ine_imm(b, tail, 0))), 1);
++    nir_def *base = nir_imax_imm(b, nir_iadd_imm(b, e, 126), 0);
++    r = nir_iadd(b, nir_ishl_imm(b, base, 23), r);
++    r = nir_bcsel(b, nir_ilt_imm(b, e, -150), nir_imm_int(b, 0), r);
++    r = nir_bcsel(b, nir_ige_imm(b, e, 128), nir_imm_int(b, inf), r);
++    r = nir_bcsel(b, nir_ieq_imm(b, v, 0), nir_iand(b, ps, zs), nir_ior(b, r, s));
++
++    /* Classify nonfinite inputs by bits even on flush-to-zero hardware. */
++    nir_def *ax = nir_iand_imm(b, x, ~sign);
++    nir_def *ay = nir_iand_imm(b, y, ~sign);
++    nir_def *az = nir_iand_imm(b, z, ~sign);
++    nir_def *largest = nir_umax(b, ax, ay);
++    nir_def *pi = nir_ieq_imm(b, largest, inf);
++    nir_def *zi = nir_ieq_imm(b, az, inf);
++    r = nir_bcsel(b, zi, z, r);
++    r = nir_bcsel(b, pi, nir_ior_imm(b, ps, inf), r);
++    nir_def *invalid = nir_ior(b, nir_ieq_imm(b, nir_umin(b, ax, ay), 0),
++                               nir_iand(b, zi, nir_inot(b, same)));
++    nir_def *nan = nir_ior(b, nir_iand(b, pi, invalid),
++                           nir_ult(b, nir_imm_int(b, inf), nir_umax(b, largest, az)));
++    return nir_bcsel(b, nan, nir_imm_int(b, 0x7fc00000), r);
++}
++
++static bool
++cl_fma_filter(const nir_instr *instr, const void *data)
++{
++    if (instr->type != nir_instr_type_alu)
++        return false;
++    const nir_alu_instr *alu = nir_instr_as_alu(instr);
++    return alu->op == nir_op_ffma && alu->def.bit_size == 32 && nir_alu_instr_is_exact(alu);
++}
++
++static nir_def *
++cl_fma_lower(nir_builder *b, nir_instr *instr, void *data)
++{
++    nir_alu_instr *alu = nir_instr_as_alu(instr);
++    const unsigned saved = b->fp_math_ctrl;
++    b->fp_math_ctrl = nir_fp_exact;
++    nir_def *src[3], *exp[3], *res[NIR_MAX_VEC_COMPONENTS];
++    for (unsigned i = 0; i < 3; i++) {
++        src[i] = nir_ssa_for_alu_src(b, alu, i);
++        exp[i] = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, src[i], 23), 255), -127);
++    }
++
++    /* Ensure that individual splits, all product terms and both errors
++     * remain normal or exact zero. The smallest bit is at least 2^-122,
++     * the sum of the absolute inputs after multiplication is below 2^123. */
++    nir_def *ok = nir_ilt_imm(b, nir_iabs(b, exp[0]), 101);
++    ok = nir_iand(b, ok, nir_ilt_imm(b, nir_iabs(b, exp[1]), 101));
++    nir_def *ep = nir_iadd(b, exp[0], exp[1]);
++    ok = nir_iand(b, ok, nir_ult_imm(b, nir_iadd_imm(b, ep, 76), 197));
++    nir_def *zero = nir_ieq_imm(b, nir_ishl_imm(b, src[2], 1), 0);
++    nir_def *safe = nir_ult_imm(b, nir_iadd_imm(b, exp[2], 99), 220);
++    ok = nir_iand(b, ok, nir_ior(b, safe, zero));
++
++    for (unsigned i = 0; i < alu->def.num_components; i++) {
++        nir_def *x = nir_channel(b, src[0], i);
++        nir_def *y = nir_channel(b, src[1], i);
++        nir_def *z = nir_channel(b, src[2], i);
++        nir_push_if(b, nir_channel(b, ok, i));
++        nir_def *fast = cl_fma_ordinary(b, x, y, z);
++        nir_push_else(b, NULL);
++        nir_def *slow = cl_fma_full(b, x, y, z, nir_channel(b, exp[0], i),
++                                    nir_channel(b, exp[1], i), nir_channel(b, exp[2], i));
++        nir_pop_if(b, NULL);
++        res[i] = nir_if_phi(b, fast, slow);
++    }
++    b->fp_math_ctrl = saved;
++    return nir_vec(b, res, alu->def.num_components);
++}
++
++bool
++rusticl_lower_fma(nir_shader *shader)
++{
++    return shader->options->lower_ffma32 &&
++           nir_shader_lower_instructions(shader, cl_fma_filter, cl_fma_lower, NULL);
++}
+
+ /* OpenCL C 8.4 requires clamp(rint(layer), 0, layers - 1).
+  * Adreno's nearest sampler rounds 0.5 up. Round ties to even before

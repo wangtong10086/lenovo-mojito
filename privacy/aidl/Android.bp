@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "mojito-privacy-aidl",
+    srcs: [
+        "org/mojito/privacy/**/*.aidl",
+        "org/mojito/privacy/MojitoPrivacyClient.java",
+    ],
+    aidl: {
+        local_include_dirs: ["."],
+    },
+    sdk_version: "system_current",
+    min_sdk_version: "30",
+    // Keep server-side Stub ABI and APEX client wrapper when consumed by shrunk modules.
+    optimize: {
+        proguard_flags_files: ["privacy-aidl.proguard"],
+        export_proguard_flags_files: true,
+    },
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.permission",
+        "com.android.wifi",
+        "com.android.tethering",
+        "com.android.bt",
+        "com.android.mediaprovider",
+    ],
+    installable: false,
+    visibility: [
+        "//vendor/mojito/privacy:__subpackages__",
+        "//frameworks/base:__subpackages__",
+        "//packages/apps/Settings:__subpackages__",
+        "//packages/modules/Permission:__subpackages__",
+        "//packages/modules/Wifi:__subpackages__",
+        "//packages/modules/Connectivity:__subpackages__",
+        "//packages/modules/Bluetooth:__subpackages__",
+        "//packages/providers/ContactsProvider:__subpackages__",
+        "//packages/providers/CalendarProvider:__subpackages__",
+        "//packages/providers/MediaProvider:__subpackages__",
+    ],
+}

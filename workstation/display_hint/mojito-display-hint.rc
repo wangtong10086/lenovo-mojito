@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# The workstation cgroups already exist after post-fs-data. Only perfd
+# writes performance resources and every request has a positive timeout.
+service vendor.mojito-display-hint /vendor/bin/hw/mojito-display-hint
+    class late_start
+    user nobody
+    group nobody
+    restart_period 60

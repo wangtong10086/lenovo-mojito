@@ -1,0 +1,850 @@
+{
+  "FEX": {
+    "revision": "8e95a994a014b0e68fa38b7bf17d84987102e374",
+    "url": "https://github.com/FEX-Emu/FEX.git"
+  },
+  "FEX/External/fmt": {
+    "revision": "c07e2aa4b130b4fd359a1c6455a5201b17af01fa",
+    "url": "https://github.com/fmtlib/fmt.git"
+  },
+  "FEX/External/range-v3": {
+    "revision": "ca1388fb9da8e69314dda222dc7b139ca84e092f",
+    "url": "https://github.com/ericniebler/range-v3.git"
+  },
+  "FEX/External/unordered_dense": {
+    "revision": "3234af2c03549bc85656bfd3a86993bf1cd8aef1",
+    "url": "https://github.com/martinus/unordered_dense.git"
+  },
+  "FEX/External/xxhash": {
+    "revision": "e626a72bc2321cd320e953a0ccf1584cad60f363",
+    "url": "https://github.com/Cyan4973/xxHash.git"
+  },
+  "FEX/Source/Common/cpp-optparse": {
+    "revision": "9f94388a339fcbb0bc95c17768eb786c85988f6e",
+    "url": "https://github.com/Sonicadvance1/cpp-optparse"
+  },
+  "darling": {
+    "revision": "01484cb7838f6fab88ba8626919d07864b0e505c",
+    "url": "https://github.com/darlinghq/darling.git"
+  },
+  "darling/src/external/AvailabilityVersions": {
+    "revision": "a449891bbe9d315b407b69d150a698f7d08305a5",
+    "url": "https://github.com/darlinghq/darling-AvailabilityVersions"
+  },
+  "darling/src/external/BerkeleyDB": {
+    "revision": "560d65a757502131b1d2b1fdc88ebb42ae8bc3e6",
+    "url": "https://github.com/darlinghq/darling-BerkeleyDB.git"
+  },
+  "darling/src/external/Chess": {
+    "revision": "c25f4eea806b6c5a73a82b924a8511617ad66c81",
+    "url": "https://github.com/darlinghq/darling-Chess.git"
+  },
+  "darling/src/external/Console": {
+    "revision": "cfcdeada6ad2eee12c08418691125443925dd25e",
+    "url": "https://github.com/darlinghq/darling-Console.git"
+  },
+  "darling/src/external/DSTools": {
+    "revision": "b00f28f6d769f87267cf67783dc47644b216ed98",
+    "url": "https://github.com/darlinghq/darling-DSTools.git"
+  },
+  "darling/src/external/DirectoryService": {
+    "revision": "8bc6bf28934bdfe556f0e022ba4d4d23de74161f",
+    "url": "https://github.com/darlinghq/darling-DirectoryService.git"
+  },
+  "darling/src/external/Heimdal": {
+    "revision": "533e37d4996f8593d8470cae94e30e7efeff87ca",
+    "url": "https://github.com/darlinghq/darling-Heimdal.git"
+  },
+  "darling/src/external/IOKitTools": {
+    "revision": "df58be2f134f7adbdd3c760a165ad3501ee82fb5",
+    "url": "https://github.com/darlinghq/darling-IOKitTools.git"
+  },
+  "darling/src/external/IOKitUser": {
+    "revision": "28a92db248b87fb7490681b9c581879997839359",
+    "url": "https://github.com/darlinghq/darling-iokituser.git"
+  },
+  "darling/src/external/IOKitUser/darling/submodules/IOGraphics": {
+    "revision": "77bb7e70d23e94a3c6be083e1ec04ee11ce77298",
+    "url": "https://github.com/darlinghq/darling-IOGraphics.git"
+  },
+  "darling/src/external/IOKitUser/darling/submodules/IOHIDFamily": {
+    "revision": "84ee544e3321d8f5714c76b97ca0799cdaa46d54",
+    "url": "https://github.com/darlinghq/darling-IOHIDFamily.git"
+  },
+  "darling/src/external/IONetworkingFamily": {
+    "revision": "28af8153a216dc27fbbec884a2ffb72491e69ff8",
+    "url": "https://github.com/darlinghq/darling-IONetworkingFamily.git"
+  },
+  "darling/src/external/IOStorageFamily": {
+    "revision": "758faf3c8533404a27c6d833faa4029f1f5c5cb5",
+    "url": "https://github.com/darlinghq/darling-iostoragefamily.git"
+  },
+  "darling/src/external/Libinfo": {
+    "revision": "0f5de34bc0ea70d5179f8f677894d74609ec9f80",
+    "url": "https://github.com/darlinghq/darling-Libinfo.git"
+  },
+  "darling/src/external/MITKerberosShim": {
+    "revision": "ce2b2d2995a8ed725bb9ba0f66cf2c5122b15b72",
+    "url": "https://github.com/darlinghq/darling-MITKerberosShim.git"
+  },
+  "darling/src/external/OpenAL": {
+    "revision": "d4a20c7c4bebcbb035056de55da72c7bed5074ae",
+    "url": "https://github.com/darlinghq/darling-openal.git"
+  },
+  "darling/src/external/OpenAttributeGraph": {
+    "revision": "71edd692c7476407615b32bd3f5ad041c9564c13",
+    "url": "https://github.com/darlinghq/OpenAttributeGraph.git"
+  },
+  "darling/src/external/OpenAttributeGraph/Checkouts/swift": {
+    "revision": "42c0a0f7b02cc040c5a537fc5c577ca9b884dff8",
+    "url": "https://github.com/OpenSwiftUIProject/swift-runtime-headers.git"
+  },
+  "darling/src/external/OpenCombine": {
+    "revision": "1c6f02c7ed8140c0ba7a783aaddb6e0685a0037b",
+    "url": "https://github.com/darlinghq/OpenCombine.git"
+  },
+  "darling/src/external/OpenCoreGraphics": {
+    "revision": "df5ab4c4dcd0afc8fde978f6a0ad5228bb8aee17",
+    "url": "https://github.com/darlinghq/OpenCoreGraphics.git"
+  },
+  "darling/src/external/OpenDirectory": {
+    "revision": "d89fb597b17ca341108c61a75d32fbcc9fe57de7",
+    "url": "https://github.com/darlinghq/darling-opendirectory.git"
+  },
+  "darling/src/external/OpenLDAP": {
+    "revision": "4137fc9d250d37c3648ab0a092d413a22c9c0c4f",
+    "url": "https://github.com/darlinghq/darling-openldap.git"
+  },
+  "darling/src/external/OpenObservation": {
+    "revision": "51c52f318eb3278b1eaa8b724f50d1af9f9f8bae",
+    "url": "https://github.com/darlinghq/OpenObservation.git"
+  },
+  "darling/src/external/OpenRenderBox": {
+    "revision": "d545b41ea3184359fab4b6fe1e0ba031445aa1d4",
+    "url": "https://github.com/darlinghq/OpenRenderBox.git"
+  },
+  "darling/src/external/OpenSwiftUI": {
+    "revision": "3b8fae798fe019de2571ba9b747ebfc28687fc76",
+    "url": "https://github.com/darlinghq/OpenSwiftUI.git"
+  },
+  "darling/src/external/Quesa": {
+    "revision": "d0b54800893e3ebbe568b49731ec177090ac6558",
+    "url": "https://github.com/darlinghq/Quesa.git"
+  },
+  "darling/src/external/SecurityTokend": {
+    "revision": "f647caf5630d1ff268c83815de8414f1543b79dd",
+    "url": "https://github.com/darlinghq/darling-SecurityTokend.git"
+  },
+  "darling/src/external/SmartCardServices": {
+    "revision": "ec53ce56972565047a716ab166176f203f520393",
+    "url": "https://github.com/darlinghq/darling-SmartCardServices.git"
+  },
+  "darling/src/external/TextEdit": {
+    "revision": "22a7d06fa0edd0dd9f17210338ab0ff6f0f155f6",
+    "url": "https://github.com/darlinghq/darling-TextEdit.git"
+  },
+  "darling/src/external/WebKit": {
+    "revision": "5dd3f912c2337f4e64a07e95fc2a0950d3f9c334",
+    "url": "https://github.com/darlinghq/darling-webkit.git"
+  },
+  "darling/src/external/adv_cmds": {
+    "revision": "56dcf5ebeb822650d7929f666be58544b2391f6e",
+    "url": "https://github.com/darlinghq/darling-adv_cmds.git"
+  },
+  "darling/src/external/apr": {
+    "revision": "ab2f758779969e39e767544b5fa9f95187589609",
+    "url": "https://github.com/darlinghq/darling-apr.git"
+  },
+  "darling/src/external/architecture": {
+    "revision": "054cbc6639ab7dc9bbf5fe2b8783b1ee3c785de4",
+    "url": "https://github.com/darlinghq/darling-architecture"
+  },
+  "darling/src/external/awk": {
+    "revision": "85ab3b06abd78b4ec43bc7008d5c6b7ae4949974",
+    "url": "https://github.com/darlinghq/darling-awk.git"
+  },
+  "darling/src/external/bash": {
+    "revision": "6d6f512f726b7bedfbb209eb5d4f123bc187fa5a",
+    "url": "https://github.com/darlinghq/darling-bash.git"
+  },
+  "darling/src/external/basic_cmds": {
+    "revision": "48773dabbd37f528442efe371e695a5e72b90297",
+    "url": "https://github.com/darlinghq/darling-basic_cmds.git"
+  },
+  "darling/src/external/bc": {
+    "revision": "b6b727768ea8d9c39a3c80bac349e1d652722332",
+    "url": "https://github.com/darlinghq/darling-bc.git"
+  },
+  "darling/src/external/bind9": {
+    "revision": "7b229425c6a816bc4b316648cf401255135ffac3",
+    "url": "https://github.com/darlinghq/darling-bind9.git"
+  },
+  "darling/src/external/bomutils": {
+    "revision": "c2796cb074aa81e122b16a42164b62945de9a293",
+    "url": "https://github.com/darlinghq/bomutils.git"
+  },
+  "darling/src/external/bootstrap_cmds": {
+    "revision": "1e4960bc6d77b2ee6799894f8df743e6f1ecd3e7",
+    "url": "https://github.com/darlinghq/darling-bootstrap_cmds.git"
+  },
+  "darling/src/external/brotli": {
+    "revision": "717514a67b3f8abf53365d4471a102a60fff8ef5",
+    "url": "https://github.com/darlinghq/brotli.git"
+  },
+  "darling/src/external/bsm": {
+    "revision": "5fed21975e6f36ff7a2906697767b9d7725bacb5",
+    "url": "https://github.com/darlinghq/darling-bsm.git"
+  },
+  "darling/src/external/bzip2": {
+    "revision": "36cc6018c77ae09290a95a2ff9ed4c98c55df059",
+    "url": "https://github.com/darlinghq/darling-bzip2.git"
+  },
+  "darling/src/external/cctools": {
+    "revision": "4939165c9e0b7ead460aebe4e9210f653103e60d",
+    "url": "https://github.com/darlinghq/darling-cctools.git"
+  },
+  "darling/src/external/cctools-port": {
+    "revision": "538a29944ca9140a32806fb7108aae1fe67b9f34",
+    "url": "https://github.com/darlinghq/cctools-port.git"
+  },
+  "darling/src/external/cfnetwork": {
+    "revision": "8ea2501dafdac2e26b1615560d0b8bfa4efb1543",
+    "url": "https://github.com/darlinghq/darling-cfnetwork.git"
+  },
+  "darling/src/external/cocotron": {
+    "revision": "19f1da3c102de9b94a38dfc2799c332faca2676d",
+    "url": "https://github.com/darlinghq/darling-cocotron.git"
+  },
+  "darling/src/external/commoncrypto": {
+    "revision": "7a2737d19f3beab589778f292817aa9e3df7f3d5",
+    "url": "https://github.com/darlinghq/darling-commoncrypto.git"
+  },
+  "darling/src/external/compiler-rt": {
+    "revision": "b9cde1220085b4c669d1aff700f2db4ada979008",
+    "url": "https://github.com/darlinghq/darling-compiler-rt.git"
+  },
+  "darling/src/external/configd": {
+    "revision": "9ef8f0c7de132c3626791e3a23f212baa570e7e8",
+    "url": "https://github.com/darlinghq/darling-configd.git"
+  },
+  "darling/src/external/copyfile": {
+    "revision": "b5679e39e90f85719ecc32aa3d7db81c6aed1a80",
+    "url": "https://github.com/darlinghq/darling-copyfile.git"
+  },
+  "darling/src/external/corecrypto": {
+    "revision": "7f6bf9131335b1efdbda97bcc832cb9daf45027c",
+    "url": "https://github.com/darlinghq/darling-corecrypto.git"
+  },
+  "darling/src/external/corecrypto/tests/ctest": {
+    "revision": "4c49efda86692f5cad36bb32b53be63efcea6664",
+    "url": "https://github.com/darlinghq/ctest.git"
+  },
+  "darling/src/external/corefoundation": {
+    "revision": "1a31934995e8ea71603d129a965a51bcf7aa97e6",
+    "url": "https://github.com/darlinghq/darling-corefoundation.git"
+  },
+  "darling/src/external/corefoundation/submodules/swift-corelibs-foundation": {
+    "revision": "bec43f6507ca3f8373b51e97b1cfb80b58ce8845",
+    "url": "https://github.com/darlinghq/darling-swift-corelibs-foundation.git"
+  },
+  "darling/src/external/coretls": {
+    "revision": "7f7067f4f4b90aef1362028fbb0a309ae0c92a78",
+    "url": "https://github.com/darlinghq/darling-coretls.git"
+  },
+  "darling/src/external/crontabs": {
+    "revision": "70623f4f192da75364ed854d8bb03ed13a4a91f5",
+    "url": "https://github.com/darlinghq/darling-crontabs.git"
+  },
+  "darling/src/external/csu": {
+    "revision": "49877386689292ae616751256b01e38735aa3b4d",
+    "url": "https://github.com/darlinghq/darling-Csu.git"
+  },
+  "darling/src/external/cups": {
+    "revision": "d31f3a5701edec94b4e0bc09a249b3977b9c72ac",
+    "url": "https://github.com/darlinghq/darling-cups.git"
+  },
+  "darling/src/external/curl": {
+    "revision": "098513685a84ac6a7c1500ef448017b265694e20",
+    "url": "https://github.com/darlinghq/darling-curl.git"
+  },
+  "darling/src/external/darling-dmg": {
+    "revision": "a754d5dda0b0d2859fcfd43364434a669286014b",
+    "url": "https://github.com/darlinghq/darling-dmg.git"
+  },
+  "darling/src/external/darling-dmg/third_party/apfs-fuse": {
+    "revision": "34d487b20f50eac5728d24db240c38094124106c",
+    "url": "https://github.com/darlinghq/apfs-fuse.git"
+  },
+  "darling/src/external/darling-dmg/third_party/apfs-fuse/3rdparty/lzfse": {
+    "revision": "e634ca58b4821d9f3d560cdc6df5dec02ffc93fd",
+    "url": "https://github.com/lzfse/lzfse.git"
+  },
+  "darling/src/external/darlingserver": {
+    "revision": "3a74662d59e447a26efa0be149d4badc4cf72501",
+    "url": "https://github.com/darlinghq/darlingserver.git"
+  },
+  "darling/src/external/dbuskit": {
+    "revision": "c1333df9dcfee1fcbe2a4ada598d6109847d9418",
+    "url": "https://github.com/darlinghq/darling-dbuskit.git"
+  },
+  "darling/src/external/doc_cmds": {
+    "revision": "935ad4cfdcaaa8b97b01d0b7053bfe6caf4d4512",
+    "url": "https://github.com/darlinghq/darling-doc_cmds.git"
+  },
+  "darling/src/external/dolphin-ppc": {
+    "revision": "c2fff578c59be678074964c1ede0d698764ddd50",
+    "url": "https://github.com/darlinghq/darling-dolphin-ppc.git"
+  },
+  "darling/src/external/dtrace": {
+    "revision": "5cbac351abeed882265334d51dc2c8e6d68086cb",
+    "url": "https://github.com/darlinghq/darling-dtrace.git"
+  },
+  "darling/src/external/dyld": {
+    "revision": "3ecc3d2d4332a5c77c26cfd8522da5727324b957",
+    "url": "https://github.com/darlinghq/darling-dyld.git"
+  },
+  "darling/src/external/dynarmic": {
+    "revision": "c67ac6f4017c57b5c92beb63ac1bfdd32a15cb30",
+    "url": "https://github.com/darlinghq/dynarmic.git"
+  },
+  "darling/src/external/dynarmic/externals/biscuit": {
+    "revision": "8bd0f7538b9ed7bedf90e789ffbd9eaeb484b28d",
+    "url": "https://github.com/x86sim/biscuit.git"
+  },
+  "darling/src/external/dynarmic/externals/catch": {
+    "revision": "76f70b1403dbc0781216f49e20e45b71f7eccdd8",
+    "url": "https://github.com/x86sim/Catch2.git"
+  },
+  "darling/src/external/dynarmic/externals/fmt": {
+    "revision": "7b273fbb541c7c9058800bc613f4291274b2d26e",
+    "url": "https://github.com/x86sim/fmt.git"
+  },
+  "darling/src/external/dynarmic/externals/mcl": {
+    "revision": "5fc4beaf331037649b10625736b41365defb4f50",
+    "url": "https://github.com/x86sim/mcl.git"
+  },
+  "darling/src/external/dynarmic/externals/oaknut": {
+    "revision": "94c726ce0338b054eb8cb5ea91de8fe6c19f4392",
+    "url": "https://github.com/x86sim/oaknut.git"
+  },
+  "darling/src/external/dynarmic/externals/robin-map": {
+    "revision": "054ec5ad67440fcd65e0497e5a27ef31f53fcc7f",
+    "url": "https://github.com/x86sim/robin-map.git"
+  },
+  "darling/src/external/dynarmic/externals/xbyak": {
+    "revision": "8c0098b69f95d02dea47efcdd42ab5aa2d03c72d",
+    "url": "https://github.com/x86sim/xbyak.git"
+  },
+  "darling/src/external/dynarmic/externals/zycore": {
+    "revision": "0b2432ced0884fd152b471d97ecf0258ff4d859f",
+    "url": "https://github.com/x86sim/zycore-c.git"
+  },
+  "darling/src/external/dynarmic/externals/zydis": {
+    "revision": "bffbb610cfea643b98e87658b9058382f7522807",
+    "url": "https://github.com/x86sim/zydis.git"
+  },
+  "darling/src/external/dynarmic/externals/zydis/dependencies/zycore": {
+    "revision": "38d4f0285e6157ee840ea82a9b90aba71c8a705d",
+    "url": "https://github.com/zyantific/zycore-c"
+  },
+  "darling/src/external/energytrace": {
+    "revision": "e277fcfd430ddab2d8b52187cf480f2857629104",
+    "url": "https://github.com/darlinghq/darling-energytrace.git"
+  },
+  "darling/src/external/expat": {
+    "revision": "d50229d9e8407b7bc72af7bfe9af759cfca3fb73",
+    "url": "https://github.com/darlinghq/darling-expat.git"
+  },
+  "darling/src/external/file": {
+    "revision": "c6ee65265d253d24b1a496f8ca54b5e449fe108c",
+    "url": "https://github.com/darlinghq/darling-file.git"
+  },
+  "darling/src/external/file_cmds": {
+    "revision": "faa0d0e8b55a34a5d0ef262e68470ac4053995c3",
+    "url": "https://github.com/darlinghq/darling-file_cmds.git"
+  },
+  "darling/src/external/files": {
+    "revision": "4a1393fae163c977087f088bd2cf8319fc1822cd",
+    "url": "https://github.com/darlinghq/darling-files.git"
+  },
+  "darling/src/external/fmdb": {
+    "revision": "06ccf5a9a93ab6f44eec4e07ca6008f2864ada9e",
+    "url": "https://github.com/darlinghq/fmdb.git"
+  },
+  "darling/src/external/foundation": {
+    "revision": "b7d89345b0fdcd9960ef196655a5ea8d77ffb99c",
+    "url": "https://github.com/darlinghq/darling-foundation.git"
+  },
+  "darling/src/external/glut": {
+    "revision": "b53a2d8f0c6dc0c2052aef410a120d14ee553056",
+    "url": "https://github.com/darlinghq/darling-glut.git"
+  },
+  "darling/src/external/gnudiff": {
+    "revision": "071cd7d0996e63d89d7792b13374facdc89bf461",
+    "url": "https://github.com/darlinghq/darling-gnudiff.git"
+  },
+  "darling/src/external/gnutar": {
+    "revision": "1414bc8a8bd2e9dae701831e749febe2e2e84d68",
+    "url": "https://github.com/darlinghq/darling-gnutar.git"
+  },
+  "darling/src/external/gpatch": {
+    "revision": "49acc897e8cb832a26b7ac4d2f7db51d3c6ba037",
+    "url": "https://github.com/darlinghq/darling-gpatch.git"
+  },
+  "darling/src/external/grep": {
+    "revision": "36df621fb71affef3f577a97f48f3590cde70a90",
+    "url": "https://github.com/darlinghq/darling-grep.git"
+  },
+  "darling/src/external/groff": {
+    "revision": "10dd5a6be4915a99065bc15dfc6b6b1e9e1a2714",
+    "url": "https://github.com/darlinghq/darling-groff.git"
+  },
+  "darling/src/external/icu": {
+    "revision": "89b3618a521950763c46a3cea07c4e36e0cb3baf",
+    "url": "https://github.com/darlinghq/darling-icu.git"
+  },
+  "darling/src/external/installer": {
+    "revision": "c95fb2af16babef6284eb853e6f24c8f1a7a8df7",
+    "url": "https://github.com/darlinghq/darling-installer.git"
+  },
+  "darling/src/external/iokitd": {
+    "revision": "352a237b48a134191ee57c76384b0ad50c5e5fa1",
+    "url": "https://github.com/darlinghq/darling-iokitd.git"
+  },
+  "darling/src/external/iterm": {
+    "revision": "30ee3ecc303fadc58ec32a0b951b82ce851a0a85",
+    "url": "https://github.com/darlinghq/darling-iterm.git"
+  },
+  "darling/src/external/keymgr": {
+    "revision": "2b18215b122f6db25f3aa44ae3a9c7ff79704b5f",
+    "url": "https://github.com/darlinghq/darling-keymgr.git"
+  },
+  "darling/src/external/less": {
+    "revision": "e7bc6ea753e554b1672c6284a754e0b32382ab45",
+    "url": "https://github.com/darlinghq/darling-less.git"
+  },
+  "darling/src/external/libarchive": {
+    "revision": "998d739c602a1b35e2377ec9161e9c13d1d8604d",
+    "url": "https://github.com/darlinghq/darling-libarchive.git"
+  },
+  "darling/src/external/libauto": {
+    "revision": "563531b2c7b039d99429ea26b1c863262ef658ca",
+    "url": "https://github.com/darlinghq/darling-libauto.git"
+  },
+  "darling/src/external/libc": {
+    "revision": "87adbbbce188e97d2a557a97cb4000c5fde19620",
+    "url": "https://github.com/darlinghq/darling-Libc.git"
+  },
+  "darling/src/external/libclosure": {
+    "revision": "f87f5c58b5c0e107bca590555be4b644547aceae",
+    "url": "https://github.com/darlinghq/darling-libclosure.git"
+  },
+  "darling/src/external/libcxx": {
+    "revision": "bdf7aa12d20d217bf600f3e429e611d44d0c0bf8",
+    "url": "https://github.com/darlinghq/darling-libcxx.git"
+  },
+  "darling/src/external/libcxxabi": {
+    "revision": "8c786fcaf0847348bb81ae78cc9aae586a202710",
+    "url": "https://github.com/darlinghq/darling-libcxxabi.git"
+  },
+  "darling/src/external/libdispatch": {
+    "revision": "94f524d8904cb2c2a5999f1b49cd466186a109a8",
+    "url": "https://github.com/darlinghq/darling-libdispatch.git"
+  },
+  "darling/src/external/libedit": {
+    "revision": "47b72fdb3cdf8f9b8e373d7449b81be0c7ac3435",
+    "url": "https://github.com/darlinghq/darling-libedit.git"
+  },
+  "darling/src/external/libffi": {
+    "revision": "ecf5493fcdf5f7e55ff32f59348f8e17561ab331",
+    "url": "https://github.com/darlinghq/darling-libffi.git"
+  },
+  "darling/src/external/libiconv": {
+    "revision": "a1cf89163e2dba340bc9f075251f984446f89dd5",
+    "url": "https://github.com/darlinghq/darling-libiconv.git"
+  },
+  "darling/src/external/libkqueue": {
+    "revision": "338e47cc3f7d4fbcbb8c7a95a8ce2b0d1a14c31e",
+    "url": "https://github.com/darlinghq/darling-libkqueue.git"
+  },
+  "darling/src/external/liblzma": {
+    "revision": "9f53b9bcc4c8abf5d5a439d0bd21c34a62fb937f",
+    "url": "https://github.com/darlinghq/darling-liblzma.git"
+  },
+  "darling/src/external/libmalloc": {
+    "revision": "1bd6bfac66423d98db8a4eed67de732b92003c52",
+    "url": "https://github.com/darlinghq/darling-libmalloc.git"
+  },
+  "darling/src/external/libnetwork": {
+    "revision": "9156bb2422ede875b1538b0683ce4841d9d6d32a",
+    "url": "https://github.com/darlinghq/darling-libnetwork.git"
+  },
+  "darling/src/external/libnotify": {
+    "revision": "b01dce8283413efa50a7f6f672093254a656fd5d",
+    "url": "https://github.com/darlinghq/darling-Libnotify.git"
+  },
+  "darling/src/external/libpcap": {
+    "revision": "bd2c4e2e4abfee596fb88a25082db5ddda60f490",
+    "url": "https://github.com/darlinghq/darling-libpcap.git"
+  },
+  "darling/src/external/libplatform": {
+    "revision": "4c055c1a5558bacc12aa341660be47633c53af54",
+    "url": "https://github.com/darlinghq/darling-libplatform.git"
+  },
+  "darling/src/external/libpthread": {
+    "revision": "e45aaebbadb4401db5206ec8b37ea68c09c56708",
+    "url": "https://github.com/darlinghq/darling-libpthread.git"
+  },
+  "darling/src/external/libresolv": {
+    "revision": "f44516c70466761ea9b7b702957f70841b83118f",
+    "url": "https://github.com/darlinghq/darling-libresolv.git"
+  },
+  "darling/src/external/libressl-2.2.9": {
+    "revision": "3dc748158e797072f36bd89085a858b4c4f14ce5",
+    "url": "https://github.com/darlinghq/darling-libressl.git"
+  },
+  "darling/src/external/libressl-2.5.5": {
+    "revision": "28912278b83f3db5be396d73d19dbe7bea4ab978",
+    "url": "https://github.com/darlinghq/darling-libressl.git"
+  },
+  "darling/src/external/libressl-2.6.5": {
+    "revision": "a5eae3223f20977a4cc58c4af568b5faf12e2430",
+    "url": "https://github.com/darlinghq/darling-libressl.git"
+  },
+  "darling/src/external/libressl-2.8.3": {
+    "revision": "d54701dcbeb6f82ac09c9fc2b4bc920f972230c2",
+    "url": "https://github.com/darlinghq/darling-libressl.git"
+  },
+  "darling/src/external/libressl-3.3.6": {
+    "revision": "d613d5d9ce90f99e48fecd888fc3373684dd7647",
+    "url": "https://github.com/darlinghq/darling-libressl.git"
+  },
+  "darling/src/external/librpcsvc": {
+    "revision": "28ee8b1aed1434a4d4d6962f2d9f209aa333b774",
+    "url": "https://github.com/darlinghq/darling-librpcsvc.git"
+  },
+  "darling/src/external/libstdcxx": {
+    "revision": "380dd3362d5d98148a90f36311f593d5a945edd5",
+    "url": "https://github.com/darlinghq/darling-libstdcxx.git"
+  },
+  "darling/src/external/libsystem": {
+    "revision": "d7de4032b383c120f3952aadf334e32bc0126a6b",
+    "url": "https://github.com/darlinghq/darling-Libsystem.git"
+  },
+  "darling/src/external/libtelnet": {
+    "revision": "1ebd4eef48d06e6411ed2a0f60ba5d3fce5ab455",
+    "url": "https://github.com/darlinghq/darling-libtelnet.git"
+  },
+  "darling/src/external/libtrace": {
+    "revision": "892285cddb969d6e9372a753580c6901436ae19a",
+    "url": "https://github.com/darlinghq/darling-libtrace.git"
+  },
+  "darling/src/external/libunwind": {
+    "revision": "dc0d2ed79370de632b6ef56e3719dc2b355dadf8",
+    "url": "https://github.com/darlinghq/darling-libunwind.git"
+  },
+  "darling/src/external/libutil": {
+    "revision": "423b1cc3da30228714511ba1deca8d228401a697",
+    "url": "https://github.com/darlinghq/darling-libutil.git"
+  },
+  "darling/src/external/libxml2": {
+    "revision": "cc995e5c8bb1aba034609fb7a374d865d2247d00",
+    "url": "https://github.com/darlinghq/darling-libxml2.git"
+  },
+  "darling/src/external/libxpc": {
+    "revision": "091ae24134d0d16deca2c9ea2bd41a54c985bef4",
+    "url": "https://github.com/darlinghq/darling-libxpc.git"
+  },
+  "darling/src/external/libxpc/test/ctest": {
+    "revision": "cd46041baf3f131fe74032967566c7321adcaa01",
+    "url": "https://github.com/bvdberg/ctest.git"
+  },
+  "darling/src/external/libxslt": {
+    "revision": "09ce226d115ccd28b78683496cd6309fc722c369",
+    "url": "https://github.com/darlinghq/darling-libxslt.git"
+  },
+  "darling/src/external/lsof": {
+    "revision": "624f12f29eda02b05c4038ee87c10a1cd3800f27",
+    "url": "https://github.com/darlinghq/darling-lsof.git"
+  },
+  "darling/src/external/lzfse": {
+    "revision": "451f291743bb919cb1b78ced4110402fca52cf97",
+    "url": "https://github.com/darlinghq/lzfse.git"
+  },
+  "darling/src/external/mDNSResponder": {
+    "revision": "7b3293b6ed8381a5ef412665764cab9bf3c59d41",
+    "url": "https://github.com/darlinghq/darling-mDNSResponder.git"
+  },
+  "darling/src/external/mail_cmds": {
+    "revision": "b6efc8a78f31392bb0d152f1301fe6d0414bad21",
+    "url": "https://github.com/darlinghq/darling-mail_cmds.git"
+  },
+  "darling/src/external/man": {
+    "revision": "9af6690f3c7c3c713bb0a20ba1163d3c4278257d",
+    "url": "https://github.com/darlinghq/darling-man.git"
+  },
+  "darling/src/external/metal": {
+    "revision": "db99fbfa0bc45b992f96086cfffceb3e100f96b9",
+    "url": "https://github.com/darlinghq/darling-metal.git"
+  },
+  "darling/src/external/metal/deps/indium": {
+    "revision": "894df8d81142b4a2e4273d46c14a860919528586",
+    "url": "https://github.com/darlinghq/indium.git"
+  },
+  "darling/src/external/metal/deps/mslc": {
+    "revision": "ca7babe40d3386e6fa59059324b99fa7e04ae39f",
+    "url": "https://github.com/darlinghq/mslc.git"
+  },
+  "darling/src/external/misc_cmds": {
+    "revision": "85b24ec0e2625d75e7ee75b597b9134a49d18b1f",
+    "url": "https://github.com/darlinghq/darling-misc_cmds.git"
+  },
+  "darling/src/external/moira": {
+    "revision": "e9180ba7fca147a6a47c7dd3f58640eeef3e9b0a",
+    "url": "https://github.com/darlinghq/darling-moira.git"
+  },
+  "darling/src/external/multiversal": {
+    "revision": "c834df79f5c1174b52b9133f1d88a57bcd6ff299",
+    "url": "https://github.com/autc04/multiversal"
+  },
+  "darling/src/external/nano": {
+    "revision": "7514f5f1115fffedd8fc2095107ca86ff82c54d6",
+    "url": "https://github.com/darlinghq/darling-nano.git"
+  },
+  "darling/src/external/ncurses": {
+    "revision": "8aab5f656c0f7a655180a4a4090d560d4e4f1b5d",
+    "url": "https://github.com/darlinghq/darling-ncurses.git"
+  },
+  "darling/src/external/netcat": {
+    "revision": "0f53b25d04d433bf4052eede91ad0c0916ea6945",
+    "url": "https://github.com/darlinghq/darling-netcat.git"
+  },
+  "darling/src/external/network_cmds": {
+    "revision": "9a0a90e2021ecdde91986b91f65a236eda158023",
+    "url": "https://github.com/darlinghq/darling-network_cmds.git"
+  },
+  "darling/src/external/nghttp2": {
+    "revision": "1a1853837b4350d4393bd25e1e4cb6018ab2d918",
+    "url": "https://github.com/darlinghq/darling-nghttp2.git"
+  },
+  "darling/src/external/nghttp2/third-party/mruby": {
+    "revision": "7c91efc1ffda769a5f1a872c646c82b00698f1b8",
+    "url": "https://github.com/mruby/mruby"
+  },
+  "darling/src/external/nghttp2/third-party/neverbleed": {
+    "revision": "b967ca054f48a36f82d8fcdd32e54ec5144f2751",
+    "url": "https://github.com/tatsuhiro-t/neverbleed.git"
+  },
+  "darling/src/external/objc4": {
+    "revision": "284fe58b2355b71f8e20dd9d5576ec147f9e16f3",
+    "url": "https://github.com/darlinghq/darling-objc4.git"
+  },
+  "darling/src/external/openal-soft": {
+    "revision": "21fb637723111dc156680627951845576ceec7ad",
+    "url": "https://github.com/darlinghq/openal-soft.git"
+  },
+  "darling/src/external/openjdk": {
+    "revision": "5a541c1844a9508e48b3addaf2d38775683abb38",
+    "url": "https://github.com/darlinghq/openjdk.git"
+  },
+  "darling/src/external/openpam": {
+    "revision": "5e6f8a52898c3f656d935c633936576e076e3897",
+    "url": "https://github.com/darlinghq/darling-openpam.git"
+  },
+  "darling/src/external/openpam/darling/submodules/pam_modules": {
+    "revision": "46e4605a42f1323be70d4214e18fae8958caab21",
+    "url": "https://github.com/darlinghq/darling-pam_modules.git"
+  },
+  "darling/src/external/openssh": {
+    "revision": "ad13a67c9bcdc40dd793b3802faaa74b3773a819",
+    "url": "https://github.com/darlinghq/darling-openssh.git"
+  },
+  "darling/src/external/openssl": {
+    "revision": "cd0caf6354d29b0a5e58bf86fd4696096d6baaca",
+    "url": "https://github.com/darlinghq/darling-openssl.git"
+  },
+  "darling/src/external/openssl_certificates": {
+    "revision": "134cc530f87754ef98b009ed2a2215689ab4a390",
+    "url": "https://github.com/darlinghq/darling-openssl_certificates.git"
+  },
+  "darling/src/external/passwordserver_sasl": {
+    "revision": "fe3e7ec9e17e4c861647b477c294526e719368ef",
+    "url": "https://github.com/darlinghq/darling-passwordserver_sasl.git"
+  },
+  "darling/src/external/patch_cmds": {
+    "revision": "6562baaa41ab1c2e79b1121372373b2c4299c96d",
+    "url": "https://github.com/darlinghq/darling-patch_cmds.git"
+  },
+  "darling/src/external/pcre": {
+    "revision": "57553a9d98bff1711a8e9a450379879b737b4044",
+    "url": "https://github.com/darlinghq/darling-pcre.git"
+  },
+  "darling/src/external/perl": {
+    "revision": "ab3141614b8397fa1fa43ec353873c1d0fd3ade2",
+    "url": "https://github.com/darlinghq/darling-perl.git"
+  },
+  "darling/src/external/pyobjc": {
+    "revision": "559726c8e42cc5afc0a7a6c12c883f56d5aac607",
+    "url": "https://github.com/darlinghq/darling-pyobjc.git"
+  },
+  "darling/src/external/python": {
+    "revision": "24800cec23749653800350b765f5c90d0acf9601",
+    "url": "https://github.com/darlinghq/darling-python.git"
+  },
+  "darling/src/external/python_modules": {
+    "revision": "21889374ca8d3296380a8bb643674ad10b396bcb",
+    "url": "https://github.com/darlinghq/darling-python_modules.git"
+  },
+  "darling/src/external/remote_cmds": {
+    "revision": "3bb9f88724726d0d3073c04dfdc4785564113341",
+    "url": "https://github.com/darlinghq/darling-remote_cmds.git"
+  },
+  "darling/src/external/removefile": {
+    "revision": "3cd493871f27130f9cf64c31daab9cca2ee17726",
+    "url": "https://github.com/darlinghq/darling-removefile.git"
+  },
+  "darling/src/external/rsync": {
+    "revision": "f2cec82eb86f0e29113a2bf77726891a0dd1ec46",
+    "url": "https://github.com/darlinghq/darling-rsync.git"
+  },
+  "darling/src/external/ruby": {
+    "revision": "304954ad3bb63da3daeaabbb49d9210f606738f9",
+    "url": "https://github.com/darlinghq/darling-ruby.git"
+  },
+  "darling/src/external/screen": {
+    "revision": "e3b6cc4b5faf1dfb9bc7bec45ecff0496f390bcd",
+    "url": "https://github.com/darlinghq/darling-screen.git"
+  },
+  "darling/src/external/security": {
+    "revision": "0967d6e58ee6a8ab1b9a4b97eb1a38851d0ab240",
+    "url": "https://github.com/darlinghq/darling-security.git"
+  },
+  "darling/src/external/shell_cmds": {
+    "revision": "0898ceef526c0275cba3a893c21547f5979af88d",
+    "url": "https://github.com/darlinghq/darling-shell_cmds.git"
+  },
+  "darling/src/external/sqlite": {
+    "revision": "75a814c491d407967c9597af81ce91ca7ffbbba2",
+    "url": "https://github.com/darlinghq/darling-sqlite.git"
+  },
+  "darling/src/external/stanford-srp": {
+    "revision": "953671e1600801bf4133f64f185080e7a60ac00e",
+    "url": "https://github.com/darlinghq/stanford-srp.git"
+  },
+  "darling/src/external/swift": {
+    "revision": "7d3395114af4b36b80dffc8923633712d361608c",
+    "url": "https://github.com/darlinghq/darling-swift.git"
+  },
+  "darling/src/external/swift-argument-parser": {
+    "revision": "011f0c765fb46d9cac61bca19be0527e99c98c8b",
+    "url": "https://github.com/darlinghq/swift-argument-parser.git"
+  },
+  "darling/src/external/swift-cmark": {
+    "revision": "924936d0427cb25a61169739a7660230bffa6ea6",
+    "url": "https://github.com/darlinghq/swift-cmark.git"
+  },
+  "darling/src/external/swift-crypto": {
+    "revision": "3280a5f72874d2f73bf25551bbb64f524c76d834",
+    "url": "https://github.com/darlinghq/swift-crypto.git"
+  },
+  "darling/src/external/swift-foundation": {
+    "revision": "e4ad25f878140a776840acec65b65e17fd5dcf7c",
+    "url": "https://github.com/darlinghq/swift-foundation.git"
+  },
+  "darling/src/external/swift-log": {
+    "revision": "9c6fb14227f55d8f711ce3847dc2f419fb0ecacb",
+    "url": "https://github.com/darlinghq/swift-log.git"
+  },
+  "darling/src/external/swift-runtime-headers": {
+    "revision": "1a342606a41e828a903983111a358af7349a1e28",
+    "url": "https://github.com/darlinghq/swift-runtime-headers.git"
+  },
+  "darling/src/external/swift-system": {
+    "revision": "c8a44d836fe7913603e246acab7c528c2e780168",
+    "url": "https://github.com/apple/swift-system.git"
+  },
+  "darling/src/external/swift/overlays/AssetKit/vendor/AssetKit": {
+    "revision": "171ecb22b222cc4efb151e925a9dfd1539813808",
+    "url": "https://github.com/x86sim/AssetKit.git"
+  },
+  "darling/src/external/swift/overlays/AssetKit/vendor/h": {
+    "revision": "aa3626829160917d4378330617971977cbd78f5b",
+    "url": "https://github.com/rarestype/h.git"
+  },
+  "darling/src/external/swift/overlays/AssetKit/vendor/swift-png": {
+    "revision": "2d17c6c51c098628574c0383f1119892655a73a2",
+    "url": "https://github.com/tayloraswift/swift-png.git"
+  },
+  "darling/src/external/syslog": {
+    "revision": "c123c596b1e95b11da187fac5edf75ea840034dc",
+    "url": "https://github.com/darlinghq/darling-syslog.git"
+  },
+  "darling/src/external/system_cmds": {
+    "revision": "385db6bacee717e5d123799174fe2e65f7645c88",
+    "url": "https://github.com/darlinghq/darling-system_cmds.git"
+  },
+  "darling/src/external/tcsh": {
+    "revision": "ba86144f2269ca9c3404643e9723ca87af9044d5",
+    "url": "https://github.com/darlinghq/darling-tcsh.git"
+  },
+  "darling/src/external/text_cmds": {
+    "revision": "3edd740c82b8b87c17ec9cfaae7606f6176626df",
+    "url": "https://github.com/darlinghq/darling-text_cmds.git"
+  },
+  "darling/src/external/tinyusdz": {
+    "revision": "ec6514dcdf09902c27d404de1dfa3ed57b31b9a7",
+    "url": "https://github.com/darlinghq/darling-tinyusdz.git"
+  },
+  "darling/src/external/top": {
+    "revision": "4e27f81b5cfeef9d31d8fe5d938a80d26cca9ab5",
+    "url": "https://github.com/darlinghq/darling-top.git"
+  },
+  "darling/src/external/unar": {
+    "revision": "9748786a09c0c679d236825b2d2a30325ace5929",
+    "url": "https://github.com/darlinghq/darling-unar.git"
+  },
+  "darling/src/external/usertemplate": {
+    "revision": "ed83ba990f27ec3e273bf7daf65dcda13e8f74e2",
+    "url": "https://github.com/darlinghq/darling-usertemplate.git"
+  },
+  "darling/src/external/vim": {
+    "revision": "7f8da1dd66fc8f0654ebfa597b6013c8cf15185a",
+    "url": "https://github.com/darlinghq/darling-vim.git"
+  },
+  "darling/src/external/xar": {
+    "revision": "887bd4f42eb4ac9139a7f621b5811065aa86f3e3",
+    "url": "https://github.com/darlinghq/darling-xar.git"
+  },
+  "darling/src/external/xcbuild": {
+    "revision": "a903c6952fc5617816113cbb7b551ac701dba2ff",
+    "url": "https://github.com/darlinghq/xcbuild.git"
+  },
+  "darling/src/external/xcbuild/ThirdParty/googletest": {
+    "revision": "a2b8a8e07628e5fd60644b6dd99c1b5e7d7f1f47",
+    "url": "https://github.com/google/googletest.git"
+  },
+  "darling/src/external/xcbuild/ThirdParty/linenoise": {
+    "revision": "c894b9e59f02203dbe4e2be657572cf88c4230c3",
+    "url": "https://github.com/antirez/linenoise.git"
+  },
+  "darling/src/external/xnu": {
+    "revision": "767961c390a84d766c6f5627b58cc00fc12f90d1",
+    "url": "https://github.com/darlinghq/darling-xnu.git"
+  },
+  "darling/src/external/zip": {
+    "revision": "a59db3159d4632c6aaf4cb581e8a8742bf38d3c0",
+    "url": "https://github.com/darlinghq/darling-zip.git"
+  },
+  "darling/src/external/zlib": {
+    "revision": "f24da17e0b071cf40726b8fbc625d692558af668",
+    "url": "https://github.com/darlinghq/darling-zlib.git"
+  },
+  "darling/src/external/zsh": {
+    "revision": "e1a4d4f4d228e97e6e92e1e87832a39339717ef8",
+    "url": "https://github.com/darlinghq/darling-zsh.git"
+  },
+  "tcl": {
+    "revision": "0bac793f7e9b27b48fe873d84693618f37228bd5",
+    "url": "https://github.com/tcltk/tcl.git"
+  }
+}

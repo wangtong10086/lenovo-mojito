@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Assemble a clean arm64 Linux runtime with independent Darwin architecture builds."""
+import argparse
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+
+TOOLS = Path(__file__).resolve().parent
+DARWIN = Path("libexec/darling")
+HOST_LINKER = DARWIN / "Library/Developer/DarlingCLT/usr/bin/ld"
+Q = DARWIN / "System/Library/Frameworks/Quesa.framework"
+APPKIT = DARWIN / "System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+TCL = DARWIN / "System/Library/Frameworks/Tcl.framework"
+MACH = {b"\xce\xfa\xed\xfe": "<", b"\xcf\xfa\xed\xfe": "<",
+        b"\xfe\xed\xfa\xce": ">", b"\xfe\xed\xfa\xcf": ">"}
+ARM64, X64, X86, PPC = 0x100000c, 0x1000007, 7, 18
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def sha(p):
+    with p.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def thin(data):
+    order = MACH.get(data[:4])
+    require(order and len(data) >= 28, "bad Mach-O header")
+    cpu, sub, kind = struct.unpack_from(order + "III", data, 4)
+    return (cpu, sub), (kind, hashlib.sha256(data).digest())
+
+
+def slices(path):
+    """Index exact bytes per CPU and subtype, retaining arm64e when it is present."""
+    data = path.read_bytes()
+    if data[:4] in MACH:
+        return dict([thin(data)])
+    require(data[:4] == b"\xca\xfe\xba\xbe", f"not a universal binary: {path}")
+    n = int.from_bytes(data[4:8], "big")
+    end = 8 + 20 * n
+    require(0 < n <= 16 and end <= len(data), f"bad fat header: {path}")
+    seen, ranges = {}, []
+    for i in range(n):
+        cpu, sub, off, size, align = struct.unpack_from(">5I", data, 8 + i * 20)
+        require(align <= 30 and off % (1 << align) == 0 and off >= end and
+                off + size <= len(data) and all(off >= b or off + size <= a for a, b in ranges),
+                f"bad slice bounds: {path}")
+        ranges.append((off, off + size))
+        key, val = thin(data[off:off + size])
+        require(key == (cpu, sub) and key not in seen, f"duplicate or mislabeled slice: {path}")
+        seen[key] = val
+    return seen
+
+
+def kind(p):
+    s = p.lstat()
+    if stat.S_ISLNK(s.st_mode):
+        return "link"
+    if stat.S_ISDIR(s.st_mode):
+        return "dir"
+    require(stat.S_ISREG(s.st_mode), f"bad file type: {p}")
+    # Darwin's write(1) installs with setgid for a tty group. The workstation
+    # has no such privilege model. Strip the bit when copying this guest tool.
+    if s.st_mode & 0o6000:
+        require(p.parts[-5:] == ("libexec", "darling", "usr", "bin", "write") and
+                stat.S_IMODE(s.st_mode) == 0o2755, f"bad file mode: {p}")
+    with p.open("rb") as f:
+        head = f.read(20)
+    if head[:4] == b"\x7fELF":
+        require(head[4:6] == b"\x02\x01", f"expected a 64-bit LE ELF: {p}")
+        return "elf" + str(int.from_bytes(head[18:20], "little"))
+    if head[:4] in MACH or (head[:4] == b"\xca\xfe\xba\xbe" and
+                            int.from_bytes(head[4:8], "big") <= 16):
+        return "macho"
+    return "data"
+
+
+def combine(first, second, dest, lipo):
+    a, b = slices(first), slices(second)
+    require(all(a[k] == b[k] for k in a.keys() & b.keys()), f"conflicting Mach-O slices: {first}")
+    both = a | b
+    require(len({t for t, _ in both.values()}) == 1, f"different Mach-O types: {first}")
+    if both == a or both == b:
+        shutil.copy2(first if both == a else second, dest)
+    else:
+        require(not a.keys() & b.keys(), f"partially overlapping builds: {first}")
+        subprocess.run([lipo, "-create", first, second, "-output", dest], check=True)
+        shutil.copymode(first, dest)
+    require(slices(dest) == both, f"changed Mach-O slice: {dest}")
+    dest.chmod(first.stat().st_mode & 0o777)
+    return len(both)
+
+
+def index(tree):
+    files = {}
+    for entry in tree.rglob("*"):
+        require(entry.name.casefold() != "chess.app", "unexpected Chess bundle in " + str(tree))
+        files[entry.relative_to(tree)] = kind(entry)
+    return files
+
+
+def copy_member(src, dest, typ):
+    if typ == "dir":
+        dest.mkdir()
+    elif typ == "link":
+        dest.symlink_to(os.readlink(src))
+    else:
+        shutil.copy2(src, dest)
+        dest.chmod(src.stat().st_mode & 0o777)
+
+
+def assemble(arm, intel, native, out, lipo):
+    # All parents must have been created as directories here. Never descend into
+    # a link supplied by one build when processing paths from another build.
+    a, x, n = index(arm), index(intel), index(native)
+    jobs = []
+    for name in sorted(a.keys() | x.keys() | n.keys()):
+        kinds = {d[name] for d in (a, x, n) if name in d}
+        dst = out / name
+        if name == HOST_LINKER:
+            require(kinds == {"elf62"}, "unexpected replacement for host linker")
+            continue
+        if name in n and n[name] == "elf183":
+            require(kinds <= {"elf62", "elf183"}, f"unexpected host file at {name}")
+            copy_member(native / name, dst, n[name])
+            continue
+        require(len(kinds) == 1 and not any(k.startswith("elf") for k in kinds),
+                f"unresolved file types {kinds} for {name}")
+        typ = kinds.pop()
+        files = [root / name for root, members in ((arm, a), (intel, x), (native, n))
+                 if name in members]
+        if typ == "macho" and len(files) > 1:
+            require(len(files) == 2 and name not in n, f"unexpected Darwin file: {name}")
+            jobs.append((*files, dst, lipo))
+            continue
+        if len(files) > 1 and typ in ("link", "data"):
+            same = os.readlink if typ == "link" else sha
+            require(len({same(f) for f in files}) == 1, f"conflicting {typ} at {name}")
+        copy_member(files[0], dst, typ)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        counts = collections.Counter(pool.map(lambda task: combine(*task), jobs))
+    print("Matched Darwin files by slice count", sorted(counts.items()))
+
+
+def legacy_files(src, out):
+    # Upstream's optional PowerPC cross compiler is separate from the two
+    # normal builds. Only these hash-pinned classic components may come from
+    # the original installation. Never copy an old framework tree wholesale.
+    manifest = TOOLS / "darling-build/classic-20261221.sha256"
+    for line in manifest.read_text().splitlines():
+        digest, rel = line.split("  ", 1)
+        name = DARWIN / rel
+        require(not Path(rel).is_absolute() and ".." not in name.parts, f"unsafe path {rel}")
+        old, new = src / name, out / name
+        require(old.resolve(strict=True) == old and sha(old) == digest, f"legacy mismatch: {rel}")
+        require(new.resolve() == new and not new.exists(), f"legacy collision: {rel}")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        require(kind(old) in ("data", "macho"), f"bad classic input: {rel}")
+        shutil.copy2(old, new)
+        require(sha(new) == digest, f"legacy copy mismatch: {rel}")
+    (out / Q / "Versions/Current").symlink_to("A")
+    (out / Q / "Quesa").symlink_to("Versions/Current/Quesa")
+
+
+def validate(out):
+    required = {
+        APPKIT: {ARM64, X64, X86},
+        DARWIN / "usr/lib/dyld": {ARM64, X64, X86},
+        DARWIN / "usr/lib/native/libharfbuzz.dylib": {ARM64, X64, X86},
+        DARWIN / "System/Library/Frameworks/CoreText.framework/Versions/A/CoreText": {ARM64, X64, X86},
+        DARWIN / "usr/lib/native/libdarling-m68k.dylib": {ARM64, X64, X86, PPC},
+        DARWIN / "usr/lib/darling/libxtrace.dylib": {X64, X86},
+        DARWIN / "System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL": {ARM64, X64},
+        DARWIN / "System/Library/Frameworks/WebKit.framework/Versions/A/WebKit": {ARM64, X64},
+        TCL / "Versions/8.6/Tcl": {ARM64},
+    }
+    for path, cpus in required.items():
+        actual = {cpu for cpu, sub in slices(out / path)}
+        require(actual >= cpus, f"missing CPUs {cpus - actual} in {path}")
+    for elf in [Path("bin/darling"), Path("bin/darlingserver"), DARWIN / "bin/mldr",
+                DARWIN / "lib/libdarling-fexcore.so", DARWIN / "lib/libdarling-ppc.so",
+                DARWIN / "lib/libdarling-m68k.so"]:
+        require(kind(out / elf) == "elf183", f"missing native binary: {elf}")
+    require((out / TCL / "Resources/Scripts/init.tcl").is_file(), "missing Tcl resources")
+    subprocess.run([TOOLS / "verify-darling", "--stage", out], check=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    for name in ("arm64", "intel", "native", "classic", "tcl", "output"):
+        ap.add_argument("--" + name, type=Path, required=True)
+    ap.add_argument("--lipo", default="llvm-lipo-18")
+    args = ap.parse_args()
+    dest = args.output.absolute()
+    require(not os.path.lexists(dest), f"stage already exists: {dest}")
+    roots = [r.resolve(strict=True) for r in (args.arm64, args.intel, args.native,
+                                              args.classic, args.tcl)]
+    require(len(set(roots)) == 5 and all(p.is_dir() and p not in dest.resolve().parents
+                                        for p in roots), "expected five separate source directories")
+    arm, intel, native, classic, tcl = roots
+    lipo = shutil.which(args.lipo)
+    require(lipo, "llvm-lipo missing")
+    for tree, cpu in [(arm, ARM64), (intel, X64)]:
+        require(cpu in {c for c, s in slices(tree / APPKIT)}, f"wrong architecture in {tree}")
+    with tempfile.TemporaryDirectory(prefix=".darling-", dir=dest.parent) as tmp:
+        out = Path(tmp) / "stage"
+        out.mkdir()
+        assemble(arm, intel, native, out, lipo)
+        legacy_files(classic, out)
+        require((out / TCL).resolve() == out / TCL, "unexpected link around Tcl")
+        require(all(t in ("dir", "link", "macho", "data") for t in index(tcl).values()),
+                "unexpected ELF in Tcl")
+        shutil.copytree(tcl, out / TCL, symlinks=True)
+        validate(out)
+        require(not os.path.lexists(dest), f"stage already exists: {dest}")
+        out.rename(dest)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"merge-darling: {exc}")

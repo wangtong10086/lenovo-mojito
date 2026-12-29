@@ -1,0 +1,42 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Recovery init configuration for Lenovo Legion Y900 13 (TB522FU / mojito, SM8750P / sun)
+# Includes stock SM8750 dwc3_msm peripheral-mode switch and mandatory ktz8869b guard.
+#
+
+on early-init
+    # Restore the policy labels on recovery security metadata.
+    restorecon_recursive /product/etc/security
+
+on early-fs
+    write /proc/sys/walt/sched_lib_name "recovery,Updater,updater,update_engine_sideload"
+    write /proc/sys/walt/sched_lib_mask_force 255
+
+on init
+    setprop sys.usb.configfs 1
+    # Ensure backlight-bias I2C driver is bound before backlight write / DRM recovery UI
+    wait /sys/class/leds/ktz8869b 15
+    write /sys/class/backlight/panel0-backlight/brightness 200
+
+on property:ro.boot.usbcontroller=*
+    setprop sys.usb.controller ${ro.boot.usbcontroller}
+    wait /sys/bus/platform/devices/${ro.boot.usb.dwc3_msm:-a600000.ssusb}/mode
+    write /sys/bus/platform/devices/${ro.boot.usb.dwc3_msm:-a600000.ssusb}/mode peripheral
+    wait /sys/class/udc/${ro.boot.usbcontroller} 1
+
+on fs
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+
+on boot
+    setprop sys.usb.config adb
+
+# Override default recovery service to guarantee ktz8869b probe completion
+# before the first DRM crtc_commit.
+service recovery /system/bin/sh /system/bin/recovery-wrapper.sh
+    override
+    socket recovery stream 422 system system
+    seclabel u:r:recovery:s0
+    user root

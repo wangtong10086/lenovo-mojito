@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<config>
+    <!-- The signed pilot is updated offline by its paired host. Keep the
+         existing system package and its data during the transition. -->
+    <component-override package="org.lineageos.updater">
+        <component class=".UpdatesActivity" enabled="false" />
+        <component class=".preferences.PreferencesActivity" enabled="false" />
+        <component class=".UpdaterReceiver" enabled="false" />
+        <component class=".controller.UpdaterService" enabled="false" />
+        <component class=".ExportUpdateService" enabled="false" />
+    </component-override>
+</config>

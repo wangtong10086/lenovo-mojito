@@ -1,0 +1,58 @@
+diff --git a/service/Android.bp b/service/Android.bp
+index 3bd14718d57e5ce82b25acc4966ed42abbb15ca9..70ba7dd672346416c8c3eed2c056398b924ce1dc 100644
+--- a/service/Android.bp
++++ b/service/Android.bp
+@@ -225,6 +225,7 @@ java_library {
+         "commercial-common",
+         "MultiPacProcessor-api",
+         "MultiProxyHandler-api",
++        "mojito-privacy-aidl",
+     ],
+     apex_available: ["com.android.tethering"],
+     lint: {
+diff --git a/service/src/com/android/server/ConnectivityService.java b/service/src/com/android/server/ConnectivityService.java
+index 7682d5082635aeaa6f36c555c51f0ab2c17932c6..a4cbcf0cfbbfb36811efe66501fee7a380972432 100644
+--- a/service/src/com/android/server/ConnectivityService.java
++++ b/service/src/com/android/server/ConnectivityService.java
+@@ -484,6 +484,7 @@ import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+ import java.util.function.Predicate;
+ import java.util.stream.Collectors;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * @hide
+@@ -3659,12 +3660,30 @@ public class ConnectivityService extends IConnectivityManager.Stub
+     @Override
+     public NetworkCapabilities getNetworkCapabilities(Network network, String callingPackageName,
+             @Nullable String callingAttributionTag) {
+-        mAppOpsManager.checkPackage(mDeps.getCallingUid(), callingPackageName);
++        final int callingUid = mDeps.getCallingUid();
++        mAppOpsManager.checkPackage(callingUid, callingPackageName);
+         enforceAccessPermission();
+-        return createWithSensitiveInfoSanitizedIfNecessaryWhenParceled(
++        final int mojitoNet = MojitoPrivacyClient.evaluate(
++                callingUid, callingPackageName, "NETWORK", "CONNECT",
++                "connectivity.getNetworkCapabilities");
++        if (mojitoNet == MojitoPrivacyClient.ACTION_DENY) {
++            return null;
++        }
++        NetworkCapabilities nc = createWithSensitiveInfoSanitizedIfNecessaryWhenParceled(
+                 getNetworkCapabilitiesInternal(network),
+                 false /* includeLocationSensitiveInfo */,
+-                getCallingPid(), mDeps.getCallingUid(), callingPackageName, callingAttributionTag);
++                getCallingPid(), callingUid, callingPackageName, callingAttributionTag);
++        if (nc != null) {
++            final int mojitoWifi = MojitoPrivacyClient.evaluate(
++                    callingUid, callingPackageName, "WIFI_INFO", "READ",
++                    "connectivity.getNetworkCapabilities");
++            if (mojitoWifi == MojitoPrivacyClient.ACTION_DENY
++                    || mojitoWifi == MojitoPrivacyClient.ACTION_MOCK) {
++                nc = new NetworkCapabilities(nc);
++                nc.setTransportInfo(null);
++            }
++        }
++        return nc;
+     }
+ 
+     @Override

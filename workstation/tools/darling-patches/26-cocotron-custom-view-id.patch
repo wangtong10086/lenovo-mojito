@@ -1,0 +1,20 @@
+diff --git a/AppKit/nib.subproj/NSCustomView.m b/AppKit/nib.subproj/NSCustomView.m
+index 663f4f3..a95afdf 100644
+--- a/AppKit/nib.subproj/NSCustomView.m
++++ b/AppKit/nib.subproj/NSCustomView.m
+@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <objc/runtime.h>
+
+ @interface NSView (NSCustomViewAutoLayoutState)
++- (void) _restoreViewIdentifierFromCoder: (NSCoder *) coder;
+ - (void) _decodeAutoLayoutStateFromKeyedCoder: (NSKeyedUnarchiver *) coder;
+ @end
+
+@@ -67,6 +68,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+             if ([coder containsValueForKey: @"NSTag"])
+                 NS_EXTRA(NSView, newView)->_tag = [coder decodeIntForKey: @"NSTag"];
++            [newView _restoreViewIdentifierFromCoder: coder];
+             NSArray *subviews = [coder decodeObjectForKey: @"NSSubviews"];
+
+             // For some unknown reason custom view subviews are presented in

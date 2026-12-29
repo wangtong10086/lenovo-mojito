@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check out the upstream runtime revisions or export a curated corresponding-source supplement."""
+import argparse
+from collections import Counter
+import hashlib
+import io
+import json
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+LOCK = Path(__file__).resolve().parent.parent / "locks/runtime-repos.json"
+MEDIA = set("aac aif aiff alac ape flac m4a m4v mkv mov mp3 mp4 mpg mpeg opus ogg oga ogv wav wma webm mid midi caf au "
+            "aifc pcm snd mp2 h264 h265 yuv vp8 vp9 ivf flv ac3 mka weba rtp rtpdump pcap pcapng rawpkts".split())
+PACKED = set("apk ipa zip jar rar 7z gz tgz xz bz2 tar dmg iso rpm deb cab zst uu".split())
+SKIP = MEDIA | PACKED | set("img dylib exe dll class obj apk so o a pdb p12 pfx pk8 pem der jks key kdb keystore mobileprovision".split())
+TESTS = re.compile(r"^(?:test|testcases|tests|unittests|regress|fuzz|fuzzing|benchmarks?|examples?|samples?|"
+                   r"layouttests|testdata|test_data|testsuites?|test-files|securitytests|apexd_testdata|"
+                   r"seedcorpus|shared_regressions|demo|demos|mock)$", re.I)
+LICENSE = re.compile(r"^(?:copyright|copying|licen[cs]es?|notices?|authors|legal|patents?|credits|acknowledgements)([._ -].*)?$", re.I)
+MARKER = re.compile(br"-----BEGIN (?:\w+ )?PRIVATE KEY-----[\s\\rn\x22]+[a-zA-Z0-9+/=]{40,}")
+BINARY = (b"\x7fELF", b"MZ\x90\0", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+          b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"PK\x03\x04", b"!<arch>\n",
+          b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+def git(base, *args):
+    return subprocess.check_output(["git", "-C", base, *args], stdin=subprocess.DEVNULL).decode().strip()
+
+
+def paths(name, args):
+    root, *rest = name.split("/")
+    if any(part in ("", ".", "..", ".git") for part in name.split("/")):
+        raise ValueError("Unsafe submodule path")
+    default = {"darling": "darling", "FEX": "build-native-arm64/fex-src", "tcl": "tcl8.6.19"}
+    base = args.tcl if root == "tcl" and args.tcl else args.work / default[root]
+    return base.joinpath(*rest)
+
+
+def checkout(name, item, args):
+    location = paths(name, args)
+    url, rev = item["url"], item["revision"]
+    if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/?", url) or not re.fullmatch("[0-9a-f]{40}", rev):
+        raise ValueError("Invalid repository lock " + name)
+    if location.resolve() != location.absolute():
+        raise ValueError("Use a working directory without symlinks")
+    if args.fetch and not (location / ".git").exists():
+        if location.exists() and any(location.iterdir()):
+            raise ValueError("Refusing to overwrite " + str(location))
+        location.parent.mkdir(exist_ok=True, parents=True)
+        print("Fetching", name, rev, flush=True)
+        with tempfile.TemporaryDirectory(dir=location.parent, prefix=".revision-") as tmp:
+            checkout = Path(tmp) / "source"
+            checkout.mkdir()
+            git(checkout, "init", "-q", "-b", "mojito")
+            git(checkout, "remote", "add", "origin", url)
+            for attempt in range(4):
+                try:
+                    git(checkout, "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+                        "fetch", "-q", "--depth=1", "--no-tags", "origin", rev)
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(2 ** attempt)
+            git(checkout, "checkout", "-q", "--detach", rev)
+            checkout.rename(location)
+    if not (location / ".git").exists() or git(location, "rev-parse", "HEAD") != rev:
+        raise ValueError("Wrong baseline in " + name)
+    return location
+
+
+def filter_path(p):
+    if p.parts[:3] == ("external", "cronet", "tot"):
+        return "unused-variant"
+    if LICENSE.fullmatch(p.name):
+        return None
+    if (p.parts[:4] == ("packages", "modules", "Virtualization", "guest") and
+            "kernel" in p.parts[4:] and (p.name.startswith("kernel-") or p.name == "System.map")):
+        return "guest-prebuilt"
+    if p.parts[:5] == ("system", "extras", "simpleperf", "scripts", "bin"):
+        return "host-prebuilt"
+    if p.parts[:4] == ("darling", "src", "external", "Chess"):
+        return "unused-example"
+    if (p.parts[:5] == ("external", "cronet", "stable", "net", "data") or
+            p.parts[:4] == ("external", "aac", "rust", "bitstreams") or
+            "/libwebrtc/Source/webrtc/data/" in p.as_posix()):
+        return "fixtures"
+    if set(p.parts) & {".github", ".gitlab", ".git", ".circleci", ".azure-pipelines"}:
+        return "ci"
+    if any(TESTS.fullmatch(s) for s in p.parts[:-1]):
+        return "fixtures"
+    if p.suffix[1:].lower() in SKIP:
+        return "archive-or-binary"
+    if p.suffix.lower() in (".ttf", ".ttc", ".woff", ".woff2", ".otf") and "nimbus-sans" not in p.parts:
+        return "font"
+    return None
+
+
+def export(source, prefix, commit, archive, links, omitted, stats):
+    # Git emits only immutable committed files, never the developer checkout, work log or keys.
+    with subprocess.Popen(["git", "-C", source, "archive", "--format=tar", commit],
+                          stdout=subprocess.PIPE) as gitstream:
+        try:
+            with tarfile.open(mode="r|", fileobj=gitstream.stdout, bufsize=1 << 20) as tar:
+                for item in tar:
+                    if item.isdir():
+                        continue
+                    rel = prefix + "/" + item.name
+                    p = PurePosixPath(rel)
+                    if p.as_posix() != rel or ".." in p.parts or ".git" in p.parts or not rel.isprintable():
+                        raise ValueError("Nonportable name " + repr(rel))
+                    skip = filter_path(p)
+                    if skip:
+                        stats[skip] += 1
+                        continue
+                    if item.issym():
+                        target = posixpath.normpath(posixpath.join(p.parent.as_posix(), item.linkname))
+                        if (not target.startswith(prefix.split("/")[0] + "/") or
+                                not item.linkname.isprintable() or item.linkname.startswith("/")):
+                            omitted.append(["external-link", rel])
+                        else:
+                            links[rel] = item.linkname
+                        continue
+                    if not item.isfile():
+                        raise ValueError("Unexpected source entry " + rel)
+                    if item.size > 128 << 20:
+                        raise ValueError("Unexpected source file size " + rel)
+                    data = tar.extractfile(item).read()
+                    if data.startswith(BINARY) or MARKER.search(data):
+                        omitted.append(["fixture", rel])
+                        continue
+                    meta = tarfile.TarInfo(rel)
+                    meta.size = len(data)
+                    meta.mode = 0o755 if item.mode & 0o111 else 0o644
+                    archive.addfile(meta, io.BytesIO(data))
+                    stats["source"] += 1
+                    stats["source_bytes"] += len(data)
+        finally:
+            gitstream.stdout.close()
+        if gitstream.wait():
+            raise RuntimeError("git archive failed in " + prefix)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--tcl", type=Path)
+    p.add_argument("--fetch", action="store_true", help="fetch the upstream checkouts into a new workspace")
+    p.add_argument("--pack", type=Path, help="raw corresponding-source supplement, before the patch series")
+    args = p.parse_args()
+    repos = json.loads(LOCK.read_text())
+    if len(repos) != 212:
+        raise ValueError("Unexpected runtime lock")
+    verified = {k: checkout(k, v, args) for k, v in sorted(repos.items())}
+    print("Verified", len(verified), "runtime source revisions", flush=True)
+    if not args.pack:
+        return
+    stats, links, omitted = Counter(), {}, []
+    with args.pack.open("xb") as out, subprocess.Popen(
+            ["zstd", "-q", "-T2", "-6", "--check", "-c"], stdin=subprocess.PIPE, stdout=out) as z:
+        try:
+            with tarfile.open(mode="w|", bufsize=1 << 20, fileobj=z.stdin) as archive:
+                for n, (k, d) in enumerate(verified.items(), 1):
+                    export(d, k, repos[k]["revision"], archive, links, omitted, stats)
+                    if n % 20 == 0:
+                        print(n, "projects", stats["source"], "files", flush=True)
+                extra = {"runtime-links.json": links, "runtime-repos.json": repos,
+                         "runtime-omissions.json": omitted, "runtime-statistics.json": stats}
+                for name, obj in extra.items():
+                    data = (json.dumps(obj, sort_keys=True, indent=2) + "\n").encode()
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+        finally:
+            z.stdin.close()
+        if z.wait():
+            raise RuntimeError("Source compression error")
+    print(dict(stats), len(links), "links stored as data", len(omitted), "omissions for review")
+
+
+if __name__ == "__main__":
+    main()

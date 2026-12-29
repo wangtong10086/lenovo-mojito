@@ -1,0 +1,33 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Pen support & screen-off tap-to-wake procfs nodes (verified in live touchscreen-service.rc)
+genfscon proc /support_pen u:object_r:proc_pen:s0
+genfscon proc /pen_wakeup_switch u:object_r:proc_pen:s0
+
+# Wireless stylus TX power supply (exact canonical sysfs path verified live in tb522fu_hw_nodes.txt)
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/88c000.i2c/i2c-11/11-0041/power_supply u:object_r:sysfs_pen_battery:s0
+
+# Only the pen adapter has a DT alias (11). The other nine adapters probe in
+# parallel, so the ring at 880000.i2c / 0x6a can move between boots. Match
+# each adapter number on this board without labeling any other I2C device.
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-12/12-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-13/13-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-14/14-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-15/15-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-16/16-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-17/17-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-18/18-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-19/19-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/880000.i2c/i2c-20/20-006a/leds/aw22xxx_led u:object_r:sysfs_aw22xxx:s0
+
+# TB522FU charge gate only. Leave USB input, voltage and battery health controls with the HAL.
+genfscon sysfs /devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/battery/charging_enable u:object_r:sysfs_battery_maintenance:s0
+
+# SM8750P thermal-engine-v2 user-case control node (verified in thermal-engine-v2 & init.target.rc)
+genfscon sysfs /devices/system/cpu/cpu0/thermal/control u:object_r:sysfs_thermal_control:s0
+
+# Magnetic pen rail Hall sensor (dhall_och1909.ko, one-shot cold-boot read by LenovoPenUEventBridge)
+genfscon sysfs /devices/virtual/hall/och1909 u:object_r:sysfs_pen_hall:s0

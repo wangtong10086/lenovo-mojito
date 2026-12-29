@@ -1,0 +1,833 @@
+Support cl_khr_gl_event and order CL and GL work across multiple queues.
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -677,6 +677,8 @@
+ /* Expected external use of the resource: */
+ #define PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE  (1 << 1)
+ #define PIPE_HANDLE_USAGE_SHADER_WRITE       (1 << 2)
++/* The importer supplies acquire fences or waits through another API. */
++#define PIPE_HANDLE_USAGE_EXPLICIT_ACQUIRE   (1 << 3)
+
+ /**
+  * pipe_image_view access flags.
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1230,6 +1230,7 @@
+    bool is_buffer;
+    bool exportable;
+    bool exportable_dmabuf;
++   bool explicit_acquire;
+
+    /* TODO: this should be a union */
+    int handle;
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2180,6 +2180,7 @@
+       else
+          tc_buffer_disable_cpu_storage(pres);
+       res->obj->immutable_handle = true;
++      res->obj->explicit_acquire = usage & PIPE_HANDLE_USAGE_EXPLICIT_ACQUIRE;
+       res->internal_format = whandle->format;
+    }
+
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -461,7 +461,11 @@
+          cdt->swapchain->images[res->obj->dt_idx].layout = res->layout;
+       }
+    }
+-   if (res->obj->exportable_dmabuf && queue_import) {
++   /* A CL consumer of shared GL storage already has the producer's
++    * explicit fence. A later implicit fence may depend on this very
++    * batch, e.g. GL work submitted after clEnqueueReleaseGLObjects.
++    */
++   if (res->obj->exportable_dmabuf && queue_import && !res->obj->explicit_acquire) {
+       simple_mtx_lock(&ctx->bs->exportable_lock);
+       for (struct zink_resource *r = res; r; r = zink_resource(r->base.b.next)) {
+          VkSemaphore sem = zink_screen_export_dmabuf_semaphore(zink_screen(ctx->base.screen), r);
+--- a/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
+@@ -366,6 +366,7 @@
+         depth: u16,
+         array_size: u16,
+         support_image: bool,
++        explicit: bool,
+     ) -> Option<PipeResourceOwned> {
+         let mut tmpl = pipe_resource::default();
+         let mut handle = winsys_handle {
+@@ -396,7 +397,16 @@
+
+         unsafe {
+             PipeResourceOwned::new(
+-                self.screen().resource_from_handle.unwrap()(self.pipe(), &tmpl, &mut handle, 0),
++                self.screen().resource_from_handle.unwrap()(
++                    self.pipe(),
++                    &tmpl,
++                    &mut handle,
++                    if explicit {
++                        PIPE_HANDLE_USAGE_EXPLICIT_ACQUIRE
++                    } else {
++                        0
++                    },
++                ),
+                 false,
+             )
+         }
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -13,7 +13,6 @@
+ use crate::impl_cl_type_trait;
+
+ use mesa_rust::pipe::context::RWFlags;
+-use mesa_rust::pipe::fence::FenceFd;
+ use mesa_rust::pipe::resource::*;
+ use mesa_rust::pipe::screen::ResourceType;
+ use mesa_rust::util;
+@@ -665,6 +664,7 @@
+                     gl_props.depth,
+                     gl_props.array_size,
+                     enable_bind_as_image,
++                    true,
+                 )
+                 .ok_or(CL_OUT_OF_RESOURCES)?;
+
+@@ -674,10 +674,6 @@
+         Ok(res)
+     }
+
+-    pub fn flush_gl_mem_objects(&self, mem_objects: &[Mem]) -> CLResult<Option<FenceFd>> {
+-        let gl_ctx = self.gl_ctx_manager.as_ref().ok_or(CL_INVALID_CONTEXT)?;
+-        gl_ctx.flush(mem_objects)
+-    }
+ }
+
+ impl Drop for Context {
+--- a/src/gallium/frontends/rusticl/core/memory.rs
++++ b/src/gallium/frontends/rusticl/core/memory.rs
+@@ -936,6 +936,7 @@
+                 1,
+                 1,
+                 false,
++                false,
+             ).ok_or(CL_INVALID_PROPERTY)?;
+             Allocation::new(HashMap::from([(dev, res)]), 0, ptr::null_mut())
+         } else if let Some((svm_ptr, ref svm_alloc)) = svm {
+@@ -1098,6 +1099,7 @@
+                 image_desc.image_depth as u16,
+                 image_desc.image_array_size as u16,
+                 writable,
++                false,
+             ).ok_or(CL_INVALID_PROPERTY)?;
+             let (row, layer) = res.dma_buf_pitches().ok_or(CL_OUT_OF_RESOURCES)?;
+             let row = row as usize;
+--- a/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
++++ b/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
+@@ -39,6 +39,98 @@
+
+ #include "rusticl_nir.h"
+
++// Linux sync_files link an exact GL fence to one or more CL events. Use
++// epoll to allow events to complete out of order across GL contexts.
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#include <sys/ioctl.h>
++#include <poll.h>
++#include <errno.h>
++#define __user
++#include "freedreno/vulkan/msm_kgsl.h"
++#undef __user
++
++static inline int
++rusticl_gl_fence_status(int fd)
++{
++   struct pollfd pfd = { .fd = fd, .events = POLLIN };
++   int ret;
++   do {
++      ret = poll(&pfd, 1, 0);
++   } while (ret < 0 && errno == EINTR);
++   return ret == 0 ? 0 : pfd.revents == POLLIN ? 1 : -1;
++}
++
++static inline int
++rusticl_gl_monitor(void)
++{
++   return epoll_create1(EPOLL_CLOEXEC);
++}
++
++static inline int
++rusticl_gl_stop_fd(void)
++{
++   return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++}
++
++static inline void
++rusticl_gl_stop(int fd)
++{
++   while (eventfd_write(fd, 1) && errno == EINTR)
++      ;
++}
++
++static inline bool
++rusticl_gl_watch(int ep, int fd)
++{
++   struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.fd = fd };
++   return epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0;
++}
++
++static inline int
++rusticl_gl_next(int ep, bool *ok)
++{
++   struct epoll_event ev;
++   int ret;
++   do {
++      ret = epoll_wait(ep, &ev, 1, -1);
++   } while (ret < 0 && errno == EINTR);
++   if (ret < 0)
++      return -1;
++   epoll_ctl(ep, EPOLL_CTL_DEL, ev.data.fd, NULL);
++   *ok = ev.events == EPOLLIN;
++   return ev.data.fd;
++}
++
++// A separate timeline per pending release prevents out-of-order completion
++// on different CL queues from accidentally signalling each other's waits.
++static inline int
++rusticl_gl_timeline(int kgsl, uint32_t *id)
++{
++   struct kgsl_timeline_create create = {0};
++   if (ioctl(kgsl, IOCTL_KGSL_TIMELINE_CREATE, &create))
++      return -1;
++   *id = create.id;
++   struct kgsl_timeline_fence_get get = { .seqno = 1, .timeline = *id, .handle = -1 };
++   if (ioctl(kgsl, IOCTL_KGSL_TIMELINE_FENCE_GET, &get) || get.handle < 0) {
++      ioctl(kgsl, IOCTL_KGSL_TIMELINE_DESTROY, id);
++      return -1;
++   }
++   return get.handle;
++}
++
++static inline void
++rusticl_gl_signal(int kgsl, uint32_t id)
++{
++   struct kgsl_timeline_val val = { .seqno = 1, .timeline = id };
++   struct kgsl_timeline_signal sig = {
++      .timelines = (uintptr_t)&val, .count = 1, .timelines_size = sizeof(val)
++   };
++   while (ioctl(kgsl, IOCTL_KGSL_TIMELINE_SIGNAL, &sig) && errno == EINTR)
++      ;
++   ioctl(kgsl, IOCTL_KGSL_TIMELINE_DESTROY, &id);
++}
++
+ // Optional VA connection. Resolve only an already loaded VA library, so
+ // OpenCL-only programs do not load libva or any of its display frontends.
+ #include <dlfcn.h>
+--- a/src/gallium/frontends/rusticl/core/gl.rs
++++ b/src/gallium/frontends/rusticl/core/gl.rs
+@@ -6,6 +6,7 @@
+ use crate::core::context::*;
+ use crate::core::device::*;
+ use crate::core::format::*;
++use crate::core::event::Event;
+ use crate::core::memory::*;
+ use crate::core::queue::*;
+ use crate::core::util::*;
+@@ -25,7 +26,13 @@
+ use std::mem;
+ use std::os::raw::c_void;
+ use std::ptr;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex, OnceLock};
++use std::fs::File;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use mesa_rust_gen::{
++    rusticl_gl_fence_status, rusticl_gl_monitor, rusticl_gl_next, rusticl_gl_signal,
++    rusticl_gl_stop, rusticl_gl_stop_fd, rusticl_gl_timeline, rusticl_gl_watch,
++};
+
+ type CLGLMappings = Option<HashMap<PipeResourceOwned, PipeResourceOwned>>;
+
+@@ -148,7 +155,104 @@
+     GLX(*mut _XDisplay, *mut __GLXcontextRec),
+ }
+
++type Watched = Arc<Mutex<Option<HashMap<i32, (OwnedFd, Arc<Event>)>>>>;
++
++struct GLMonitor {
++    ep: Arc<OwnedFd>,
++    stop: Arc<OwnedFd>,
++    pending: Watched,
++}
++
++fn owned_fd(fd: i32) -> CLResult<OwnedFd> {
++    if fd < 0 {
++        return Err(CL_OUT_OF_RESOURCES);
++    }
++    // SAFETY: callers transfer one freshly allocated fd on success.
++    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
++}
++
++impl GLMonitor {
++    fn new() -> CLResult<Self> {
++        let ep = Arc::new(owned_fd(unsafe { rusticl_gl_monitor() })?);
++        let stop = Arc::new(owned_fd(unsafe { rusticl_gl_stop_fd() })?);
++        if !unsafe { rusticl_gl_watch(ep.as_raw_fd(), stop.as_raw_fd()) } {
++            return Err(CL_OUT_OF_RESOURCES);
++        }
++        let pending: Watched = Arc::new(Mutex::new(Some(HashMap::new())));
++        let monitor = Self {
++            ep: ep.clone(),
++            stop: stop.clone(),
++            pending: pending.clone(),
++        };
++        std::thread::Builder::new()
++            .name("rusticl-gl-sync".into())
++            .spawn(move || loop {
++                let mut ok = false;
++                let fd = unsafe { rusticl_gl_next(ep.as_raw_fd(), &mut ok) };
++                if fd == stop.as_raw_fd() {
++                    break;
++                }
++                if fd < 0 {
++                    let failed = pending.lock().unwrap().take().unwrap();
++                    for (_, ev) in failed.into_values() {
++                        ev.set_user_status(CL_OUT_OF_RESOURCES);
++                    }
++                    break;
++                }
++                let task = pending.lock().unwrap().as_mut().unwrap().remove(&fd);
++                if let Some((_, ev)) = task {
++                    // Never invoke user callbacks under the monitor lock.
++                    ev.set_user_status(if ok {
++                        CL_COMPLETE as i32
++                    } else {
++                        CL_OUT_OF_RESOURCES
++                    });
++                }
++            })
++            .map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
++        Ok(monitor)
++    }
++
++    fn add(&self, fd: OwnedFd, event: Arc<Event>) -> CLResult<()> {
++        let mut pending = self.pending.lock().unwrap();
++        let tasks = pending.as_mut().ok_or(CL_OUT_OF_RESOURCES)?;
++        if !unsafe { rusticl_gl_watch(self.ep.as_raw_fd(), fd.as_raw_fd()) } {
++            return Err(CL_OUT_OF_RESOURCES);
++        }
++        tasks.insert(fd.as_raw_fd(), (fd, event));
++        Ok(())
++    }
++}
++
++impl Drop for GLMonitor {
++    fn drop(&mut self) {
++        unsafe { rusticl_gl_stop(self.stop.as_raw_fd()) }
++    }
++}
++
++// Raw GL names are opaque. No GL entry point is called from a CL worker.
++// The unlink function only drops an atomic reference on an exported payload.
++pub enum GLDependency {
++    Link(cl_GLsync, unsafe extern "C" fn(GLsync)),
++    Release(Arc<File>, u32),
++}
++
++unsafe impl Send for GLDependency {}
++
++impl Drop for GLDependency {
++    fn drop(&mut self) {
++        unsafe {
++            match self {
++                Self::Link(sync, unlink) => unlink(*sync),
++                Self::Release(kgsl, id) => rusticl_gl_signal(kgsl.as_raw_fd(), *id),
++            }
++        }
++    }
++}
++
+ pub struct GLCtxManager {
++    monitor: OnceLock<CLResult<GLMonitor>>,
++    kgsl: OnceLock<CLResult<Arc<File>>>,
+     pub interop_dev_info: mesa_glinterop_device_info,
+     pub xplat_manager: XPlatManager,
+     gl_ctx: GLCtx,
+@@ -166,9 +270,10 @@
+         gl_context: *mut c_void,
+         glx_display: *mut _XDisplay,
+         egl_display: EGLDisplay,
++        create: bool,
+     ) -> CLResult<Option<Self>> {
+         let mut info = mesa_glinterop_device_info {
+-            version: 4,
++            version: if create { MESA_GLINTEROP_CL_EVENTS } else { 4 },
+             ..Default::default()
+         };
+
+@@ -197,6 +302,8 @@
+             }
+
+             Ok(Some(GLCtxManager {
++                monitor: OnceLock::new(),
++                kgsl: OnceLock::new(),
+                 gl_ctx: GLCtx::EGL(egl_display.cast(), gl_context),
+                 interop_dev_info: info,
+                 xplat_manager: xplat_manager,
+@@ -215,6 +322,8 @@
+             }
+
+             Ok(Some(GLCtxManager {
++                monitor: OnceLock::new(),
++                kgsl: OnceLock::new(),
+                 gl_ctx: GLCtx::GLX(glx_display.cast(), gl_context.cast()),
+                 interop_dev_info: info,
+                 xplat_manager: xplat_manager,
+@@ -232,6 +341,122 @@
+             ..Default::default()
+         };
+
++        self.request(exports_in, &mut flush_out)?;
++        Ok((fd != -1).then(|| FenceFd { fd }))
++    }
++
++    pub fn link(&self, context: &Arc<Context>, sync: cl_GLsync) -> CLResult<Arc<Event>> {
++        if self.interop_dev_info.version != MESA_GLINTEROP_CL_EVENTS {
++            return Err(CL_INVALID_CONTEXT);
++        }
++        let mut fd = -1;
++        let mut out = mesa_glinterop_flush_out {
++            version: MESA_GLINTEROP_CL_EVENTS,
++            operation: MESA_GLINTEROP_CL_LINK,
++            link: sync,
++            fence_fd: &mut fd,
++            ..Default::default()
++        };
++        let mut input = mesa_glinterop_export_in {
++            version: 2,
++            ..Default::default()
++        };
++        self.request(std::slice::from_mut(&mut input), &mut out)?;
++        let unlink = out.unlink_sync.ok_or(CL_INVALID_GL_OBJECT)?;
++        let link = GLDependency::Link(sync, unlink);
++        let ev = Event::new_external(context.clone(), Some(link));
++        if fd == -1 {
++            ev.set_user_status(CL_COMPLETE as i32);
++        } else {
++            let fd = owned_fd(fd)?;
++            match unsafe { rusticl_gl_fence_status(fd.as_raw_fd()) } {
++                1 => ev.set_user_status(CL_COMPLETE as i32),
++                0 => self
++                    .monitor
++                    .get_or_init(GLMonitor::new)
++                    .as_ref()
++                    .map_err(|e| *e)?
++                    .add(fd, ev.clone())?,
++                _ => return Err(CL_OUT_OF_RESOURCES),
++            }
++        }
++        Ok(ev)
++    }
++
++    pub fn acquire(
++        &self,
++        context: &Arc<Context>,
++        objects: &[Mem],
++        deps: &mut Vec<Arc<Event>>,
++    ) -> CLResult<()> {
++        let Some(fence) = self.flush(objects)? else {
++            return Ok(());
++        };
++        match unsafe { rusticl_gl_fence_status(fence.fd) } {
++            1 => return Ok(()),
++            0 => (),
++            _ => return Err(CL_OUT_OF_RESOURCES),
++        }
++        // Multiple CL queues can share a single Vulkan queue. Submitting a
++        // vkQueueSubmit wait here can block a producer from another CL
++        // queue whose work has not yet been submitted. Wake the CL queue
++        // instead. This also covers CPU transfers before a GPU dispatch.
++        let event = Event::new_external(context.clone(), None);
++        let fd = owned_fd(mem::ManuallyDrop::new(fence).fd)?;
++        self.monitor
++            .get_or_init(GLMonitor::new)
++            .as_ref()
++            .map_err(|e| *e)?
++            .add(fd, event.clone())?;
++        deps.push(event);
++        Ok(())
++    }
++
++    pub fn release(&self, objects: &[Mem]) -> CLResult<Option<GLDependency>> {
++        if self.interop_dev_info.version != MESA_GLINTEROP_CL_EVENTS || objects.is_empty() {
++            return Ok(None);
++        }
++        let mut input: Vec<_> = objects
++            .iter()
++            .map(|obj| obj.gl_obj.as_ref().unwrap().props)
++            .collect();
++        let mut fd = -1;
++        let mut out = mesa_glinterop_flush_out {
++            version: MESA_GLINTEROP_CL_EVENTS,
++            operation: MESA_GLINTEROP_CL_RELEASE,
++            fence_fd: &mut fd,
++            ..Default::default()
++        };
++        // Skip timeline allocation if there is no current GL share group.
++        self.request(&mut input, &mut out)?;
++        if fd != 1 {
++            return Ok(None);
++        }
++        let kgsl = self
++            .kgsl
++            .get_or_init(|| {
++                File::options()
++                    .read(true)
++                    .write(true)
++                    .open("/dev/kgsl-3d0")
++                    .map(Arc::new)
++                    .map_err(|_| CL_OUT_OF_RESOURCES)
++            })
++            .clone()?;
++        let mut id = 0;
++        let fence = owned_fd(unsafe { rusticl_gl_timeline(kgsl.as_raw_fd(), &mut id) })?;
++        let dep = GLDependency::Release(kgsl, id);
++        fd = fence.as_raw_fd();
++        out.fence_fd = &mut fd;
++        self.request(&mut input, &mut out)?;
++        Ok(Some(dep))
++    }
++
++    fn request(
++        &self,
++        exports_in: &mut [mesa_glinterop_export_in],
++        out: &mut mesa_glinterop_flush_out,
++    ) -> CLResult<()> {
+         let err = match self.gl_ctx {
+             GLCtx::EGL(disp, ctx) => {
+                 let egl_flush_objects_func = self
+@@ -245,7 +470,7 @@
+                         ctx.cast(),
+                         exports_in.len() as u32,
+                         exports_in.as_mut_ptr(),
+-                        &mut flush_out,
++                        out,
+                     )
+                 }
+             }
+@@ -261,7 +486,7 @@
+                         ctx.cast(),
+                         exports_in.len() as u32,
+                         exports_in.as_mut_ptr(),
+-                        &mut flush_out,
++                        out,
+                     )
+                 }
+             }
+@@ -271,11 +496,7 @@
+             return Err(interop_to_cl_error(err));
+         }
+
+-        if fd != -1 {
+-            Ok(Some(FenceFd { fd: fd }))
+-        } else {
+-            Ok(None)
+-        }
++        Ok(())
+     }
+
+     pub fn export_object(
+--- a/src/gallium/frontends/rusticl/core/event.rs
++++ b/src/gallium/frontends/rusticl/core/event.rs
+@@ -4,6 +4,7 @@
+ use crate::api::icd::*;
+ use crate::api::types::*;
+ use crate::core::context::*;
++use crate::core::gl::GLDependency;
+ use crate::core::queue::*;
+ use crate::impl_cl_type_trait;
+
+@@ -39,6 +40,7 @@
+
+ #[derive(Default)]
+ struct EventMutState {
++    interop: Option<Box<GLDependency>>,
+     status: cl_int,
+     cbs: [Vec<EventCB>; 3],
+     work: Option<EventSig>,
+@@ -82,21 +84,30 @@
+         })
+     }
+
+-    pub fn new_user(context: Arc<Context>) -> Arc<Event> {
++    pub fn new_external(context: Arc<Context>, link: Option<GLDependency>) -> Arc<Event> {
+         Arc::new(Self {
+             base: CLObjectBase::new(RusticlTypes::Event),
+             context: context,
+             queue: None,
+-            cmd_type: CL_COMMAND_USER,
++            cmd_type: if link.is_some() {
++                CL_COMMAND_GL_FENCE_SYNC_OBJECT_KHR
++            } else {
++                CL_COMMAND_USER
++            },
+             deps: Vec::new(),
+             state: Mutex::new(EventMutState {
+                 status: CL_SUBMITTED as cl_int,
++                interop: link.map(Box::new),
+                 ..Default::default()
+             }),
+             cv: Condvar::new(),
+         })
+     }
+
++    pub fn signal_gl_on_completion(&self, signal: GLDependency) {
++        self.state().interop = Some(Box::new(signal));
++    }
++
+     fn state(&self) -> MutexGuard<'_, EventMutState> {
+         self.state.lock().unwrap()
+     }
+@@ -110,6 +121,11 @@
+
+         // signal on completion or an error
+         if new <= CL_COMPLETE as cl_int {
++            // Publish completion before allowing GL to read or map the
++            // released storage, even on queues with no user-visible event.
++            if self.cmd_type == CL_COMMAND_RELEASE_GL_OBJECTS {
++                drop(lock.interop.take());
++            }
+             self.cv.notify_all();
+         }
+
+@@ -308,6 +324,10 @@
+     // This abuses the fact that `Arc::into_inner` only succeeds when there is one strong reference
+     // so we turn a recursive drop chain into a drop list for events having no other references.
+     fn drop(&mut self) {
++        // Unlink while the context still pins the GL dispatch library.
++        if self.cmd_type == CL_COMMAND_GL_FENCE_SYNC_OBJECT_KHR {
++            drop(self.state.get_mut().unwrap().interop.take());
++        }
+         if self.deps.is_empty() {
+             return;
+         }
+--- a/src/gallium/frontends/rusticl/api/event.rs
++++ b/src/gallium/frontends/rusticl/api/event.rs
+@@ -46,7 +46,7 @@
+ unsafe impl CLInfo<cl_profiling_info> for cl_event {
+     fn query(&self, q: cl_profiling_info, v: CLInfoValue) -> CLResult<CLInfoRes> {
+         let event = Event::ref_from_raw(*self)?;
+-        if event.cmd_type == CL_COMMAND_USER {
++        if event.queue.is_none() {
+             // CL_PROFILING_INFO_NOT_AVAILABLE [...] if event is a user event object.
+             return Err(CL_PROFILING_INFO_NOT_AVAILABLE);
+         }
+@@ -63,10 +63,17 @@
+     }
+ }
+
++#[cl_entrypoint(clCreateEventFromGLsyncKHR)]
++fn create_event_from_gl_sync(context: cl_context, sync: cl_GLsync) -> CLResult<cl_event> {
++    let c = Context::arc_from_raw(context)?;
++    let gl = c.gl_ctx_manager.as_ref().ok_or(CL_INVALID_CONTEXT)?;
++    Ok(gl.link(&c, sync)?.into_cl())
++}
++
+ #[cl_entrypoint(clCreateUserEvent)]
+ fn create_user_event(context: cl_context) -> CLResult<cl_event> {
+     let c = Context::arc_from_raw(context)?;
+-    Ok(Event::new_user(c).into_cl())
++    Ok(Event::new_external(c, None).into_cl())
+ }
+
+ #[cl_entrypoint(clRetainEvent)]
+@@ -140,6 +147,10 @@
+ #[cl_entrypoint(clSetUserEventStatus)]
+ fn set_user_event_status(event: cl_event, execution_status: cl_int) -> CLResult<()> {
+     let e = Event::ref_from_raw(event)?;
++
++    if !e.is_user() {
++        return Err(CL_INVALID_EVENT);
++    }
+
+     // CL_INVALID_VALUE if the execution_status is not CL_COMPLETE or a negative integer value.
+     if execution_status != CL_COMPLETE as cl_int && execution_status > 0 {
+--- a/src/gallium/frontends/rusticl/api/icd.rs
++++ b/src/gallium/frontends/rusticl/api/icd.rs
+@@ -164,7 +164,7 @@
+     // clCreateSubDevicesEXT: None,
+     // clRetainDeviceEXT: None,
+     // clReleaseDeviceEXT: None,
+-    // clCreateEventFromGLsyncKHR: None,
++    clCreateEventFromGLsyncKHR: Some(clCreateEventFromGLsyncKHR),
+     clCreateSubDevices: Some(clCreateSubDevices),
+     clRetainDevice: Some(clRetainDevice),
+     clReleaseDevice: Some(clReleaseDevice),
+@@ -553,6 +553,8 @@
+         // cl_khr_external_semaphore_sync_fd
+         "clReImportSemaphoreSyncFdKHR" => cl_ext_func!(clReImportSemaphoreSyncFdKHR: clReImportSemaphoreSyncFdKHR_fn),
+
++        // cl_khr_gl_event
++        "clCreateEventFromGLsyncKHR" => cl_ext_func!(clCreateEventFromGLsyncKHR: clCreateEventFromGLsyncKHR_fn),
+         // cl_khr_gl_sharing
+         "clCreateFromGLBuffer" => cl_ext_func!(clCreateFromGLBuffer: clCreateFromGLBuffer_fn),
+         "clCreateFromGLRenderbuffer" => cl_ext_func!(clCreateFromGLRenderbuffer: clCreateFromGLRenderbuffer_fn),
+--- a/src/gallium/frontends/rusticl/api/util.rs
++++ b/src/gallium/frontends/rusticl/api/util.rs
+@@ -483,6 +483,21 @@
+     num_events_in_wait_list: cl_uint,
+     event_wait_list: *const cl_event,
+ ) -> CLResult<Vec<Arc<Event>>> {
++    let events = acquire_event_list_from_cl(q, num_events_in_wait_list, event_wait_list)?;
++    if events
++        .iter()
++        .any(|e| e.cmd_type == CL_COMMAND_GL_FENCE_SYNC_OBJECT_KHR)
++    {
++        return Err(CL_INVALID_EVENT);
++    }
++    Ok(events)
++}
++
++pub fn acquire_event_list_from_cl(
++    q: &Queue,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++) -> CLResult<Vec<Arc<Event>>> {
+     // CL_INVALID_EVENT_WAIT_LIST if event_wait_list is NULL and num_events_in_wait_list > 0, or
+     // event_wait_list is not NULL and num_events_in_wait_list is 0, or if event objects in
+     // event_wait_list are not valid events.
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -672,6 +672,7 @@
+
+         if self.is_gl_sharing_supported() {
+             add_ext(1, 0, 0, "cl_khr_gl_sharing");
++            add_ext(1, 0, 0, "cl_khr_gl_event");
+             add_ext(0, 0, 0, "cl_intel_va_api_media_sharing");
+             add_ext(1, 0, 1, "cl_khr_external_memory");
+             add_ext(1, 0, 0, "cl_khr_external_memory_dma_buf");
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -9,14 +9,13 @@
+ use crate::api::util::*;
+ use crate::core::context::Context;
+ use crate::core::device::*;
+-use crate::core::event::EventSig;
++use crate::core::event::{Event, EventSig};
+ use crate::core::format::*;
+ use crate::core::gl::*;
+ use crate::core::memory::*;
+ use crate::core::queue::*;
+ use crate::rusticl_warn_once;
+
+-use mesa_rust_gen::pipe_fd_type;
+ use mesa_rust_util::properties::{MultiValProperties, Properties};
+ use mesa_rust_util::ptr::*;
+ use mesa_rust_util::static_assert;
+@@ -3404,7 +3403,7 @@
+     event: *mut cl_event,
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+-    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
++    let mut evs = acquire_event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+     let objs = MemBase::arcs_from_arr(mem_objects, num_objects)?;
+     let gl_ctx_manager = &q.context.gl_ctx_manager;
+
+@@ -3426,21 +3425,17 @@
+     // will complete before execution of any OpenCL commands following the clEnqueueAcquireGLObjects
+     // which affect or access any of those memory objects. If a non-NULL event object is returned,
+     // it will report completion only after completion of such OpenGL commands.
+-    let fence_fd = q.context.flush_gl_mem_objects(&objs)?;
++    gl_ctx_manager
++        .as_ref()
++        .unwrap()
++        .acquire(&q.context, &objs, &mut evs)?;
+     create_and_queue(
+         q,
+         CL_COMMAND_ACQUIRE_GL_OBJECTS,
+         evs,
+         event,
+         false,
+-        Box::new(move |_, ctx| {
+-            if let Some(fence_fd) = fence_fd {
+-                ctx.import_fence(&fence_fd, pipe_fd_type::PIPE_FD_TYPE_NATIVE_SYNC)
+-                    .ok_or(CL_OUT_OF_RESOURCES)?
+-                    .gpu_wait(ctx)
+-            }
+-            copy_cube_to_slice(ctx, &objs)
+-        }),
++        Box::new(move |_, ctx| copy_cube_to_slice(ctx, &objs)),
+     )
+ }
+
+@@ -3468,14 +3463,29 @@
+         return Err(CL_INVALID_GL_OBJECT);
+     }
+
+-    create_and_queue(
+-        q,
++    if evs.iter().any(|e| e.is_error()) {
++        return Err(CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST);
++    }
++    let signal = gl_ctx_manager.as_ref().unwrap().release(&objs)?;
++    let e = Event::new(
++        &q,
+         CL_COMMAND_RELEASE_GL_OBJECTS,
+         evs,
+-        event,
+-        false,
+         Box::new(move |_, ctx| copy_slice_to_cube(ctx, &objs)),
+-    )
++    );
++    let implicit = signal.is_some();
++    if let Some(dep) = signal {
++        e.signal_gl_on_completion(dep);
++    }
++    q.queue(e.clone());
++    if implicit {
++        // GL may consume the memory immediately, without a clFlush.
++        q.flush(false)?;
++    }
++    if !event.is_null() {
++        unsafe { event.write(e.into_cl()) };
++    }
++    Ok(())
+ }
+
+ #[cl_entrypoint(clCreateFromVA_APIMediaSurfaceINTEL)]
+--- a/src/gallium/frontends/rusticl/api/context.rs
++++ b/src/gallium/frontends/rusticl/api/context.rs
+@@ -99,7 +99,7 @@
+         }
+     }
+
+-    let gl_ctx_manager = GLCtxManager::new(gl_context, glx_display, egl_display)?;
++    let gl_ctx_manager = GLCtxManager::new(gl_context, glx_display, egl_display, false)?;
+     unsafe {
+         gl_ctx_manager
+             .ok_or(CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR)?
+@@ -167,6 +167,17 @@
+         }
+     }
+
++    // cl_khr_gl_sharing forbids this property even when set to false.
++    if props
++        .get(&(CL_CONTEXT_INTEROP_USER_SYNC as cl_context_properties))
++        .is_some()
++        && [CL_GL_CONTEXT_KHR, CL_GLX_DISPLAY_KHR, CL_EGL_DISPLAY_KHR]
++            .iter()
++            .any(|k| props.get(&(*k as cl_context_properties)).is_some())
++    {
++        return Err(CL_INVALID_PROPERTY);
++    }
++
+     // Duplicate devices specified in devices are ignored.
+     let mut devs = unsafe { slice::from_raw_parts(devices, num_devices as usize) }.to_owned();
+     devs.sort();
+@@ -187,7 +198,7 @@
+         }
+     }
+
+-    let gl_ctx_manager = GLCtxManager::new(gl_context, glx_display, egl_display)?;
++    let gl_ctx_manager = GLCtxManager::new(gl_context, glx_display, egl_display, true)?;
+     if let Some(gl_ctx_manager) = &gl_ctx_manager {
+         // errcode_ret returns CL_INVALID_OPERATION if a context was specified as described above
+         // and any of the following conditions hold:

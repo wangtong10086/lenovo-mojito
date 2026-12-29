@@ -1,0 +1,12 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public properties shared across system_ext and vendor domains.
+# Every property type added here MUST also be listed in sepolicy/private/compat/202404/202404.ignore.cil.
+#
+
+system_public_prop(vendor_battery_debug_prop)
+system_public_prop(lenovo_pen_high_touch_polling_prop)
+system_public_prop(lenovo_camera_prop)
+system_public_prop(lenovo_lgsi_common_prop)

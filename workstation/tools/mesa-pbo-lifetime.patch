@@ -1,0 +1,132 @@
+Fix lifetime of asynchronous PBO readback specializations (Mesa MIT).
+Keep the base NIR alive through all clone jobs. A worker may finish
+building a clone after the final read without the frontend ever creating
+a driver state. Release those two kinds of resource independently and
+avoid inspecting a worker's output before its completion fence.
+
+--- a/src/mesa/state_tracker/st_pbo_compute.c
++++ b/src/mesa/state_tracker/st_pbo_compute.c
+@@ -25,6 +25,7 @@
+  */
+
+ #include <stdbool.h>
++#include <stdatomic.h>
+ #include "main/image.h"
+ #include "main/pbo.h"
+
+@@ -45,10 +46,10 @@
+
+ struct pbo_spec_async_data {
+    uint32_t data[4]; //must be first
+-   bool created;
+    unsigned uses;
+    struct util_queue_fence fence;
+-   nir_shader *nir;
++   struct pbo_async_data *parent;
++   nir_shader *nir; /* owned clone until consumed by the driver */
+    void *cs;
+ };
+
+@@ -817,12 +818,10 @@
+ create_spec_shader_async(void *data, void *gdata, int thread_index)
+ {
+    struct pbo_spec_async_data *spec = data;
+-   /* this is still the immutable clone: create our own copy */
+-   spec->nir = nir_shader_clone(NULL, spec->nir);
++   spec->nir = nir_shader_clone(NULL, spec->parent->copy);
+    /* do not inline geometry */
+    uint16_t offsets[2] = {2, 3};
+    nir_inline_uniforms(spec->nir, ARRAY_SIZE(offsets), &spec->data[2], offsets);
+-   spec->created = true;
+ }
+
+ static uint32_t
+@@ -847,13 +846,12 @@
+    struct set_entry *entry = _mesa_set_search_or_add(&async->specialized, pd, &found);
+    if (!found) {
+       spec = calloc(1, sizeof(struct pbo_spec_async_data));
++      spec->parent = async;
+       util_queue_fence_init(&spec->fence);
+       memcpy(spec->data, pd, sizeof(struct pbo_data));
+       entry->key = spec;
+    }
+    spec = (void*)entry->key;
+-   if (!spec->nir && !spec->created)
+-      spec->nir = async->copy;
+    spec->uses++;
+    return spec;
+ }
+@@ -939,11 +937,11 @@
+       } else if (!st->force_compute_based_texture_transfer && screen->driver_thread_add_job) {
+          struct pbo_async_data *async = he->data;
+          struct pbo_spec_async_data *spec = add_spec_data(async, &pd);
+-         if (!util_queue_fence_is_signalled(&async->fence))
+-            return NULL;
+-         /* nir is definitely done */
+          if (!async->cs) {
+-            /* cs job not yet started */
++            if (!util_queue_fence_is_signalled(&async->fence))
++               return NULL;
++            /* The queue's fast fence check is a relaxed load. */
++            atomic_thread_fence(memory_order_acquire);
+             assert(async->nir && !async->cs);
+             async->cs = pipe_shader_from_nir(pipe, async->nir);
+             async->nir = NULL;
+@@ -954,18 +952,19 @@
+             return NULL;
+          cs = async->cs;
+          if (spec->uses > SPEC_USES_THRESHOLD && util_queue_fence_is_signalled(&spec->fence)) {
+-            if (spec->created) {
+-               if (!spec->cs) {
++            if (!spec->cs) {
++               atomic_thread_fence(memory_order_acquire);
++               if (spec->nir) {
+                   spec->cs = pipe_shader_from_nir(pipe, spec->nir);
+                   spec->nir = NULL;
++               } else {
++                  screen->driver_thread_add_job(screen, spec, &spec->fence, create_spec_shader_async, NULL, 0);
+                }
+-               if (screen->is_parallel_shader_compilation_finished &&
+-                   screen->is_parallel_shader_compilation_finished(screen, spec->cs, MESA_SHADER_COMPUTE)) {
+-                  cs = spec->cs;
+-                  cb.buffer_size = 2 * sizeof(uint32_t);
+-               }
+-            } else {
+-               screen->driver_thread_add_job(screen, spec, &spec->fence, create_spec_shader_async, NULL, 0);
++            }
++            if (spec->cs && screen->is_parallel_shader_compilation_finished &&
++                screen->is_parallel_shader_compilation_finished(screen, spec->cs, MESA_SHADER_COMPUTE)) {
++               cs = spec->cs;
++               cb.buffer_size = 2 * sizeof(uint32_t);
+             }
+          }
+       } else {
+@@ -1345,21 +1344,24 @@
+           (!st->force_compute_based_texture_transfer && screen->driver_thread_add_job)) {
+          struct pbo_async_data *async = entry->data;
+          util_queue_fence_wait(&async->fence);
++         atomic_thread_fence(memory_order_acquire);
+          if (async->cs)
+             st->pipe->delete_compute_state(st->pipe, async->cs);
+          util_queue_fence_destroy(&async->fence);
+          ralloc_free(async->nir);
+-         ralloc_free(async->copy);
+          set_foreach_remove(&async->specialized, se) {
+             struct pbo_spec_async_data *spec = (void*)se->key;
+             util_queue_fence_wait(&spec->fence);
++            atomic_thread_fence(memory_order_acquire);
+             util_queue_fence_destroy(&spec->fence);
+-            if (spec->created) {
+-               ralloc_free(spec->nir);
++            /* A completed clone may never have been submitted to the driver. */
++            ralloc_free(spec->nir);
++            if (spec->cs)
+                st->pipe->delete_compute_state(st->pipe, spec->cs);
+-            }
+             free(spec);
+          }
++         /* Keep the immutable source alive until every clone job has finished. */
++         ralloc_free(async->copy);
+          _mesa_set_fini(&async->specialized, NULL);
+          free(async);
+       } else {

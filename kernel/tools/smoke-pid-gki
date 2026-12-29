@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Run the exact candidate as a virt guest, using only original GKI modules.
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+source_dir=$(cd "$tools/../../../.." && pwd)
+work=${GKI_WORK:-$source_dir/out/mojito-chrome}
+cd "$work"
+mkdir -p virt
+if [[ -z ${INIT_ARM64:-} ]]; then
+    if [[ -n ${CC_ARM64:-} ]]; then
+        "$CC_ARM64" -O2 -Wall -Wextra -Werror -static \
+            "$tools/test-pid-init.c" -o virt/init
+    elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -static \
+            "$tools/test-pid-init.c" -o virt/init
+    else
+        clang_bin="$work/prebuilt-clang/clang-r510928/bin/clang"
+        musl_sysroot="$source_dir/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl"
+        "$clang_bin" --target=aarch64-unknown-linux-musl --sysroot="$musl_sysroot" \
+            -rtlib=compiler-rt -unwindlib=none -fuse-ld=lld \
+            -O2 -Wall -Wextra -Werror -static \
+            "$tools/test-pid-init.c" -o virt/init
+    fi
+else
+    cp "$INIT_ARM64" virt/init
+fi
+if [[ -z ${QEMU_ARM64:-} ]]; then
+    if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+        QEMU_ARM64=qemu-system-aarch64
+    elif [[ -x "$work/virt/usr/bin/qemu-system-aarch64" ]]; then
+        QEMU_ARM64="$work/virt/usr/bin/qemu-system-aarch64"
+        export LD_LIBRARY_PATH="$work/virt/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    else
+        echo "qemu-system-aarch64 not found" >&2
+        exit 1
+    fi
+fi
+cat > virt/ramdisk.list <<EOF
+dir /dev 0755 0 0
+dir /dev/dri 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/null 0666 0 0 c 1 3
+nod /dev/dri/renderD129 0666 0 0 c 226 129
+dir /proc 0555 0 0
+dir /sys 0555 0 0
+dir /tmp_sb 0755 1000 1000
+file /init virt/init 0755 0 0
+file /can.ko $tools/../system_dlkm/can.ko 0644 0 0
+file /can-raw.ko $tools/../system_dlkm/can-raw.ko 0644 0 0
+file /8021q.ko $tools/../system_dlkm/8021q.ko 0644 0 0
+EOF
+pid/usr/gen_init_cpio virt/ramdisk.list >virt/initrd
+boot() {
+    timeout 80 "$QEMU_ARM64" -nodefaults -no-reboot \
+        -display none -serial stdio -nic none -monitor none \
+        -machine virt,gic-version=3 -cpu max -smp 2 -m 2048 -kernel "$1" \
+        -initrd virt/initrd -append 'console=ttyAMA0 earlycon=pl011,0x9000000 panic=1' \
+        </dev/null | tr -d '\r' > "$2"
+    test "$(grep -c '^Loaded original /.*\.ko$' "$2")" = 3
+}
+boot "$tools/../Image" virt/stock.log
+grep -F '/proc/self/ns/pid: No such file' virt/stock.log
+grep -Fx MOJITO_GKI_FAIL virt/stock.log
+boot pid/arch/arm64/boot/Image virt/candidate.log
+grep -Fx 'Initial PID namespace exact fit: yes' virt/candidate.log
+grep -F 'inner PID=1 PPID=0' virt/candidate.log
+for size in 64 128 256; do
+    grep -Fx "WebGPU shared pages after $size GiB reservation: yes" virt/candidate.log
+done
+grep -Fx 'Ordinary child exact fit: yes' virt/candidate.log
+grep -Fx 'Fragmented layout: retry smaller aligned arena' virt/candidate.log
+grep -Fx 'Fragmented layout shared transfer: yes' virt/candidate.log
+grep -Fx 'Mojito virtual DRM renderD129: yes' virt/candidate.log
+grep -Fx 'Unprivileged USER_NS + nested NEWNS|NEWPID|NEWIPC|NEWNET: yes' virt/candidate.log
+grep -Fx 'POSIX_MQUEUE in isolated IPC_NS: yes' virt/candidate.log
+grep -Fx 'TMPFS_XATTR setxattr/getxattr: yes' virt/candidate.log
+grep -Eq '^Landlock LSM ABI v[0-9]+ enforce: yes$' virt/candidate.log
+grep -Fx 'nf_tables inet/ip/ip6 NAT chains created and read: yes' virt/candidate.log
+grep -Fx 'Container net (macvlan/ipvlan/bridge/br_netfilter): yes' virt/candidate.log
+grep -Fx 'vhost-net misc device: yes' virt/candidate.log
+grep -Fx MOJITO_GKI_PASS virt/candidate.log

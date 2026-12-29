@@ -1,0 +1,93 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1604,10 +1604,12 @@
+
+    res->base.b = *templ;
+
+-   bool allow_cpu_storage = (templ->target == PIPE_BUFFER) &&
++   bool allow_cpu_storage = !whandle && (templ->target == PIPE_BUFFER) &&
+                             (templ->usage != PIPE_USAGE_STREAM) &&
+                             (templ->width0 < 0x1000);
+    threaded_resource_init(&res->base.b, allow_cpu_storage);
++   if (whandle)
++      res->base.is_shared = true;
+    pipe_reference_init(&res->base.b.reference, 1);
+    res->base.b.screen = pscreen;
+
+@@ -1821,6 +1823,8 @@
+    staging.all_binds = 0;
+    res->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    res->obj = new_obj;
++   if (new_obj->is_buffer && old_obj->bda)
++      zink_resource_get_address(screen, res);
+    res->queue = VK_QUEUE_FAMILY_IGNORED;
+    bool valid_contents = (res->obj->is_buffer && (res->valid_buffer_range.end || res->base.valid_buffer_range.end)) ||
+                          (!res->obj->is_buffer && res->valid);
+@@ -2029,6 +2033,14 @@
+                return false;
+             }
+             unsigned bind = ZINK_BIND_DMABUF;
++            /* A later glBindImageTexture must not detach the GL texture
++             * from the allocation already handed to a compute client.
++             */
++            if (!res->obj->is_buffer && !(tex->bind & PIPE_BIND_SHADER_IMAGE) &&
++                (usage & (PIPE_HANDLE_USAGE_SHADER_WRITE | PIPE_HANDLE_USAGE_EXPLICIT_FLUSH)) &&
++                util_res_sample_count(tex) == 1 &&
++                (zink_get_format_props(screen, tex->format)->linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
++               bind |= PIPE_BIND_SHADER_IMAGE;
+             if (!(res->base.b.bind & PIPE_BIND_SHARED))
+                bind |= PIPE_BIND_SHARED;
+             zink_screen_lock_context(screen);
+@@ -2036,8 +2048,12 @@
+                zink_screen_unlock_context(screen);
+                return false;
+             }
+-            if (res->all_binds)
+-               p_atomic_inc(&screen->image_rebind_counter);
++            if (res->all_binds) {
++               if (res->obj->is_buffer)
++                  p_atomic_inc(&screen->buffer_rebind_counter);
++               else
++                  p_atomic_inc(&screen->image_rebind_counter);
++            }
+             screen->copy_context->base.flush(&screen->copy_context->base, NULL, 0);
+             zink_screen_unlock_context(screen);
+             obj = res->obj;
+@@ -2079,6 +2095,7 @@
+          return false;
+       whandle->handle = handle;
+ #endif
++      res->base.is_shared = true;
+       uint64_t value;
+       zink_resource_get_param(pscreen, context, tex, 0, 0, 0, PIPE_RESOURCE_PARAM_MODIFIER, 0, &value);
+       whandle->modifier = value;
+@@ -2246,6 +2263,12 @@
+    assert(res->base.b.target == PIPE_BUFFER);
+
+    if (res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE)
++      return false;
++
++   /* A shared buffer must retain its backing store across whole-buffer
++    * updates, even when the local context sees no pending work.
++    */
++   if (res->base.is_shared)
+       return false;
+
+    /* never invalidate a resource with a fixed address */
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4358,8 +4358,12 @@
+       bs = ctx->bs;
+       if (deferred && !(flags & PIPE_FLUSH_FENCE_FD) && pfence)
+          deferred_fence = true;
+-      else
+-         flush_batch(ctx, false);
++      else {
++         /* A sync-file can only be exported after its signal operation
++          * has been submitted. Only wait for the submit thread here.
++          */
++         flush_batch(ctx, export_sem != VK_NULL_HANDLE);
++      }
+    }
+
+    if (pfence) {

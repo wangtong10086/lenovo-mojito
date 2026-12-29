@@ -1,0 +1,24 @@
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3282,8 +3282,20 @@
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++   if (!disp->Options.ForceSoftware && dri2_initialize_wayland_drm(disp))
++      return EGL_TRUE;
++
++   /* Fall back to wl_shm + Kopper when the compositor does not advertise
++    * DRM linux-dmabuf feedback (e.g. legacy KGSL-only session). */
++   if (!disp->Options.ForceSoftware && disp->Options.Zink) {
++      dri2_display_destroy(disp);
++      if (!dri2_display_create(disp))
++         return EGL_FALSE;
++      disp->Options.ForceSoftware = EGL_TRUE;
++   }
++
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+-      return dri2_initialize_wayland_drm(disp);
++      return EGL_FALSE;
+ }

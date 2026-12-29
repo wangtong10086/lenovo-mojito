@@ -1,0 +1,13 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lenovo & Dolby vendor-internal property types verified against 2.5.10.076 vendor_property_contexts.
+# (Qualcomm platform properties such as vendor_face3d_producer_prop are provided by device/qcom/sepolicy_vndr.)
+#
+
+vendor_internal_prop(vendor_lenovotb_init_prop)
+vendor_internal_prop(vendor_lgsi_battery_prop)
+vendor_internal_prop(vendor_hw_ai_prop)
+vendor_internal_prop(vendor_dolbyv_prop)
+vendor_internal_prop(vendor_spu_lifecycle_prop)

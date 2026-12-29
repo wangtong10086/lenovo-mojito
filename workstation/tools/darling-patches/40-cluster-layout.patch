@@ -1,0 +1,288 @@
+diff --git a/AppKit/NSFont.m b/AppKit/NSFont.m
+index 03aad72..44fccd5 100644
+--- a/AppKit/NSFont.m
++++ b/AppKit/NSFont.m
+@@ -1230,6 +1230,29 @@ static const CGFloat NSFontDefaultScreenIntegerAdvancementsLimit = 16;
+
+     CTFontGetGlyphsForCharacters(NS_EXTRA(NSFont, self)->_ctFont, characters, cgGlyphs, length);
+
++    // AppKit keeps UTF-16 slots for selection and editing. Only the first
++    // unit draws the shaped glyph, as for a supplementary character.
++    CFStringRef source = NULL;
++    for (NSUInteger pos = 0; pos + 2 < length; ++pos) {
++        if (!KTMayHaveSequence(characters + pos, length - pos))
++            continue;
++        if (!source)
++            source = CFStringCreateWithCharactersNoCopy(NULL, characters, length, kCFAllocatorNull);
++        if (!source)
++            break;
++        CFRange cluster = CFStringGetRangeOfComposedCharactersAtIndex(source, pos);
++        if (cluster.location != pos || cluster.length < 3 || cluster.length > length - pos)
++            continue;
++        CGGlyph shaped = [KTFont _emojiGlyphForFont:NS_EXTRA(NSFont, self)->_ctFont
++                                         characters:characters + pos length:cluster.length];
++        if (shaped) {
++            cgGlyphs[pos] = shaped;
++            memset(cgGlyphs + pos + 1, 0, (cluster.length - 1) * sizeof(*cgGlyphs));
++        }
++        pos += cluster.length - 1;
++    }
++    if (source) CFRelease(source);
++
+     for (i = 0; i < length; i++) {
+         unichar check = characters[i];
+
+diff --git a/AppKit/NSMutableAttributedString.m b/AppKit/NSMutableAttributedString.m
+index 3817c40..8eb09e5 100644
+--- a/AppKit/NSMutableAttributedString.m
++++ b/AppKit/NSMutableAttributedString.m
+@@ -23,6 +23,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSMutableAttributedString.h>
+ #import <AppKit/NSMutableParagraphStyle.h>
+ #import <CoreText/CoreText.h>
++#import <CoreText/CTFontSPI.h>
+
+ @implementation NSMutableAttributedString (NSMutableAttributedString_AppKit)
+
+@@ -82,6 +83,15 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+                             (chars[i + units] == 0xFE0E || chars[i + units] == 0xFE0F);
+                     if (presentation)
+                         ++units;
++                    if (KTMayHaveSequence(chars + i, testRange.length - i)) {
++                        NSUInteger pos = testRange.location + i;
++                        NSRange cluster = [string rangeOfComposedCharacterSequenceAtIndex:pos];
++                        if (cluster.location == pos && cluster.length <= testRange.length - i &&
++                            [KTFont _isEmojiSequence:chars + i length:cluster.length]) {
++                            units = cluster.length;
++                            presentation = YES;
++                        }
++                    }
+                     // No need to process blanks
+                     if ([blankChars characterIsMember: charToTest] == NO &&
+                         [controlChars characterIsMember: charToTest] == NO) {
+diff --git a/CoreText/CMakeLists.txt b/CoreText/CMakeLists.txt
+index 7b328ec..1e1f28a 100644
+--- a/CoreText/CMakeLists.txt
++++ b/CoreText/CMakeLists.txt
+@@ -8,10 +8,19 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} \
+ )
+
+ find_package(Freetype REQUIRED)
++find_package(PkgConfig QUIET)
++if (PKG_CONFIG_FOUND)
++	pkg_check_modules(PC_HARFBUZZ QUIET harfbuzz)
++endif()
++if (PC_HARFBUZZ_FOUND)
++	add_definitions(-DCORETEXT_HAS_HARFBUZZ)
++	list(APPEND CoreText_optional_native_deps harfbuzz)
++endif()
+
+ include_directories(
+ 	${CMAKE_CURRENT_SOURCE_DIR}
+ 	${FREETYPE_INCLUDE_DIRS}
++	${PC_HARFBUZZ_INCLUDE_DIRS}
+ )
+
+ set(CoreText_sources
+@@ -71,6 +80,7 @@ add_separated_framework(CoreText
+ 		Onyx2D
+ 		# native
+ 		FreeType
++		${CoreText_optional_native_deps}
+ )
+
+ # On macOS the CoreText Swift code (AttributedString.AdaptiveImageGlyph and the CTAdaptiveImageGlyph conversions) is
+diff --git a/CoreText/CTFont.m b/CoreText/CTFont.m
+index 39f5e1f..5edf080 100644
+--- a/CoreText/CTFont.m
++++ b/CoreText/CTFont.m
+@@ -120,6 +120,95 @@ static O2Font_freetype *copyFreeTypeFont(CTFontRef font) {
+
+ static CTFontRef createFont(CGFontRef graphicsFont, CGFloat size);
+
++#if defined(CORETEXT_HAS_HARFBUZZ) && !defined(__ppc__)
++#include <hb.h>
++#include <hb-ft.h>
++#include <hb-ot.h>
++#include <pthread.h>
++extern int darling_harfbuzz_available_for(const char *const *, size_t);
++
++static bool haveClusterShaping;
++static pthread_once_t checkClusterShaping = PTHREAD_ONCE_INIT;
++static void checkClusterFunctions(void) {
++    static const char *const names[] = {
++        "hb_ft_face_create_referenced", "hb_face_destroy", "hb_font_create", "hb_font_destroy",
++        "hb_ot_font_set_funcs", "hb_buffer_create", "hb_buffer_destroy", "hb_buffer_add_utf16",
++        "hb_buffer_set_direction", "hb_buffer_set_script", "hb_shape", "hb_buffer_get_glyph_infos"
++    };
++    haveClusterShaping = darling_harfbuzz_available_for(names, sizeof(names) / sizeof(*names));
++}
++
++// The OpenType font is independent of FT_Size. Keep a single font per
++// graphics face, never a global cache keyed by user-supplied strings.
++@interface KTClusterFont : NSObject {
++@public
++    hb_font_t *font;
++}
++@end
++
++@implementation KTClusterFont
++- (void) dealloc {
++    if (font) hb_font_destroy(font);
++    [super dealloc];
++}
++@end
++
++static CGGlyph shapeColorCluster(O2Font_freetype *graphics, const UniChar *text, int length) {
++    static char key;
++    FT_Face face = [graphics face];
++    if (!face || !FT_HAS_COLOR(face))
++        return 0;
++    pthread_once(&checkClusterShaping, checkClusterFunctions);
++    if (!haveClusterShaping)
++        return 0;
++    KTClusterFont *cache = objc_getAssociatedObject(graphics, &key);
++    if (!cache) {
++        hb_face_t *hbFace = hb_ft_face_create_referenced(face);
++        cache = [[KTClusterFont alloc] init];
++        cache->font = hb_font_create(hbFace);
++        hb_face_destroy(hbFace);
++        hb_ot_font_set_funcs(cache->font);
++        objc_setAssociatedObject(graphics, &key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        [cache release];
++    }
++    hb_buffer_t *buffer = hb_buffer_create();
++    hb_buffer_add_utf16(buffer, text, length, 0, length);
++    hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
++    hb_buffer_set_script(buffer, HB_SCRIPT_COMMON);
++    hb_shape(cache->font, buffer, NULL, 0);
++    unsigned count = 0;
++    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buffer, &count);
++    CGGlyph result = count == 1 && info && info[0].cluster == 0 && info[0].codepoint <= UINT16_MAX
++                     ? (CGGlyph)info[0].codepoint : 0;
++    hb_buffer_destroy(buffer);
++    return result;
++}
++#endif
++
++@implementation KTFont (ClusterLayout)
+++ (BOOL) _isEmojiSequence: (const UniChar *) text length: (CFIndex) length {
++    return length >= 3 && length <= INT32_MAX && KTMayHaveSequence(text, length) &&
++        u_stringHasBinaryProperty(text, (int32_t)length, UCHAR_RGI_EMOJI);
++}
++
+++ (CGGlyph) _emojiGlyphForFont: (CTFontRef) font characters: (const UniChar *) text length: (CFIndex) length {
++#if defined(CORETEXT_HAS_HARFBUZZ) && !defined(__ppc__)
++    if ([self _isEmojiSequence:text length:length]) {
++        O2Font_freetype *graphics = copyFreeTypeFont(font);
++        if (graphics) {
++            CGGlyph result;
++            @synchronized (graphics) {
++                result = shapeColorCluster(graphics, text, (int)length);
++            }
++            [graphics release];
++            return result;
++        }
++    }
++#endif
++    return 0;
++}
++@end
++
+ // Applies the kCTFontVariationAttribute of a descriptor to a font that is
+ // owned by the caller. Returns the font itself when there is nothing to apply
+ // (no variation, or a font without variation axes), else a new owned font that
+@@ -1203,8 +1292,9 @@ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef currentFont, CFStringRef s
+         languageName = [(NSString *) language UTF8String];
+     // Preserve explicit faces and cascades above. The two presentation
+     // selectors affect ranking but have no glyph of their own in a cmap.
+-    // Only interpret a single emoji scalar here, never discard an IVS
+-    // from CJK text or change a mixed string into a single-symbol query.
++    // Treat a recognized emoji sequence as one fallback request. Skip
++    // format controls for coverage only, retaining the original text for
++    // layout. Mixed text and ideographic variation selectors stay intact.
+     BOOL preferColor = NO;
+     if (count == 1) {
+         preferColor = u_hasBinaryProperty(codePoints[0], UCHAR_EMOJI_PRESENTATION);
+@@ -1212,6 +1302,15 @@ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef currentFont, CFStringRef s
+                && u_hasBinaryProperty(codePoints[0], UCHAR_EMOJI)) {
+         preferColor = codePoints[1] == 0xfe0f;
+         count = 1;
++    } else if ([KTFont _isEmojiSequence:characters length:range.length]) {
++        size_t kept = 0;
++        for (size_t i = 0; i < count; ++i) {
++            uint32_t c = codePoints[i];
++            if (c != 0x200d && c != 0xfe0f && !(c >= 0xe0020 && c <= 0xe007f))
++                codePoints[kept++] = c;
++        }
++        count = kept;
++        preferColor = YES;
+     }
+     O2FontRef substitute = O2FontCreateWithPresentation(
+             codePoints, count, baseFace, substituteLanguage(codePoints, count, languageName),
+diff --git a/CoreText/CTFontSPI.h b/CoreText/CTFontSPI.h
+index 67bc7f5..f4e47f9 100644
+--- a/CoreText/CTFontSPI.h
++++ b/CoreText/CTFontSPI.h
+@@ -3,6 +3,24 @@
+ #import <CoreText/CTFontDescriptor.h>
+ #import <CoreText/CTRun.h>
+
++#ifdef __OBJC__
++#import <CoreText/KTFont.h>
++
++// Cheap prefilter for layout. Only the Unicode property decides whether
++// a whole cluster may be shaped. Never apply this to the public cmap API.
++static inline bool KTMayHaveSequence(const UniChar *s, CFIndex n) {
++    if (n < 3) return false;
++    CFIndex after = (s[0] >= 0xd800 && s[0] <= 0xdbff && s[1] >= 0xdc00 && s[1] <= 0xdfff) ? 2 : 1;
++    return s[after] == 0x200d || s[after] == 0xfe0f ||
++           s[after] == 0xd83c || s[after] == 0xdb40;
++}
++
++@interface KTFont (ClusterLayout)
+++ (BOOL) _isEmojiSequence: (const UniChar *) text length: (CFIndex) length;
+++ (CGGlyph) _emojiGlyphForFont: (CTFontRef) font characters: (const UniChar *) text length: (CFIndex) length;
++@end
++#endif
++
+ // Exported by CoreText on macOS but not declared in the SDK headers. Not
+ // installed; for callers inside the tree and tests that declare it themselves.
+ // The names and signatures are those callers bind to (WebKit's PAL SPI
+diff --git a/CoreText/CTLine.m b/CoreText/CTLine.m
+index 614757c..33651df 100644
+--- a/CoreText/CTLine.m
++++ b/CoreText/CTLine.m
+@@ -1,6 +1,7 @@
+ #import <CoreText/CTLine.h>
+ #import <CoreText/CTRun.h>
+ #import <CoreText/CTStringAttributes.h>
++#import "CTFontSPI.h"
+ #import "KTCoreTextInternal.h"
+ #include <stdlib.h>
+ #include <math.h>
+@@ -342,6 +343,8 @@ static unsigned char *createClusterRunFlags(CFAttributedStringRef attributedStri
+             CFIndex to = MIN(cluster.location + cluster.length, range.location + range.length) - range.location;
+             for (CFIndex mark = from; mark < to; ++mark)
+                 flags[mark] = kRunFlagCluster;
++            if (to > index)
++                index = to - 1;
+             needed = true;
+         }
+     }
+@@ -409,7 +412,14 @@ static CFDictionaryRef createClusterRun(
+     }
+
+     CFIndex glyphCount = 0;
+-    for (CFIndex index = 0; index < characterCount; ++index) {
++    CGGlyph clusterGlyph = KTMayHaveSequence(characters, characterCount)
++            ? [KTFont _emojiGlyphForFont:selectedFont characters:characters length:characterCount] : 0;
++    if (clusterGlyph) {
++        glyphs[0] = clusterGlyph;
++        indices[0] = sourceRange.location;
++        glyphCount = 1;
++    }
++    for (CFIndex index = 0; !clusterGlyph && index < characterCount; ++index) {
+         glyphs[glyphCount] = mappedGlyphs[index];
+         indices[glyphCount] = sourceRange.location;
+         if (characters[index] >= 0xD800 && characters[index] <= 0xDBFF &&

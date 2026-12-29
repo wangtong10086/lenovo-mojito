@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Desktop/MIME launcher wrapper (/usr/local/bin/darling-app) for Darling on mojito.
+# Loads unified GPU/Wayland/IME/OOM defaults before execing /opt/darling/bin/darling.
+
+if [ -r /usr/local/share/mojito/darling_env.sh ]; then
+    . /usr/local/share/mojito/darling_env.sh
+fi
+
+if [ ! -x /opt/darling/bin/darling ]; then
+    echo "darling-app: /opt/darling/bin/darling is not installed (stage a release with tools/stage-darling)" >&2
+    exit 127
+fi
+
+exec /opt/darling/bin/darling "$@"

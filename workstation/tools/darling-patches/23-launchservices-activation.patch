@@ -1,0 +1,192 @@
+diff --git a/src/frameworks/CoreServices/include/AE/AERegistry.h b/src/frameworks/CoreServices/include/AE/AERegistry.h
+index 3e9b5ae8..78e3222d 100644
+--- a/src/frameworks/CoreServices/include/AE/AERegistry.h
++++ b/src/frameworks/CoreServices/include/AE/AERegistry.h
+@@ -22,6 +22,11 @@
+
+ #include <AE/AEDataModel.h>
+
++enum {
++	kAEMiscStandards = 'misc',
++	kAEActivate = 'actv',
++};
++
+ // Descriptor types of the standard Apple event suites
+ enum {
+ 	// a LongDateTime (CarbonCore/DateTimeUtils.h)
+diff --git a/src/frameworks/CoreServices/include/LaunchServices/LaunchServicesPriv.h b/src/frameworks/CoreServices/include/LaunchServices/LaunchServicesPriv.h
+index 66d00538..7984a6c7 100644
+--- a/src/frameworks/CoreServices/include/LaunchServices/LaunchServicesPriv.h
++++ b/src/frameworks/CoreServices/include/LaunchServices/LaunchServicesPriv.h
+@@ -16,6 +16,9 @@ typedef int LSNotificationCode;
+ typedef int LSNotificationID;
+ typedef OptionBits LSInitializeFlags;
+
++// Optional Wayland launcher context on a one-way activation Apple event.
++enum { kLSXdgActivationTokenAttr = 'xdga' };
++
+ enum
+ {
+ 	kLSDefaultSessionID = -2,
+diff --git a/src/frameworks/CoreServices/src/LaunchServices/LaunchServices.c b/src/frameworks/CoreServices/src/LaunchServices/LaunchServices.c
+index d90d7153..73276bc2 100644
+--- a/src/frameworks/CoreServices/src/LaunchServices/LaunchServices.c
++++ b/src/frameworks/CoreServices/src/LaunchServices/LaunchServices.c
+@@ -19,6 +19,7 @@
+
+ #include <LaunchServices/LaunchServices.h>
+ #include <LaunchServices/LaunchServicesPriv.h>
++#include <AE/AERegistry.h>
+ #include "LSHostOpen.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -59,6 +60,7 @@ struct launch_parameters
+ {
+ 	CFArrayRef argv;
+ 	CFDictionaryRef environment;
++	LSLaunchFlags flags;
+ };
+
+ static OSStatus launch_application_pid(CFURLRef appPath, const struct launch_parameters *params, pid_t *outPid);
+@@ -301,8 +303,7 @@ static OSStatus mark_delivered(AppleEvent *event)
+ 	return AEPutParamPtr(event, keyLaunchServicesDelivered, typeBoolean, &yes, sizeof(yes));
+ }
+
+-/* Tells a running application it was opened again, with a kAEReopenApplication event. */
+-static OSStatus send_reopen_event(pid_t pid)
++static OSStatus send_application_event(pid_t pid, AEEventClass eventClass, AEEventID eventID)
+ {
+ 	AppleEvent event;
+ 	AEDesc target;
+@@ -311,20 +312,32 @@ static OSStatus send_reopen_event(pid_t pid)
+
+ 	if (status != noErr)
+ 		return status;
+-	status = AECreateAppleEvent(kCoreEventClass, kAEReopenApplication, &target, kAutoGenerateReturnID, kAnyTransactionID, &event);
++	status = AECreateAppleEvent(eventClass, eventID, &target, kAutoGenerateReturnID, kAnyTransactionID, &event);
+ 	AEDisposeDesc(&target);
+ 	if (status != noErr)
+ 		return status;
+-	status = mark_delivered(&event);
++	if (eventID == kAEReopenApplication)
++		status = mark_delivered(&event);
++	else if (eventID == kAEActivate) {
++		/* Only the launcher has the initiating surface and input serial. The
++		 * compositor validates its one-use request against the target surface. */
++		const char *token = getenv("XDG_ACTIVATION_TOKEN");
++		if (token != NULL) {
++			size_t length = strnlen(token, 4096);
++			if (length > 0 && length < 4096)
++				AEPutAttributePtr(&event, kLSXdgActivationTokenAttr, typeUTF8Text, token, length);
++			unsetenv("XDG_ACTIVATION_TOKEN");
++		}
++	}
+ 	if (status == noErr)
+-		status = send_event(&event, pid, kAEReopenApplication, false);
++		status = send_event(&event, pid, eventID, false);
+ 	AEDisposeDesc(&event);
+ 	return status;
+ }
+
+ OSStatus _LSDeliverReopenEvent(pid_t pid)
+ {
+-	return send_reopen_event(pid);
++	return send_application_event(pid, kCoreEventClass, kAEReopenApplication);
+ }
+
+ OSStatus _LSDeliverEvent(const AppleEvent *event, pid_t pid, Boolean justLaunched)
+@@ -525,9 +538,10 @@ static OSStatus deliver_items(CFURLRef appURL, CFArrayRef urls, Boolean newInsta
+
+ 	CFMutableArrayRef files = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+
++	Boolean delivered = false;
+ 	/* Opening a running application without items is a reopen. */
+ 	if (!started && (urls == NULL || CFArrayGetCount(urls) == 0))
+-		send_reopen_event(pid);
++		delivered = _LSDeliverReopenEvent(pid) == noErr;
+
+ 	for (CFIndex i = 0; urls != NULL && i < CFArrayGetCount(urls); i++)
+ 	{
+@@ -540,17 +554,25 @@ static OSStatus deliver_items(CFURLRef appURL, CFArrayRef urls, Boolean newInsta
+ 			continue;
+ 		}
+ 		status = string != NULL ? send_get_url_event(pid, string, started) : paramErr;
++		delivered |= status == noErr;
+ 		if (status != noErr)
+ 			LS_LOG_ERROR("LaunchServices: could not deliver a URL to process %d: %d", (int) pid, (int) status);
+ 	}
+ 	if (CFArrayGetCount(files) > 0)
+ 	{
+ 		status = send_documents_event(pid, files, print, started);
++		delivered |= status == noErr;
+ 		if (status != noErr)
+ 			LS_LOG_ERROR("LaunchServices: could not deliver documents to process %d: %d", (int) pid, (int) status);
+ 	}
+ 	CFRelease(files);
+
++	/* A background process may defer mapping new windows until activation.
++	 * Ask after the open event, when its windows have been created. */
++	if (delivered && !started && !print &&
++			!(params->flags & (kLSLaunchDontSwitch | kLSLaunchAndHide)))
++		send_application_event(pid, kAEMiscStandards, kAEActivate);
++
+ 	if (outLaunchedURL != NULL)
+ 	{
+ 		if (*outLaunchedURL != NULL)
+@@ -685,7 +707,6 @@ OSStatus LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, CFURLRef *outLau
+ OSStatus _LSOpenFromURLSpecWithParameters(const LSLaunchURLSpec *inLaunchSpec, CFArrayRef argv,
+ 	CFDictionaryRef environment, CFURLRef *outLaunchedURL, pid_t *outApplicationPID)
+ {
+-	const struct launch_parameters params = { argv, environment };
+ 	CFIndex count, i;
+ 	CFURLRef url;
+ 	OSStatus ret = noErr, temp;
+@@ -700,6 +721,7 @@ OSStatus _LSOpenFromURLSpecWithParameters(const LSLaunchURLSpec *inLaunchSpec, C
+ 	if (inLaunchSpec == NULL)
+ 		return paramErr;
+
++	const struct launch_parameters params = { argv, environment, inLaunchSpec->launchFlags };
+ 	count = inLaunchSpec->itemURLs != NULL ? CFArrayGetCount(inLaunchSpec->itemURLs) : 0;
+ 	newInstance = (inLaunchSpec->launchFlags & kLSLaunchNewInstance) != 0;
+ 	print = (inLaunchSpec->launchFlags & kLSLaunchAndPrint) != 0;
+diff --git a/src/startup/launcher-env.c b/src/startup/launcher-env.c
+index 4d10e602..7d853b48 100644
+--- a/src/startup/launcher-env.c
++++ b/src/startup/launcher-env.c
+@@ -141,6 +141,10 @@ char** launcherServerEnvironment(char* const* envp, bool restricted)
+
+ 	for (size_t i = 0; i < count; i++)
+ 	{
++		// XDG activation belongs to the process the caller is launching.
++		// The persistent server and future commands must not inherit it.
++		if (launcherEnvEntryIs(envp[i], "XDG_ACTIVATION_TOKEN"))
++			continue;
+ 		if (restricted ? serverMayGet(envp[i]) : launcherGuestMayGet(envp[i]))
+ 			result[n++] = envp[i];
+ 	}
+diff --git a/tests/launcher/env.c b/tests/launcher/env.c
+index 3cc1ce57..682572d6 100644
+--- a/tests/launcher/env.c
++++ b/tests/launcher/env.c
+@@ -213,8 +213,21 @@ static void test_unrestricted(void)
+ 	free(env);
+ }
+
++static void test_activation_scope(void)
++{
++	char* oneLaunch[] = { "XDG_ACTIVATION_TOKEN=test", "WAYLAND_DISPLAY=wayland-0", NULL };
++	CHECK(launcherGuestMayGet(oneLaunch[0]));
++	for (int restricted = 0; restricted <= 1; ++restricted) {
++		char** env = launcherServerEnvironment(oneLaunch, restricted);
++		CHECK(env && !hasName(env, "XDG_ACTIVATION_TOKEN"));
++		CHECK(env && hasName(env, "WAYLAND_DISPLAY"));
++		free(env);
++	}
++}
++
+ int main(void)
+ {
++	test_activation_scope();
+ 	test_entry_names();
+ 	test_restricted();
+ 	test_restricted_empty();

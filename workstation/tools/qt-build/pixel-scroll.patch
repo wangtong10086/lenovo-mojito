@@ -1,0 +1,163 @@
+--- a/src/quick/items/qquickflickable.cpp
++++ b/src/quick/items/qquickflickable.cpp
+@@ -1170,6 +1170,9 @@
+         stealX = stealY = scrollingPhase;
+     }
+
++    // The platform already recognized these wheel pixels as a scroll.
++    // There is no mouse grab (or mouse drag threshold) to wait for.
++    const bool wheelDrag = eventType == QEvent::Wheel && scrollingPhase;
+     bool prevHMoved = hMoved;
+     bool prevVMoved = vMoved;
+
+@@ -1183,7 +1186,7 @@
+         qreal dy = deltas.y();
+         if (overThreshold || elapsedSincePress > 200) {
+             if (!vMoved)
+-                vData.dragStartOffset = dy;
++                vData.dragStartOffset = wheelDrag ? 0 : dy;
+             qreal newY = dy + vData.pressPos - (syncDrag ? 0 : vData.dragStartOffset);
+             // Recalculate bounds in case margins have changed, but use the content
+             // size estimate taken at the start of the drag in case the drag causes
+@@ -1239,7 +1242,7 @@
+                     }
+                 }
+             }
+-            if (!rejectY && stealMouse && dy != vData.previousDragDelta) {
++            if (!rejectY && (stealMouse || wheelDrag) && dy != vData.previousDragDelta) {
+                 clearTimeline();
+                 vData.move.setValue(newY);
+                 vMoved = true;
+@@ -1259,7 +1262,7 @@
+         qreal dx = deltas.x();
+         if (overThreshold || elapsedSincePress > 200) {
+             if (!hMoved)
+-                hData.dragStartOffset = dx;
++                hData.dragStartOffset = wheelDrag ? 0 : dx;
+             qreal newX = dx + hData.pressPos - (syncDrag ? 0 : hData.dragStartOffset);
+             const qreal minX = hData.dragMinBound + hData.startMargin;
+             const qreal maxX = hData.dragMaxBound - hData.endMargin;
+@@ -1312,7 +1315,7 @@
+                     }
+                 }
+             }
+-            if (!rejectX && stealMouse && dx != hData.previousDragDelta) {
++            if (!rejectX && (stealMouse || wheelDrag) && dx != hData.previousDragDelta) {
+                 clearTimeline();
+                 hData.move.setValue(newX);
+                 hMoved = true;
+@@ -1632,6 +1635,7 @@
+     case Qt::ScrollBegin:
+         d->scrollingPhase = true;
+         d->accumulatedWheelPixelDelta = QVector2D();
++        d->vData.previousDragDelta = d->hData.previousDragDelta = 0;
+         d->vData.velocity = 0;
+         d->hData.velocity = 0;
+         d->timer.start();
+@@ -1664,7 +1668,12 @@
+     }
+
+     qreal elapsed = qreal(currentTimestamp - d->lastPosTime) / qreal(1000);
+-    if (elapsed <= 0) {
++    // A Wayland ScrollBegin and its first ScrollUpdate can share a timestamp.
++    // Keep the measured distance even if we cannot estimate a velocity.
++    const bool sameTimePixels = elapsed == 0 && d->scrollingPhase
++            && event->phase() == Qt::ScrollUpdate && !event->pixelDelta().isNull()
++            && event->source() != Qt::MouseEventNotSynthesized;
++    if (elapsed <= 0 && !sameTimePixels) {
+         d->lastPosTime = currentTimestamp;
+         qCDebug(lcWheel) << "insufficient elapsed time: can't calculate velocity" << elapsed;
+         return;
+@@ -1811,7 +1820,7 @@
+         int xDelta = event->pixelDelta().x();
+         int yDelta = event->pixelDelta().y();
+
+-        QVector2D velocity(xDelta / elapsed, yDelta / elapsed);
++        const QVector2D velocity = sameTimePixels ? QVector2D() : QVector2D(xDelta / elapsed, yDelta / elapsed);
+         d->accumulatedWheelPixelDelta += QVector2D(event->pixelDelta());
+         // Try to drag if 1) we already are dragging or flicking, or
+         // 2) the flickable is free to flick both directions, or
+@@ -1920,6 +1929,26 @@
+     }
+ }
+
++// Keep the timeline, overshoot property and custom transitions intact.
++// A default rebound can send hundreds of micro-translations to the scene
++// graph after it has already reached the edge at raster precision.
++static qreal settledViewportEdge(QQuickFlickable *view, qreal v, qreal low, qreal high,
++                                 Qt::Orientation axis)
++{
++    if (low > high || (v >= low && v <= high))
++        return v;
++    const qreal edge = v < low ? low : high;
++    const qreal delta = v - edge;
++    if (qAbs(delta) >= 1.0/32.0 || !view->window())
++        return v;
++    // Check screen coordinates too. Retain fractional movement in a
++    // magnified or rotated view when it is still visible on the display.
++    const QPointF diff = axis == Qt::Vertical ? QPointF(0, delta) : QPointF(delta, 0);
++    const QPointF screen = view->mapToScene(diff) - view->mapToScene(QPointF());
++    const qreal dpr = view->window()->effectiveDevicePixelRatio();
++    return QPointF::dotProduct(screen, screen) * dpr * dpr < 1.0 / (32 * 32) ? edge : v;
++}
++
+ //XXX pixelAligned ignores the global position of the Flickable, i.e. assumes Flickable itself is pixel aligned.
+
+ /*!
+@@ -1940,6 +1969,8 @@
+
+     if (boundsMovement == int(QQuickFlickable::StopAtBounds))
+         effectiveX = qBound(maxX, effectiveX, minX);
++    else if (hData.fixingUp && !pixelAligned && !rebound && !pressed && !scrollingPhase)
++        effectiveX = settledViewportEdge(q, effectiveX, maxX, minX, Qt::Horizontal);
+
+     contentItem->setX(effectiveX);
+     if (contentItem->x() != effectiveX)
+@@ -1975,6 +2006,8 @@
+
+     if (boundsMovement == int(QQuickFlickable::StopAtBounds))
+         effectiveY = qBound(maxY, effectiveY, minY);
++    else if (vData.fixingUp && !pixelAligned && !rebound && !pressed && !scrollingPhase)
++        effectiveY = settledViewportEdge(q, effectiveY, maxY, minY, Qt::Vertical);
+
+     contentItem->setY(effectiveY);
+     if (contentItem->y() != effectiveY)
+--- a/src/quick/scenegraph/qsgthreadedrenderloop.cpp
++++ b/src/quick/scenegraph/qsgthreadedrenderloop.cpp
+@@ -1561,6 +1561,23 @@
+         return;
+     }
+
++    // A vsync-paced single window has already been throttled by the
++    // previous submission. Include the next GUI animation tick in this
++    // sync, so a newly started scroll doesn't present its old position.
++    // Expose, multiple windows and timer-driven animations keep Qt's order.
++    const bool advancedForSync = !inExpose && m_windows.size() == 1
++            && !m_animation_timer && m_animation_driver->isRunning()
++            && sg->isVSyncDependent(m_animation_driver)
++            && w->actualWindowFormat.swapInterval() && !w->badVSync;
++    if (advancedForSync) {
++        QPointer<QQuickWindow> guard(window);
++        m_animation_driver->advance();
++        // An animation callback may destroy, hide or replace its window.
++        if (!guard || !(w = windowFor(window)) || !w->thread || !w->thread->window
++                || !QQuickWindowPrivate::get(window)->updatesEnabled)
++            return;
++    }
++
+     Q_TRACE_SCOPE(QSG_polishAndSync);
+     QElapsedTimer timer;
+     qint64 polishTime = 0;
+@@ -1683,7 +1700,11 @@
+     // here. (the above applies only when the QSGAnimationDriver reports
+     // isVSyncDependent() == true, if not then we always use the driver and
+     // just advance here)
+-    if (m_animation_timer == 0 && m_animation_driver->isRunning()) {
++    if (advancedForSync) {
++        if (w->updateDuringSync || (!m_animation_timer && m_animation_driver->isRunning()))
++            postUpdateRequest(w);
++        emit timeToIncubate();
++    } else if (m_animation_timer == 0 && m_animation_driver->isRunning()) {
+         auto advanceAnimations = [this, window=QPointer(window)] {
+             qCDebug(QSG_LOG_RENDERLOOP, "- advancing animations");
+             m_animation_driver->advance();

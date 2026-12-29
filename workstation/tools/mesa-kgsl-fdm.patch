@@ -1,0 +1,253 @@
+Apply A8xx bin scaling once. Preserve smaller GMEM draws during custom
+resolve while providing full-resolution results to mutable samplers.
+Use the texel from a recorded full clear for undefined zero density.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4096,6 +4096,28 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+
++   /* A full clear may still be queued when the host samples a static
++    * density map. Remember its packed texel locally, never write the
++    * mapped image while recording. Partial updates invalidate the hint.
++    */
++   if (image->vk.usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT) {
++      cmd->state.fdm_clear_image = NULL;
++      if (rangeCount == 1 &&
++          (image->vk.format == VK_FORMAT_R8G8_UNORM ||
++           vk_format_is_float(image->vk.format)) &&
++          pRanges->baseMipLevel == 0 &&
++          pRanges->baseArrayLayer == 0 &&
++          vk_image_subresource_layer_count(&image->vk, pRanges) ==
++             image->vk.array_layers &&
++          vk_image_subresource_level_count(&image->vk, pRanges) ==
++             image->vk.mip_levels) {
++         enum pipe_format format = vk_format_to_pipe_format(image->vk.format);
++         const VkClearValue clear = { .color = *pColor };
++         pack_blit_event_clear_value(&clear, format, cmd->state.fdm_clear_pixel);
++         cmd->state.fdm_clear_image = image;
++      }
++   }
++
+    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
+    if (use_generic_clear) {
+       /* Generic clear doesn't go through CCU (or other caches). */
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1484,7 +1484,7 @@
+ static void
+ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
+                      struct tu_cs *cs,
+-                     const struct tu_tile_config *tile,
++                     struct tu_tile_config *tile,
+                      const VkOffset2D *fdm_offsets)
+ {
+    const struct tu_tiling_config *tiling = cmd->state.tiling;
+@@ -1528,6 +1528,7 @@
+     * scaled (i.e. less than full resolution)
+     */
+    bool disable_lrz = bin_is_scaled && !bin_scale_en;
++   tile->hw_scales_viewport = CHIP >= A8XX && bin_scale_en;
+
+    /* We cannot support LRZ for the first row and column because the offset
+     * required wouldn't be aligned to HW requirements.
+@@ -1746,7 +1747,7 @@
+           * on the actual offset, and signficantly changing the performance
+           * could result in jank between frames as the offset changes.
+           */
+-         bool use_fast_store = (!fdm_offsets && !bin_scale_en) ||
++         bool use_fast_store = (!fdm_offsets && !bin_is_scaled) ||
+             (tile->subsampled_views == tile->visible_views &&
+              !tile->subsampled_border);
+
+@@ -3573,7 +3574,7 @@
+ template <chip CHIP>
+ static void
+ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+-                const struct tu_tile_config *tile,
++                struct tu_tile_config *tile,
+                 const VkOffset2D *fdm_offsets)
+ {
+    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
+@@ -3708,6 +3709,10 @@
+ {
+    struct tu_cs *cs = &cmd->cs;
+
++   /* Full-size resolves use identity metadata and need no aprons. */
++   if (!tu_fdm_use_subsampled_layout(cmd))
++      tiles = NULL;
++
+    for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+       if (i != cmd->state.pass->fragment_density_map.attachment &&
+           cmd->state.pass->attachments[i].store) {
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -560,6 +560,9 @@
+       struct tu_lrz_state lrz;
+    } suspended_pass;
+
++   const struct tu_image *fdm_clear_image;
++   uint32_t fdm_clear_pixel[4];
++
+    bool fdm_enabled;
+    bool fdm_subsampled;
+
+@@ -861,6 +864,18 @@
+ void tu6_apply_depth_bounds_workaround(struct tu_device *device,
+                                        uint32_t *rb_depth_cntl);
+
++/* Custom resolves write directly to system memory. Keep the earlier
++ * subpasses at the requested density and resolve in framebuffer space.
++ * Mutable samplers cannot use the shader transform for compact images.
++ */
++static inline bool
++tu_fdm_use_subsampled_layout(const struct tu_cmd_buffer *cmd)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   return cmd->state.fdm_subsampled &&
++          !pass->subpasses[pass->subpass_count - 1].custom_resolve;
++}
++
+ bool tu_enable_fdm_offset(struct tu_cmd_buffer *cmd);
+
+ typedef void (*tu_fdm_bin_apply_t)(struct tu_cmd_buffer *cmd,
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1469,7 +1469,7 @@
+ tu_fragment_density_map_sample(const struct tu_image_view *fdm,
+                                int32_t x, int32_t y,
+                                uint32_t width, uint32_t height,
+-                               uint32_t layer,
++                               uint32_t layer, const void *clear_pixel,
+                                struct tu_frag_area *area)
+ {
+    assert(fdm->image->layout[0].tile_mode == TILE6_LINEAR);
+@@ -1493,6 +1493,14 @@
+    float density_src[4], density[4];
+    util_format_unpack_rgba(fdm->view.format, density_src, pixel, 1);
+    pipe_swizzle_4f(density, density_src, fdm->swizzle);
++   /* A zero component has no defined fragment area. If the map is due
++    * a full clear, use its texel for that case. Otherwise preserve the
++    * usual behavior of skipping tiles with a zero density.
++    */
++   if (clear_pixel && (!density[0] || !density[1])) {
++      util_format_unpack_rgba(fdm->view.format, density_src, clear_pixel, 1);
++      pipe_swizzle_4f(density, density_src, fdm->swizzle);
++   }
+    area->width = 1.0f / density[0];
+    area->height = 1.0f / density[1];
+ }
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -163,7 +163,8 @@
+ tu_fragment_density_map_sample(const struct tu_image_view *fdm,
+                                int32_t x, int32_t y,
+                                uint32_t width, uint32_t height,
+-                               uint32_t layer, struct tu_frag_area *area);
++                               uint32_t layer, const void *clear_pixel,
++                               struct tu_frag_area *area);
+
+ VkResult
+ tu_image_update_layout(struct tu_device *device, struct tu_image *image,
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2715,6 +2715,21 @@
+    };
+ }
+
++/* A8xx bin scaling transforms the viewport and scissor together. Use
++ * unscaled coordinates there. Custom resolves switch off bin scaling,
++ * and the dummy tile for binning and sysmem leaves it disabled.
++ */
++static VkExtent2D
++fdm_viewport_scale(const struct tu_tile_config *tile, unsigned view,
++                   bool custom_resolve, VkOffset2D *hw_offset)
++{
++   if (tile->hw_scales_viewport && !custom_resolve) {
++      *hw_offset = (VkOffset2D) {0, 0};
++      return (VkExtent2D) {1, 1};
++   }
++   return tile->frag_areas[view];
++}
++
+ static void
+ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
+                     VkOffset2D common_bin_offset,
+@@ -2739,9 +2754,11 @@
+        * view to every view.
+        */
+       unsigned view = (state->share_scale || views == 1) ? 0 : i;
+-      VkExtent2D frag_area = tile->frag_areas[view];
+       VkRect2D bin = bins[view];
+       VkOffset2D hw_viewport_offset = hw_viewport_offsets[view];
++      VkExtent2D frag_area =
++         fdm_viewport_scale(tile, view, state->custom_resolve,
++                            &hw_viewport_offset);
+       /* Implement fake_single_viewport by replicating viewport 0 across all
+        * views.
+        */
+@@ -2885,11 +2902,13 @@
+
+    for (unsigned i = 0; i < vp.scissor_count; i++) {
+       unsigned view = (state->share_scale || views == 1) ? 0 : i;
+-      VkExtent2D frag_area = tile->frag_areas[view];
+       VkRect2D bin = bins[view];
+       VkRect2D scissor =
+          state->fake_single_viewport ? state->vp.scissors[0] : state->vp.scissors[i];
+       VkOffset2D hw_viewport_offset = hw_viewport_offsets[view];
++      VkExtent2D frag_area =
++         fdm_viewport_scale(tile, view, state->custom_resolve,
++                            &hw_viewport_offset);
+
+       VkOffset2D tile_start = common_bin_offset;
+       if (state->custom_resolve && !binning) {
+--- a/src/freedreno/vulkan/tu_tile_config.cc
++++ b/src/freedreno/vulkan/tu_tile_config.cc
+@@ -93,6 +93,8 @@
+                                         sample_pos.x,
+                                         sample_pos.y,
+                                         fb->width, fb->height, i,
++                                        fdm->image == cmd->state.fdm_clear_image ?
++                                           cmd->state.fdm_clear_pixel : NULL,
+                                         &raw_areas[i]);
+       }
+    } else {
+@@ -787,7 +789,7 @@
+       }
+    }
+
+-   if (cmd->state.fdm_subsampled &&
++   if (tu_fdm_use_subsampled_layout(cmd) &&
+        vsc->tile_count.width * vsc->tile_count.height <= TU_SUBSAMPLED_MAX_BINS) {
+       tu_calc_subsampled(tiles, cmd->device->physical_device,
+                          cmd->state.tiling, cmd->state.framebuffer,
+--- a/src/freedreno/vulkan/tu_tile_config.h
++++ b/src/freedreno/vulkan/tu_tile_config.h
+@@ -23,6 +23,7 @@
+     * framebuffer space when storing this tile.
+     */
+    bool subsampled;
++   bool hw_scales_viewport;
+
+    /* If subsampled is true, whether this is a border tile that may not be
+     * aligned.
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -200,12 +200,11 @@
+             optimal |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
+       }
+
+-      /* We sample on the CPU so we can technically support anything as long
+-       * as it's floating point, but this restricts it to "reasonable" formats
+-       * to use, which means two channels and not something weird like
+-       * luminance-alpha.
++      /* The CPU samples two independent density channels. Its RGBA
++       * unpacker also handles RG8 UNORM, including queued clears.
+        */
+-      if (vk_format_is_float(vk_format) && desc->nr_channels == 2 &&
++      if ((vk_format == VK_FORMAT_R8G8_UNORM || vk_format_is_float(vk_format)) &&
++          desc->nr_channels == 2 &&
+           desc->swizzle[0] == PIPE_SWIZZLE_X &&
+           desc->swizzle[1] == PIPE_SWIZZLE_Y) {
+          optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_DENSITY_MAP_BIT_EXT;

@@ -1,0 +1,33 @@
+diff --git a/bootstrap/bootstrap.go b/bootstrap/bootstrap.go
+index fda878adea82018d86e0b164c87fb5de15b39a91..fcdbe5ac94d54048c79b4abb09bbc229018d6578 100644
+--- a/bootstrap/bootstrap.go
++++ b/bootstrap/bootstrap.go
+@@ -80,13 +80,13 @@ var (
+ 	compile = pctx.StaticRule("compile",
+ 		blueprint.RuleParams{
+ 			Command: "GOROOT='$goRoot' $compileCmd $parallelCompile -o $out.tmp " +
+-				"$debugFlags -p $pkgPath -complete $incFlags $embedFlags -pack $in && " +
++				"$debugFlags $trimPath -p $pkgPath -complete $incFlags $embedFlags -pack $in && " +
+ 				"if $toybox cmp --quiet $out.tmp $out; then $toybox rm $out.tmp; else $toybox mv -f $out.tmp $out; fi",
+ 			CommandDeps: []string{"$compileCmd", "${toybox}"},
+ 			Description: "compile $out",
+ 			Restat:      true,
+ 		},
+-		"pkgPath", "incFlags", "embedFlags")
++		"pkgPath", "incFlags", "embedFlags", "trimPath")
+ 
+ 	// See comment on compile rule for why $toybox is explicitly prefixed.
+ 	link = pctx.StaticRule("link",
+@@ -677,6 +677,12 @@ func buildGoPackage(ctx blueprint.ModuleContext, pkgRoot string,
+ 		"pkgPath": pkgPath,
+ 	}
+ 
++	// Keep host tools and embedded copies independent of the checkout path.
++	// Go tests use runtime.Caller to find fixtures relative to their test file.
++	if pkgRoot != testRoot(ctx) && !ctx.Config().(BootstrapConfig).DebugCompilation() {
++		compileArgs["trimPath"] = `-trimpath "$$PWD"`
++	}
++
+ 	if len(incFlags) > 0 {
+ 		compileArgs["incFlags"] = strings.Join(incFlags, " ")
+ 	}

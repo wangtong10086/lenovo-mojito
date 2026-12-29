@@ -1,0 +1,219 @@
+--- a/hw/xwayland/xwayland-screen.h
++++ b/hw/xwayland/xwayland-screen.h
+@@ -115,6 +115,14 @@
+     struct wp_viewporter *viewporter;
+     struct xwayland_shell_v1 *xwayland_shell;
+     struct wp_tearing_control_manager_v1 *tearing_control_manager;
++    struct wp_presentation *presentation;
++    struct wp_presentation_feedback *presentation_feedback;
++    uint32_t presentation_output;
++    uint32_t presentation_rate;
++    CARD32 presentation_sample;
++    CARD32 presentation_since;
++    CARD32 presentation_last;
++    Bool presentation_confirmed;
+     struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
+     struct wp_linux_drm_syncobj_manager_v1 *explicit_sync;
+     struct xorg_list drm_lease_devices;
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -68,6 +68,7 @@
+ #include "viewporter-client-protocol.h"
+ #include "xdg-shell-client-protocol.h"
+ #include "xwayland-shell-v1-client-protocol.h"
++#include "presentation-time-client-protocol.h"
+ #include "tearing-control-v1-client-protocol.h"
+ #include "fractional-scale-v1-client-protocol.h"
+
+@@ -264,6 +265,10 @@
+
+     RemoveNotifyFd(xwl_screen->wayland_fd);
+
++    if (xwl_screen->presentation_feedback)
++        wp_presentation_feedback_destroy(xwl_screen->presentation_feedback);
++    if (xwl_screen->presentation)
++        wp_presentation_destroy(xwl_screen->presentation);
+     wl_display_disconnect(xwl_screen->display);
+
+     screen->CloseScreen = xwl_screen->CloseScreen;
+@@ -530,6 +535,12 @@
+         xwl_screen->xwayland_shell =
+             wl_registry_bind(registry, id, &xwayland_shell_v1_interface, 1);
+     }
++    else if (strcmp(interface, wp_presentation_interface.name) == 0) {
++        const char *enable = getenv("MOJITO_XWAYLAND_ADAPTIVE");
++        if (enable ? !strcmp(enable, "1") : !access("/etc/mojito-xwayland-adaptive", F_OK))
++            xwl_screen->presentation =
++                wl_registry_bind(registry, id, &wp_presentation_interface, 1);
++    }
+     else if (strcmp(interface, wp_tearing_control_manager_v1_interface.name) == 0) {
+         xwl_screen->tearing_control_manager =
+             wl_registry_bind(registry, id, &wp_tearing_control_manager_v1_interface, 1);
+--- a/hw/xwayland/meson.build
++++ b/hw/xwayland/meson.build
+@@ -79,6 +79,9 @@
+ srcs += client_header.process(drm_lease_xml)
+ srcs += client_header.process(shortcuts_inhibit_xml)
+ srcs += client_header.process(xwayland_shell_xml)
++presentation_xml = join_paths(protodir, 'stable', 'presentation-time', 'presentation-time.xml')
++srcs += client_header.process(presentation_xml)
++srcs += code.process(presentation_xml)
+ srcs += client_header.process(tearing_xml)
+ srcs += client_header.process(fractional_scale_xml)
+ srcs += client_header.process(syncobj_xml)
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -54,6 +54,7 @@
+ #include "viewporter-client-protocol.h"
+ #include "xdg-shell-client-protocol.h"
+ #include "xwayland-shell-v1-client-protocol.h"
++#include "presentation-time-client-protocol.h"
+ #include "fractional-scale-v1-client-protocol.h"
+ #include "linux-drm-syncobj-v1-client-protocol.h"
+
+@@ -1922,9 +1923,145 @@
+     frame_callback
+ };
+
++/* The internal panel adapts to content. wl_output.mode is the selected
++ * ceiling, while presentation-time describes the current vblank interval.
++ * Keep physical geometry, logical scale and emulated mode IDs unchanged. */
++static void
++xwl_feedback_output(void *data, struct wp_presentation_feedback *feedback,
++                    struct wl_output *wl_output)
++{
++    struct xwl_screen *xs = data;
++    struct xwl_output *out = xwl_output_from_wl_output(xs, wl_output);
++
++    xs->presentation_output = out ? out->server_output_id : UINT32_MAX;
++}
++
++static void
++xwl_feedback_done(void *data, struct wp_presentation_feedback *feedback)
++{
++    struct xwl_screen *xs = data;
++    wp_presentation_feedback_destroy(feedback);
++    xs->presentation_feedback = NULL;
++}
++
++static void
++xwl_feedback_presented(void *data, struct wp_presentation_feedback *feedback,
++                       uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
++                       uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo,
++                       uint32_t flags)
++{
++    struct xwl_screen *xs = data;
++    struct xwl_output *out;
++    RROutputPtr output;
++    RRCrtcPtr crtc;
++    RRModePtr mode, original;
++    xRRModeInfo info;
++    uint32_t rate;
++    uint64_t clock;
++
++    xwl_feedback_done(xs, feedback);
++    if (!refresh)
++        return;
++    out = xwl_output_get_output_from_name(xs, "MOJITO-0");
++    /* KWin 6.3 sends the interval without a sync_output event. Only
++     * infer the output when the internal screen is the sole choice. */
++    if (!out || out->wl_output_done || out->xdg_output_done || xs->fixed_output)
++        return;
++    if (xs->presentation_output ?
++            out->server_output_id != xs->presentation_output :
++            xs->output_list.next != xs->output_list.prev)
++        return;
++
++    /* Ignore jitter, unknown timings and the idle-only 20/30 Hz tiers.
++     * Require two completed presentations before sending a RandR event. */
++    rate = (1000000000ULL + refresh / 2) / refresh;
++    if ((rate != 60 && rate != 120 && rate != 144) ||
++        rate * 1000 > (uint32_t) out->refresh + 500)
++        return;
++    if (rate != xs->presentation_rate ||
++        (CARD32)(xs->presentation_sample - xs->presentation_last) > 250) {
++        xs->presentation_since = xs->presentation_sample;
++        xs->presentation_last = xs->presentation_sample;
++        xs->presentation_rate = rate;
++        xs->presentation_confirmed = FALSE;
++        return;
++    }
++
++    xs->presentation_last = xs->presentation_sample;
++    xs->presentation_confirmed = TRUE;
++    output = out->randr_output;
++    crtc = out->randr_crtc;
++    if (!crtc || !crtc->mode || !output->numModes ||
++        crtc->mode != output->modes[0] || crtc->numOutputs != 1)
++        return;
++    original = crtc->mode;
++    info = original->mode;
++    clock = (uint64_t)info.hTotal * info.vTotal * rate;
++    if (!clock || clock > UINT32_MAX ||
++        llabs((int64_t)clock - info.dotClock) < clock / 1000)
++        return;
++
++    /* Wait out a short lull. A real input boost can raise the rate as soon
++     * as two consecutive frames confirm it. Never request a panel mode. */
++    if (clock < info.dotClock &&
++        (CARD32)(xs->presentation_sample - xs->presentation_since) < 300)
++        return;
++    info.id = 0;
++    info.dotClock = clock;
++    mode = RRModeGet(&info, original->name);
++    if (!mode)
++        return;
++    /* RRModeGet returns a reference for the output. The CRTC takes its
++     * own reference in RRCrtcNotify. Do not replace the emulated modes. */
++    if (!RRCrtcNotify(crtc, mode, crtc->x, crtc->y, crtc->rotation,
++                      NULL, 1, &output)) {
++        RRModeDestroy(mode);
++        return;
++    }
++    output->modes[0] = mode;
++    RRModeDestroy(original);
++    RROutputChanged(output, TRUE);
++    RRTellChanged(xs->screen);
++}
++
++static const struct wp_presentation_feedback_listener xwl_feedback_listener = {
++    xwl_feedback_output,
++    xwl_feedback_presented,
++    xwl_feedback_done
++};
++
++static void
++xwl_sample_feedback(struct xwl_window *window)
++{
++    struct xwl_screen *xs = window->xwl_screen;
++    CARD32 now, elapsed;
++
++    if (!xs->presentation || !xs->rootless || xs->glamor)
++        return;
++
++    now = GetTimeInMillis();
++    elapsed = now - xs->presentation_sample;
++    if (xs->presentation_feedback) {
++        /* A hidden surface might not receive an event. Never block
++         * another window or accumulate pending feedback objects. */
++        if (elapsed < 180)
++            return;
++        xwl_feedback_done(xs, xs->presentation_feedback);
++    }
++    if (xs->presentation_confirmed && elapsed < 40)
++        return;
++    xs->presentation_sample = now;
++    xs->presentation_output = 0;
++    xs->presentation_feedback = wp_presentation_feedback(xs->presentation, window->surface);
++    if (xs->presentation_feedback)
++        wp_presentation_feedback_add_listener(xs->presentation_feedback,
++                                               &xwl_feedback_listener, xs);
++}
++
+ void
+ xwl_window_create_frame_callback(struct xwl_window *xwl_window)
+ {
++    xwl_sample_feedback(xwl_window);
+     xwl_window->frame_callback = wl_surface_frame(xwl_window->surface);
+     wl_callback_add_listener(xwl_window->frame_callback, &frame_listener,
+                              xwl_window);

@@ -1,0 +1,55 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -183,6 +183,14 @@
+    return zink_screen(pscreen)->device_name;
+ }
+
++static bool
++is_mojito_kgsl(struct zink_screen *screen)
++{
++   return zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
++          screen->info.props.vendorID == 0x5143 &&
++          screen->info.props.deviceID == 0x44050001;
++}
++
+ static int
+ zink_set_driver_strings(struct zink_screen *screen)
+ {
+@@ -198,6 +206,11 @@
+       return written;
+    assert(written < sizeof(buf));
+    screen->device_name = ralloc_strdup(screen, buf);
++
++   if (is_mojito_kgsl(screen)) {
++      screen->vendor_name = ralloc_strdup(screen, "QUALCOMM");
++      return screen->vendor_name ? 0 : -ENOMEM;
++   }
+
+    written = snprintf(buf, sizeof(buf), "Unknown (vendor-id: 0x%04x)", screen->info.props.vendorID);
+    if (written < 0)
+@@ -715,6 +728,13 @@
+    caps->max_global_size = screen->total_video_mem;
+    /* no way in vulkan to retrieve this information. */
+    caps->max_compute_units = 1;
++   if (is_mojito_kgsl(screen)) {
++      /* TB522FU Adreno830v2. Same compute unit count as the stock ICD.
++       * The KGSL frequency table is checked at build time. Runtime
++       * access to the power controls is deliberately unavailable. */
++      caps->max_compute_units = 12;
++      caps->max_clock_frequency = 1100;
++   }
+    caps->max_subgroups = screen->info.props13.maxComputeWorkgroupSubgroups;
+ }
+
+@@ -3363,6 +3383,11 @@
+ static const char*
+ zink_cl_cts_version(struct pipe_screen *pscreen)
+ {
++   /* Use Rusticl's untested marker. The upstream conformance report
++    * is for another device and driver combination. */
++   if (is_mojito_kgsl(zink_screen(pscreen)))
++      return NULL;
++
+    /* https://www.khronos.org/conformance/adopters/conformant-products/opencl#submission_437 */
+    return "v2024-08-08-00";
+ }

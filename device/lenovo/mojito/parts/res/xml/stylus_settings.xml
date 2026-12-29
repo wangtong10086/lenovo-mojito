@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2024 Paranoid Android
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:title="@string/stylus_title">
+
+    <Preference
+        android:key="stylus_bt_status"
+        android:selectable="false"
+        android:title="@string/stylus_bt_status_title"
+        android:summary="@string/stylus_bt_status_disconnected" />
+
+    <Preference
+        android:key="stylus_wireless_charging_status"
+        android:selectable="false"
+        android:title="@string/stylus_charging_title"
+        android:summary="@string/stylus_charging_status_idle" />
+
+    <Preference
+        android:key="stylus_tddi_status"
+        android:selectable="false"
+        android:title="@string/stylus_tddi_status_title"
+        android:summary="@string/stylus_tddi_status_standby_144" />
+
+    <SwitchPreferenceCompat
+        android:key="stylus_switch_key"
+        android:defaultValue="true"
+        android:title="@string/stylus_switch_title"
+        android:summary="@string/stylus_switch_summary" />
+
+    <ListPreference
+        android:key="stylus_pen_type_key"
+        android:defaultValue="6"
+        android:entries="@array/stylus_pen_type_entries"
+        android:entryValues="@array/stylus_pen_type_values"
+        android:title="@string/stylus_pen_type_title"
+        android:summary="@string/stylus_pen_type_summary" />
+
+    <SwitchPreferenceCompat
+        android:key="stylus_wakeup_key"
+        android:defaultValue="true"
+        android:title="@string/stylus_wakeup_title"
+        android:summary="@string/stylus_wakeup_summary" />
+
+    <SwitchPreferenceCompat
+        android:key="stylus_popup_enabled"
+        android:defaultValue="true"
+        android:title="@string/stylus_popup_title"
+        android:summary="@string/stylus_popup_summary" />
+
+    <ListPreference
+        android:key="stylus_refresh_rate_key"
+        android:defaultValue="auto"
+        android:entries="@array/stylus_refresh_rate_entries"
+        android:entryValues="@array/stylus_refresh_rate_values"
+        android:title="@string/stylus_refresh_rate_title"
+        android:summary="@string/stylus_refresh_rate_summary" />
+
+    <PreferenceCategory
+        android:key="stylus_haptic_category"
+        android:title="@string/stylus_haptic_category_title">
+
+        <Preference
+            android:key="stylus_haptic_status"
+            android:selectable="false"
+            android:title="@string/stylus_haptic_status_title"
+            android:summary="@string/stylus_haptic_status_disconnected" />
+
+        <SwitchPreferenceCompat
+            android:key="pen_haptic_feedback"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/stylus_haptic_feedback_title"
+            android:summary="@string/stylus_haptic_feedback_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="pen_haptic_sound"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/stylus_haptic_sound_title"
+            android:summary="@string/stylus_haptic_sound_summary" />
+
+        <ListPreference
+            android:key="pen_haptic_brush"
+            android:persistent="false"
+            android:defaultValue="33"
+            android:entries="@array/stylus_haptic_brush_entries"
+            android:entryValues="@array/stylus_haptic_brush_values"
+            android:title="@string/stylus_haptic_brush_title"
+            android:summary="@string/stylus_haptic_brush_summary" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="pen_haptic_level"
+            android:persistent="false"
+            android:title="@string/stylus_haptic_level_title"
+            android:summary="@string/stylus_haptic_level_summary"
+            app:min="1"
+            android:max="5"
+            app:showSeekBarValue="true" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="pen_button_category"
+        android:title="@string/pen_button_title">
+
+        <ListPreference
+            android:key="lenovo_pen_button_double_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_double_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_barrel_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_barrel_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_squeeze_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_squeeze_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_tail_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_tail_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_long_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_long_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_slide_down_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_slide_down_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_slide_up_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_slide_up_title" />
+
+        <ListPreference
+            android:key="lenovo_pen_button_swing_action"
+            android:persistent="false"
+            android:entries="@array/pen_button_action_entries"
+            android:entryValues="@array/pen_button_action_values"
+            android:title="@string/pen_button_swing_title" />
+
+    </PreferenceCategory>
+
+</PreferenceScreen>

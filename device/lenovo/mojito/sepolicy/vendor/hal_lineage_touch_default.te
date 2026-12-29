@@ -1,0 +1,10 @@
+#
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# LineageOS Touch AIDL HAL (GloveMode -> /proc/report_threshold,
+# HighTouchPollingRate -> /proc/HighReportRate; honors persist.lenovo.pen.high_touch_polling).
+#
+
+allow hal_lineage_touch_default vendor_proc_tp:file rw_file_perms;
+get_prop(hal_lineage_touch_default, lenovo_pen_high_touch_polling_prop)

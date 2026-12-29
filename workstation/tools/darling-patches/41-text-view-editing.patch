@@ -1,0 +1,113 @@
+diff --git a/AppKit/NSTextView.subproj/NSTextView.m b/AppKit/NSTextView.subproj/NSTextView.m
+index e0e583d..533f2a7 100644
+--- a/AppKit/NSTextView.subproj/NSTextView.m
++++ b/AppKit/NSTextView.subproj/NSTextView.m
+@@ -1538,11 +1538,9 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+         range.location = NSMaxRange(range);
+         range.length = 0;
+     } else {
+-        NSUInteger length = [[self string] length];
+-
+-        range.location++;
+-        if (range.location > length)
+-            range.location = length;
++        NSString *string = [self string];
++        if (range.location < [string length])
++            range.location = NSMaxRange([string rangeOfComposedCharacterSequenceAtIndex:range.location]);
+     }
+
+     [self _setAndScrollToRange: range];
+@@ -1554,13 +1552,14 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+     NSRange range = [self selectedRange];
+     BOOL downstream = (range.location >= NS_EXTRA(NSTextView, self)->_selectionOrigin);
+
++    NSUInteger end = NSMaxRange(range);
+     if (downstream) {
+-        if (NSMaxRange(range) < length) {
+-            range.length++;
+-        }
+-    } else {
+-        range.location++;
+-        range.length--;
++        if (end < length)
++            range.length = NSMaxRange([string rangeOfComposedCharacterSequenceAtIndex:end]) - range.location;
++    } else if (range.length) {
++        NSRange next = [string rangeOfComposedCharacterSequenceAtIndex:range.location];
++        range.location = MIN(NSMaxRange(next), end);
++        range.length = end - range.location;
+     }
+
+     [self _setAndScrollToRange: range upstream: (downstream == NO)];
+@@ -1846,13 +1845,8 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+
+     if (range.length > 0)
+         range.length = 0;
+-    else {
+-        NSUInteger length = [[self string] length];
+-
+-        range.location--;
+-        if (range.location > length)
+-            range.location = 0;
+-    }
++    else if (range.location > 0)
++        range.location = [[self string] rangeOfComposedCharacterSequenceAtIndex:range.location - 1].location;
+
+     [self _setAndScrollToRange: range];
+ }
+@@ -1861,13 +1855,17 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+     NSRange range = [self selectedRange];
+     BOOL upstream = (NSMaxRange(range) <= NS_EXTRA(NSTextView, self)->_selectionOrigin);
+
++    NSString *string = [self string];
++    NSUInteger end = NSMaxRange(range);
+     if (upstream) {
+         if (range.location > 0) {
+-            range.location--;
+-            range.length++;
++            range.location = [string rangeOfComposedCharacterSequenceAtIndex:range.location - 1].location;
++            range.length = end - range.location;
+         }
+-    } else
+-        range.length--;
++    } else if (range.length) {
++        NSRange previous = [string rangeOfComposedCharacterSequenceAtIndex:end - 1];
++        range.length = MAX(previous.location, range.location) - range.location;
++    }
+
+     [self _setAndScrollToRange: range upstream: upstream];
+ }
+@@ -1963,12 +1961,15 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+         [self _replaceCharactersInRange: range withString: @""];
+         [self didChangeText];
+     } else {
+-        range.length = 1;
++        NSString *string = [self string];
++        if (range.location >= [string length])
++            return;
++        range = [string rangeOfComposedCharacterSequenceAtIndex:range.location];
+
+         if (![self _delegateChangeTextInRange: range replacementString: @""])
+             return;
+
+-        if (NSMaxRange(range) <= [[self string] length]) { // TEST
++        if (NSMaxRange(range) <= [[self string] length]) {
+             [self _replaceCharactersInRange: range
+                                  withString: @""
+                      allowsTypingCoalescing: YES];
+@@ -1992,13 +1993,11 @@ BOOL _NSFindPanelSearch(NSString *fullText, NSRange currentRange, BOOL backwards
+         [self didChangeText];
+     } else {
+         if (range.location > 0) {
+-            range.location--;
+-            if (![self _delegateChangeTextInRange: NSMakeRange(range.location,
+-                                                               1)
+-                                replacementString: @""])
++            range = [[self string] rangeOfComposedCharacterSequenceAtIndex:range.location - 1];
++            if (![self _delegateChangeTextInRange:range replacementString:@""])
+                 return;
+
+-            [self _replaceCharactersInRange: NSMakeRange(range.location, 1)
++            [self _replaceCharactersInRange: range
+                                  withString: @""
+                      allowsTypingCoalescing: YES];
+             [self didChangeText];

@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<!-- Exact calibration extracted from stock 2.5.10.076 MojitoPrcFrameworksOverlay.apk & framework-res.apk -->
+<resources>
+    <!-- Display refresh rate: BOE NT36536E supports 144/120/90/60/30 Hz -->
+    <integer name="config_defaultRefreshRate">0</integer>
+    <integer name="config_defaultPeakRefreshRate">144</integer>
+
+    <!-- Wi-Fi-only tablet (no cellular voice/SMS, no vibration motor) -->
+    <bool name="config_voice_capable">false</bool>
+    <bool name="config_sms_capable">false</bool>
+    <bool name="config_enableAutoPowerModes">true</bool>
+    <bool name="config_supportSystemNavigationKeys">true</bool>
+
+    <!-- No physical navigation keys. Publish the default display's navigation
+         and gesture insets even while the detachable keyboard is connected. -->
+    <bool name="config_showNavigationBar">true</bool>
+
+    <!-- Magnetic Pogo keyboard & folio cover Hall sensor (GPIO 11 / bu52053nvx) controls sleep & wake -->
+    <bool name="config_lidControlsSleep">true</bool>
+
+    <!--
+         Exempt Linux Workstation (VmTerminalApp / DisplayActivity) from Android 17 Desktop
+         Windowing freeform Desk containers so launching DisplayActivity on an external DP
+         monitor stays WINDOWING_MODE_FULLSCREEN on the target display instead of being
+         reparented into a freeform Desk on Display 0.
+    -->
+    <string-array name="config_desktopExemptPackages" translatable="false">
+        <item>com.android.virtualization.terminal</item>
+    </string-array>
+    <string-array name="config_desktopLaunchInFullscreenPackages" translatable="false">
+        <item>com.android.virtualization.terminal</item>
+    </string-array>
+
+    <!--
+         ArcSoft Face Unlock AIDL v4 (IFace/default): stock framework-res leaves
+         config_biometric_sensors empty because AOSP FaceService auto-discovers
+         AIDL IFace/default directly via ServiceManager when android.hardware.biometrics.face.xml
+         is present. Match stock face UX parameters below.
+    -->
+    <integer name="config_faceMaxTemplatesPerUser">5</integer>
+    <bool name="config_faceAuthDismissesKeyguard">false</bool>
+    <bool name="config_faceAuthSupportsSelfIllumination">true</bool>
+
+    <!--
+         Exact stock 2.5.10.076 auto-brightness & backlight/nits mapping from
+         MojitoPrcFrameworksOverlay.apk (strictly monotonic spline, 700 nit SDR @ 204 / 1100 nit HBM @ 255).
+    -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer name="config_autoBrightnessBrighteningLightDebounce">2000</integer>
+    <integer name="config_autoBrightnessDarkeningLightDebounce">3000</integer>
+    <integer name="config_screenBrightnessSettingMinimum">1</integer>
+    <integer name="config_screenBrightnessSettingDefault">68</integer>
+    <integer name="config_screenBrightnessSettingMaximum">204</integer>
+    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.00267</item>
+    <item name="config_screenBrightnessSettingDefaultFloat" format="float" type="dimen">0.267</item>
+    <item name="config_screenBrightnessSettingMaximumFloat" format="float" type="dimen">1.0</item>
+    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.15</item>
+    <item name="config_screenBrightnessDozeFloat" format="float" type="dimen">0.4</item>
+
+    <integer-array name="config_autoBrightnessLevels">
+        <item>5</item>
+        <item>15</item>
+        <item>40</item>
+        <item>100</item>
+        <item>180</item>
+        <item>400</item>
+        <item>550</item>
+        <item>1000</item>
+        <item>1500</item>
+        <item>2000</item>
+        <item>2500</item>
+        <item>3000</item>
+        <item>4000</item>
+        <item>9999</item>
+        <item>10000</item>
+    </integer-array>
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>20</item>
+        <item>27</item>
+        <item>49</item>
+        <item>72</item>
+        <item>84</item>
+        <item>92</item>
+        <item>101</item>
+        <item>110</item>
+        <item>118</item>
+        <item>133</item>
+        <item>147</item>
+        <item>162</item>
+        <item>172</item>
+        <item>183</item>
+        <item>204</item>
+        <item>255</item>
+    </integer-array>
+    <array name="config_autoBrightnessDisplayValuesNits">
+        <item>6.0</item>
+        <item>8.0</item>
+        <item>30.0</item>
+        <item>70.0</item>
+        <item>100.0</item>
+        <item>120.0</item>
+        <item>150.0</item>
+        <item>180.0</item>
+        <item>210.0</item>
+        <item>270.0</item>
+        <item>340.0</item>
+        <item>420.0</item>
+        <item>480.0</item>
+        <item>550.0</item>
+        <item>700.0</item>
+        <item>1100.0</item>
+    </array>
+    <integer-array name="config_screenBrightnessBacklight">
+        <item>0</item>
+        <item>27</item>
+        <item>49</item>
+        <item>72</item>
+        <item>84</item>
+        <item>92</item>
+        <item>101</item>
+        <item>110</item>
+        <item>118</item>
+        <item>133</item>
+        <item>147</item>
+        <item>162</item>
+        <item>172</item>
+        <item>183</item>
+        <item>204</item>
+        <item>255</item>
+    </integer-array>
+    <array name="config_screenBrightnessNits">
+        <item>0.0</item>
+        <item>8.0</item>
+        <item>30.0</item>
+        <item>70.0</item>
+        <item>100.0</item>
+        <item>120.0</item>
+        <item>150.0</item>
+        <item>180.0</item>
+        <item>210.0</item>
+        <item>270.0</item>
+        <item>340.0</item>
+        <item>420.0</item>
+        <item>480.0</item>
+        <item>550.0</item>
+        <item>700.0</item>
+        <item>1100.0</item>
+    </array>
+
+    <!-- Stock Night Display color temperature coefficients from MojitoPrcFrameworksOverlay.apk -->
+    <string-array name="config_nightDisplayColorTemperatureCoefficients" translatable="false">
+        <item>0.0</item>
+        <item>0.0</item>
+        <item>1.0</item>
+        <item>-0.00000000962353339</item>
+        <item>0.000153045476</item>
+        <item>0.390782778</item>
+        <item>-0.0000000189359041</item>
+        <item>0.000302412211</item>
+        <item>-0.298650895</item>
+    </string-array>
+</resources>

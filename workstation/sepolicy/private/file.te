@@ -1,0 +1,70 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Private file & socket types for Lenovo mojito Linux Workstation & External Display.
+# All types live strictly within coredomain/system_ext boundaries with ZERO app_data_file
+# or debugfs neverallow conflicts.
+#
+
+# Read-only Debian workstation artifacts staged under /system_ext/share/mojito-linux/
+type mojito_linux_ro_file, system_file_type, file_type;
+
+# Writable persistent Debian rootfs image & logs under /data/misc/mojito/linux/
+type mojito_linux_data_file, file_type, data_file_type, core_data_file_type;
+
+# Writable ext4 Debian rootfs superblock & tree mounted at /mnt/deb_root/
+# (fscontext=u:object_r:mojito_linux_fs:s0,context=u:object_r:mojito_linux_rootfs_file:s0)
+type mojito_linux_fs, fs_type, contextmount_type;
+type mojito_linux_rootfs_file, file_type, core_data_file_type, coredomain_socket, mlstrustedobject;
+
+# Named POSIX shared memory in the private Linux /dev tree. This mount
+# never contains Android app buffers or the desktop bridge's IPC sockets.
+type mojito_linux_shm_fs, fs_type, contextmount_type;
+type mojito_linux_shm_file, file_type, coredomain_socket;
+
+# Shared tmpfs IPC superblock & directory/sockets at /mnt/linux_ipc/ (bind-mounted to /mnt/deb_root/run/mojito-hwc)
+# (fscontext=u:object_r:mojito_ipc_fs:s0,context=u:object_r:mojito_linux_ipc_file:s0)
+# mlstrustedobject + coredomain_socket allows MLS/MCS-clean IPC with vmlauncher_app & system daemons.
+type mojito_ipc_fs, fs_type, contextmount_type;
+type mojito_linux_ipc_file, file_type, data_file_type, core_data_file_type, coredomain_socket, mlstrustedobject;
+
+# External display persistent state, dock quirks, and system_app <-> daemon IPC under /data/misc/mojito/extdisplay/
+type mojito_extdisplay_data_file, file_type, data_file_type, core_data_file_type, coredomain_socket, mlstrustedobject;
+
+# Linux-dedicated virtual DRM render node (/dev/dri/renderD129) and its read-only sysfs tree
+# Strictly separate from Android's msm_drm graphics_device (card0 / renderD128).
+type mojito_drm_device, dev_type;
+type sysfs_mojito_drm, fs_type, sysfs_type;
+
+# Scoped sysfs type for hid_apple parameters (/sys/module/hid_apple/parameters/{fnmode,iso_layout})
+# so dock keyboards spoofing Apple VID:PID (e.g. T88-2.4G 05ac:024f) can be tuned without broad sysfs write.
+type sysfs_hid_apple, fs_type, sysfs_type;
+
+# Scoped read-only sysfs type for internal panel DRM DPMS state (/sys/class/drm/card0-DSI-1/dpms)
+# so mojito-extdisplay-daemon can reconcile Display 0 power state in external_only without generic sysfs read.
+type sysfs_drm_dsi_dpms, fs_type, sysfs_type;
+
+# Scoped proc type for /proc/sys/fs/inotify/* (Chrome FilePathWatcher, sysctl, IDEs)
+# so mojito_linux_mgr can read inotify limits without touching unlabeled proc:file.
+type proc_inotify, fs_type, proc_type;
+
+# Namespace filesystem (/proc/<pid>/ns/* dereference, NS_GET_* ioctls, nsenter, systemd-detect-virt)
+type nsfs, fs_type;
+
+# Scoped proc type for /proc/sys/user/* (max_user_namespaces, max_mnt_namespaces, etc.)
+type proc_user_ns, fs_type, proc_type;
+
+# Scoped read-only proc type for standard Linux /proc metadata & sysctls (overflowuid, osrelease,
+# cap_last_cap, devices, partitions, crypto, mqueue/epoll/file-max, etc.) without touching proc:file.
+type proc_linux_info, fs_type, proc_type;
+
+# Dedicated device labels for /dev/full (bwrap/containers) and /dev/vhost-net (QEMU virtio-net)
+# so mojito_linux_mgr never opens generic unlabeled device:chr_file (domain.te:766).
+type mojito_full_device, dev_type, mlstrustedobject;
+type mojito_vhost_net_device, dev_type, mlstrustedobject;
+
+# Private tmpfs/memfd file type for mojito_linux_mgr (allows executable memfd snapshots & W^X JIT
+# via domain.te:1965 without touching fs_type:file execute at domain.te:1951).
+# Strictly file_type only (NOT fs_type, NOT data_file_type, NOT system_file_type).
+type mojito_linux_mgr_tmpfs, file_type;

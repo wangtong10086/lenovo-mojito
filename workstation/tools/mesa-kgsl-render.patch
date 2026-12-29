@@ -1,0 +1,44 @@
+Preserve A8xx depth clears on the draw path and split tessellation
+work on whole patch boundaries. See the depth and drawing regressions.
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4340,6 +4340,16 @@
+                     cmd->state.subpass->samples,
+                     cmd->state.subpass->samples);
+
++   /* The A8xx RB still clamps a depth clear drawn as a rectangle even
++    * with viewport transformation disabled. There may be no preceding
++    * draw, or its viewport may have a narrower range. The draw state
++    * marked dirty above will restore the application viewport.
++    */
++   if (CHIP >= A8XX && z_clear) {
++      tu_cs_emit_regs(cs, RB_VIEWPORT_ZCLAMP_MIN_REG(CHIP, 0, 0.0f));
++      tu_cs_emit_regs(cs, RB_VIEWPORT_ZCLAMP_MAX_REG(CHIP, 0, 1.0f));
++   }
++
+    /* Disable sample counting in order to not affect occlusion query. */
+    tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8158,13 +8158,15 @@
+                     ir3_tess_factor_stride(tes->variant->key.tessellation),
+                  TU_TESS<CHIP>::PARAM_SIZE / (tcs->variant->output_size * 4))
+             : 0;
+-      /* convert from # of patches to draw count */
+-      subdraw_size *= cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+-
+-      /* For gen8 tess_bo is sized for two draws, adjust subdraw size accordingly: */
++      /* A8xx shares the buffers between two draws. Split the available
++       * patches before converting to vertices. Dividing a vertex count
++       * can split a patch when an odd number of patches fits.
++       */
+       if (CHIP >= A8XX)
+          subdraw_size /= 2;
+
++      subdraw_size *= cmd->vk.dynamic_graphics_state.ts.patch_control_points;
++
+       tu_cs_emit_pkt7(cs, CP_SET_SUBDRAW_SIZE, 1);
+       tu_cs_emit(cs, subdraw_size);
+    }

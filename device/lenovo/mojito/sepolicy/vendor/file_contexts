@@ -1,0 +1,33 @@
+# Character devices (verified live in tb522fu_hw_nodes.txt & 2.5.10.076 vendor_file_contexts)
+/dev/ttyHS1                                                                           u:object_r:lenovo_keyboard_device:s0
+/dev/lenovo_penraw                                                                    u:object_r:lenovo_device:s0
+
+# Awinic aw882xx speaker calibration (/mnt/vendor/persist/factory/audio/aw_cali.bin)
+/mnt/vendor/persist/factory/audio(/.*)?                                               u:object_r:vendor_persist_audio_file:s0
+
+# Dolby vendor data & binaries (exact paths verified in 2.5.10.076 stock-fs)
+/data/vendor/dolby(/.*)?                                                              u:object_r:vendor_dms_data_file:s0
+/(vendor|system/vendor)/bin/hw/vendor\.dolby\.dms\.service                            u:object_r:vendor_dolby_dms_exec:s0
+/(vendor|system/vendor)/bin/hw/dvs-aidl-service                                       u:object_r:vendor_dolby_dvs_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.dolby\.media\.c2-default-service-dax           u:object_r:mediacodec_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.dolby\.media\.c2-service-vision                u:object_r:mediacodec_exec:s0
+
+# ArcSoft Face Unlock AIDL v4 HAL (note: /data/vendor/face3d_dir already labeled in sepolicy_vndr/sm8750)
+/(vendor|system/vendor)/bin/hw/android\.hardware\.biometrics\.face@4\.0-service\.face u:object_r:hal_face_default_exec:s0
+
+# All 11 Lenovo vendor AIDL HAL binaries (exact paths verified in 2.5.10.076 vendor_file_contexts;
+# note lenovo.hardware.ai-service lives directly in /vendor/bin/, not /vendor/bin/hw/)
+/(vendor|system/vendor)/bin/lenovo\.hardware\.ai-service                              u:object_r:hal_lenovoai_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.battery-service              u:object_r:hal_lenovobattery_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.display-service              u:object_r:hal_lenovodisplay_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.factory-service              u:object_r:hal_lenovofactory_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.hyperschedule-service        u:object_r:hal_lenovohyperschedule_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.keyboard-service             u:object_r:hal_lenovokeyboard_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.led-service                  u:object_r:hal_lenovoled_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.performance-service          u:object_r:hal_lenovoperformance_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.touchscreen-service          u:object_r:hal_lenovotouchscreen_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.ufs-service                  u:object_r:hal_lenovoufs_default_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.lenovo\.hardware\.usb-service                  u:object_r:hal_lenovousb_default_exec:s0
+
+# LineageOS Touch AIDL HAL (GloveMode + HighTouchPollingRate)
+/(vendor|system/vendor)/bin/hw/vendor\.lineage\.touch-service\.mojito                 u:object_r:hal_lineage_touch_default_exec:s0

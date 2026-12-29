@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:title="@string/lightring_title">
+
+    <SwitchPreferenceCompat
+        android:key="lightring_enabled"
+        android:defaultValue="false"
+        android:title="@string/lightring_enable_title"
+        android:summary="@string/lightring_enable_summary" />
+
+    <ListPreference
+        android:key="lightring_mode"
+        android:defaultValue="0"
+        android:entries="@array/lightring_mode_entries"
+        android:entryValues="@array/lightring_mode_values"
+        android:title="@string/lightring_mode_title" />
+
+    <ListPreference
+        android:key="lightring_brightness"
+        android:defaultValue="2"
+        android:entries="@array/lightring_brightness_entries"
+        android:entryValues="@array/lightring_brightness_values"
+        android:title="@string/lightring_brightness_title" />
+
+    <ListPreference
+        android:key="lightring_speed"
+        android:defaultValue="1"
+        android:entries="@array/lightring_speed_entries"
+        android:entryValues="@array/lightring_speed_values"
+        android:title="@string/lightring_speed_title" />
+
+    <ListPreference
+        android:key="lightring_color"
+        android:defaultValue="E56DF3"
+        android:entries="@array/lightring_color_entries"
+        android:entryValues="@array/lightring_color_values"
+        android:title="@string/lightring_color_title" />
+
+</PreferenceScreen>

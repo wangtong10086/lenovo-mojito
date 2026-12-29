@@ -1,0 +1,22 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public SELinux file types shared between system_ext (LenovoParts) and vendor HALs.
+# Every type added here MUST also be listed in sepolicy/private/compat/202404/202404.ignore.cil.
+#
+
+# /proc/support_pen (and pen mode procfs nodes) written by LenovoParts & touchscreen HAL
+type proc_pen, proc_type, fs_type;
+
+# Rear AW22xxx RGB LED sysfs (/sys/class/leds/aw22xxx_led/*) shared by LenovoParts & led HAL
+type sysfs_aw22xxx, fs_type, sysfs_type;
+
+# Battery charging_enable on the TB522FU, shared by LenovoParts and the battery HAL
+type sysfs_battery_maintenance, fs_type, sysfs_type;
+
+# Wireless stylus charging TX power supply (/sys/class/power_supply/cps_wls_tx)
+type sysfs_pen_battery, fs_type, sysfs_type;
+
+# SM8750P thermal-engine-v2 user-case selector (/sys/devices/system/cpu/cpu0/thermal/control)
+type sysfs_thermal_control, fs_type, sysfs_type;

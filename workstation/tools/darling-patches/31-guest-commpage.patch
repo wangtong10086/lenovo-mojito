@@ -1,0 +1,347 @@
+diff --git a/src/startup/mldr/CMakeLists.txt b/src/startup/mldr/CMakeLists.txt
+index 9047147..a9d7d8f 100644
+--- a/src/startup/mldr/CMakeLists.txt
++++ b/src/startup/mldr/CMakeLists.txt
+@@ -777,7 +777,7 @@ if (WITH_FEXCORE)
+ 	install(FILES ${FEXCORE_SOURCE_DIR}/External/cephes/LICENSE
+ 		DESTINATION libexec/darling/usr/share/licenses/darling-fexcore RENAME LICENSE-cephes)
+
+-	add_executable(mldr_emu_callbacks_test ${CMAKE_SOURCE_DIR}/tests/mldr/emu_callbacks.c
++	add_executable(mldr_emu_callbacks_test ${CMAKE_SOURCE_DIR}/tests/mldr/emu_callbacks.c commpage.c
+ 		emu/emu_elfcalls.c emu/emu_syscall.c emu/emu_guest_common.c emu/emu_guest_alloc32.c emu/emu_engine.cpp)
+ 	target_include_directories(mldr_emu_callbacks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+ 	set_target_properties(mldr_emu_callbacks_test PROPERTIES LINKER_LANGUAGE CXX)
+diff --git a/src/startup/mldr/commpage.c b/src/startup/mldr/commpage.c
+index c3685ea..818429d 100644
+--- a/src/startup/mldr/commpage.c
++++ b/src/startup/mldr/commpage.c
+@@ -81,7 +81,7 @@ void commpage_setup(bool _64bit)
+ 	commpage_setup_arch(_64bit, false);
+ }
+
+-void commpage_setup_arch(bool _64bit, bool emulated_x86)
++uintptr_t commpage_setup_arch(bool _64bit, bool emulated_x86)
+ {
+ 	uint8_t* commpage;
+ 	uint64_t* cpu_caps64;
+@@ -104,23 +104,30 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ 		commpage = MAP_FAILED;
+ 		errno = EEXIST;
+ 	}
+-	if (commpage == MAP_FAILED)
++#if DARLING_EMU_GUEST_X86_64 && defined(__aarch64__)
++	// VA39 kernels cannot map the ABI-mandated x86_64 address. Reserve
++	// a host page and two guards without disturbing any existing mapping.
++	// EEXIST and failures for other guest types are never relocated.
++	if (commpage == MAP_FAILED && emulated_x86 && _64bit &&
++	    (errno == ENOMEM || errno == EINVAL) && sysconf(_SC_PAGESIZE) == 4096)
+ 	{
+-#if MLDR_EMU_X86_GUEST
+-		if (emulated_x86 && _64bit && (errno == ENOMEM || errno == EINVAL))
++		uint8_t* start = (uint8_t*)0x3fffdff000ULL;
++		void* area = mmap(start, 3 * length, PROT_NONE,
++			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++		if (area == start)
+ 		{
+-			// the x86_64 commpage sits at the top of a 47-bit user address space, which the host kernel must offer
+-			fprintf(stderr, "Cannot mmap x86_64 commpage at %p: %s (the host kernel needs a user address space of at "
+-				"least 47 bits%s)\n", base, strerror(errno),
+-#if defined(__aarch64__)
+-				": CONFIG_ARM64_VA_BITS_48=y"
+-#else
+-				""
+-#endif
+-				);
+-			exit(1);
++			if (!mprotect(start + length, length, PROT_READ | PROT_WRITE))
++				commpage = start + length;
+ 		}
++		else if (area != MAP_FAILED)
++		{
++			munmap(area, 3 * length);
++			errno = EEXIST;
++		}
++	}
+ #endif
++	if (commpage == MAP_FAILED)
++	{
+ 		fprintf(stderr, "Cannot mmap commpage: %s\n", strerror(errno));
+ 		exit(1);
+ 	}
+@@ -214,6 +221,7 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ 		fprintf(stderr, "Cannot protect commpage: %s\n", strerror(errno));
+ 		exit(1);
+ 	}
++	return (uintptr_t)commpage;
+ }
+
+ uint64_t get_cpu_caps(void)
+diff --git a/src/startup/mldr/commpage.h b/src/startup/mldr/commpage.h
+index f95e2be..fdbe6a5 100644
+--- a/src/startup/mldr/commpage.h
++++ b/src/startup/mldr/commpage.h
+@@ -10,7 +10,8 @@ extern "C" {
+ void commpage_setup(bool _64bit);
+ // emulated_x86: the guest is x86 code (x86_64, or i386 with !_64bit) run by the emulator backend on a host of
+ // another architecture: it gets the x86 commpage layout and address, not the host's.
+-void commpage_setup_arch(bool _64bit, bool emulated_x86);
++// Returns the host backing address, which may differ from the guest address.
++uintptr_t commpage_setup_arch(bool _64bit, bool emulated_x86);
+ unsigned long commpage_address(bool _64bit);
+ unsigned long commpage_address_arch(bool _64bit, bool emulated_x86);
+ unsigned long commpage_length(bool _64bit);
+diff --git a/src/startup/mldr/emu/emu_bridge.h b/src/startup/mldr/emu/emu_bridge.h
+index 02286cb..8976406 100644
+--- a/src/startup/mldr/emu/emu_bridge.h
++++ b/src/startup/mldr/emu/emu_bridge.h
+@@ -28,7 +28,7 @@ extern "C" {
+
+ // mldr and the backend share the structs and calls below and are loaded from separate files: the backend exports
+ // this number (darling_emu_abi_version) and mldr refuses a backend with another. Bump it on any change.
+-#define EMU_BACKEND_ABI_VERSION               6U
++#define EMU_BACKEND_ABI_VERSION               7U
+
+ struct emu_x86_64_state {
+ 	uint64_t rax;
+@@ -223,6 +223,10 @@ int darling_emu_signal_return(uint64_t* guest_mask);
+
+ typedef uint32_t (*emu_abi_version_fn_t)(void);
+ uint32_t darling_emu_abi_version(void);
++// Optional on hosts that can map the guest page directly. Called once before
++// the first translated instruction, never during a running emulation.
++void emu_register_commpage(uintptr_t guest, uintptr_t backing);
++void darling_emu_set_commpage(uintptr_t guest, uintptr_t backing);
+ // Whether a backend whose darling_emu_abi_version is `backend_version` (null: it has none) was built with this
+ // mldr's EMU_BACKEND_ABI_VERSION.
+ bool emu_backend_abi_matches(emu_abi_version_fn_t backend_version);
+diff --git a/src/startup/mldr/emu/emu_engine.cpp b/src/startup/mldr/emu/emu_engine.cpp
+index c62031b..0d28e6c 100644
+--- a/src/startup/mldr/emu/emu_engine.cpp
++++ b/src/startup/mldr/emu/emu_engine.cpp
+@@ -32,6 +32,15 @@ static emu_backend_run_thread_fn g_run_callback_fn = nullptr;
+ static void* g_backend_handle = nullptr;
+ static pthread_once_t g_backend_init_once = PTHREAD_ONCE_INIT;
+ static uint8_t* g_initial_gs_zero_page = nullptr;
++static uintptr_t g_page_guest, g_page_host;
++
++void emu_register_commpage(uintptr_t guest, uintptr_t backing)
++{
++	if (g_backend_handle || g_page_guest)
++		abort();
++	g_page_guest = guest;
++	g_page_host = backing;
++}
+
+ static void add_candidate(const char* path, char* buf, size_t buf_size, size_t* used,
+ 	size_t* count, size_t max_paths, const char** out)
+@@ -196,6 +205,15 @@ static void init_backend_runtime(void)
+ 				paths[i], EMU_BACKEND_ABI_VERSION);
+ 			abort();
+ 		}
++		if (g_page_guest) {
++			auto set_page = reinterpret_cast<decltype(&darling_emu_set_commpage)>(
++				dlsym(handle, "darling_emu_set_commpage"));
++			if (!set_page) {
++				fprintf(stderr, "[mldr/emu] backend lacks read-only commpage support\n");
++				abort();
++			}
++			set_page(g_page_guest, g_page_host);
++		}
+ 		g_backend_handle = handle;
+ 		g_run_thread_fn = reinterpret_cast<emu_backend_run_thread_fn>(sym);
+ 		g_run_callback_fn = reinterpret_cast<emu_backend_run_thread_fn>(callback_sym);
+diff --git a/src/startup/mldr/emu/fex/darling_fexcore_adapter.cpp b/src/startup/mldr/emu/fex/darling_fexcore_adapter.cpp
+index f7ef767..5b25769 100644
+--- a/src/startup/mldr/emu/fex/darling_fexcore_adapter.cpp
++++ b/src/startup/mldr/emu/fex/darling_fexcore_adapter.cpp
+@@ -305,6 +305,7 @@ private:
+   FEXCore::Context::Context* CTX;
+ };
+
++static uintptr_t g_page_guest, g_page_host;
+ static std::once_flag g_ctx_once;
+ static fextl::unique_ptr<FEXCore::Context::Context> g_ctx;
+ static fextl::vector<FEXCore::Allocator::MemoryRegion> g_reserved_upper_va;
+@@ -732,6 +733,13 @@ static void init_fex_context(GuestMode mode) {
+   FEXCore::HostFeatures features = FEX::FetchHostFeatures(mode == GuestMode::X86_64);
+
+   g_ctx = FEXCore::Context::Context::CreateNewContext(features);
++  if (g_page_guest) {
++    if (mode != GuestMode::X86_64 || host_page != 4096 || FEXCore::Allocator::GetHostVABits() >= 47) {
++      std::fprintf(stderr, "[mldr/emu] unexpected guest page translation request\n");
++      std::abort();
++    }
++    g_ctx->ReadAlias = {g_page_guest, g_page_host};
++  }
+   g_syscall_handler = new DarlingSyscallHandler(g_ctx.get());
+   g_ctx->SetSignalDelegator(darling_fex::signal_delegator(reinterpret_cast<uintptr_t>(g_callback_return_stub)));
+   g_ctx->SetSyscallHandler(g_syscall_handler);
+@@ -1117,6 +1125,14 @@ extern "C" int darling_emu_run_callback32(uint32_t guest_fn, const uint32_t* arg
+   return 0;
+ }
+
++extern "C" void darling_emu_set_commpage(uintptr_t guest, uintptr_t backing) {
++  if (g_ctx || g_page_guest || guest != 0x7fffffe00000ULL || !backing || (backing & 4095) || guest == backing) {
++    std::abort();
++  }
++  g_page_guest = guest;
++  g_page_host = backing;
++}
++
+ extern "C" uint32_t darling_emu_abi_version(void) {
+   return EMU_BACKEND_ABI_VERSION;
+ }
+diff --git a/src/startup/mldr/mldr.c b/src/startup/mldr/mldr.c
+index 3f84710..b324cf6 100644
+--- a/src/startup/mldr/mldr.c
++++ b/src/startup/mldr/mldr.c
+@@ -1084,15 +1084,15 @@ static void setup_space(struct load_results* lr, bool is_64_bit) {
+ 	} else
+ #endif
+ 	{
+-		commpage_setup_arch(is_64_bit, lr->emulated_x86_64);
+-
+-	// Using the default stack top would cause the stack to be placed just above the commpage
+-	// and would collide with it eventually.
+-	// Instead, we manually allocate a new stack below the commpage.
+-#if __x86_64__ || __aarch64__
+-	lr->stack_top = commpage_address_arch(true, lr->emulated_x86_64);
+-#else
+-	#error Unsupported architecture
++		uintptr_t backing = commpage_setup_arch(is_64_bit, lr->emulated_x86_64);
++		// Keep the main stack below the host mapping and any lower guard.
++		lr->stack_top = is_64_bit ? backing : commpage_address_arch(true, lr->emulated_x86_64);
++#if DARLING_EMU_GUEST_X86_64 && defined(__aarch64__)
++		uintptr_t guest = commpage_address_arch(is_64_bit, lr->emulated_x86_64);
++		if (guest != backing) {
++			emu_register_commpage(guest, backing);
++			lr->stack_top -= commpage_length_arch(is_64_bit, lr->emulated_x86_64);
++		}
+ #endif
+ 	}
+
+diff --git a/tests/mldr/commpage.c b/tests/mldr/commpage.c
+index c3712c1..5f78f87 100644
+--- a/tests/mldr/commpage.c
++++ b/tests/mldr/commpage.c
+@@ -180,6 +180,15 @@ static int restrict_to_one_cpu(uintptr_t is64)
+ #endif
+
+ #if TEST_EMU_X86_GUEST
++// An occupied ABI page (or fallback page on a narrow VA host) must
++// cause an error. Repeating setup must never replace a live page.
++static int occupied_guest(uintptr_t is64)
++{
++	commpage_setup_arch(is64, true);
++	commpage_setup_arch(is64, true);
++	return 2;
++}
++
+ // The commpage of an emulated x86 guest: x86_64 when is64, i386 otherwise.
+ static int protections_x86_guest(uintptr_t is64)
+ {
+@@ -190,7 +199,18 @@ static int protections_x86_guest(uintptr_t is64)
+ 	if (base != (is64 ? 0x00007fffffe00000ULL : 0xffff0000UL) || length != 4096)
+ 		return 20;
+
+-	commpage_setup_arch(is64, true);
++	uintptr_t backing = commpage_setup_arch(is64, true);
++	if (backing != base) {
++		if (!is64 || (backing & 4095))
++			return 28;
++		perms_at(backing - length, p);
++		if (strcmp(p, "---p"))
++			return 29;
++		perms_at(backing + length, p);
++		if (strcmp(p, "---p"))
++			return 30;
++		base = backing;
++	}
+
+ 	if (strcmp((const char*) base, is64 ? "commpage 64-bit" : "commpage 32-bit") != 0)
+ 		return 21;
+@@ -243,10 +263,12 @@ int main(void)
+ 	check(in_child(occupied, base) == 1, "a mapping at the start of the range is not replaced");
+ 	check(in_child(occupied, base + length - 4096) == 1, "a mapping at the end of the range is not replaced");
+ #if TEST_EMU_X86_GUEST && DARLING_EMU_GUEST_X86_64
++	check(in_child(occupied_guest, 1) == 1, "existing x86_64 page is preserved");
+ 	check(in_child(protections_x86_guest, 1) == 0,
+-		"x86_64 guest commpage: mapped at 0x7fffffe00000, version 14, kIsTranslated, r--p");
++		"x86_64 guest commpage: ABI address 0x7fffffe00000, version 14, kIsTranslated, r--p");
+ #endif
+ #if TEST_EMU_X86_GUEST && DARLING_EMU_GUEST_I386
++	check(in_child(occupied_guest, 0) == 1, "existing i386 page is preserved");
+ 	check(in_child(protections_x86_guest, 0) == 0,
+ 		"i386 guest commpage: mapped at 0xffff0000, signature 32-bit, the same x86 offsets (version 14, page shifts at 0x4d and 0x4e), r--p");
+ #endif
+diff --git a/tests/mldr/emu_callbacks.c b/tests/mldr/emu_callbacks.c
+index 4722cfb..d270c2f 100644
+--- a/tests/mldr/emu_callbacks.c
++++ b/tests/mldr/emu_callbacks.c
+@@ -6,6 +6,7 @@
+ #define _GNU_SOURCE
+ #endif
+
++#include "commpage.h"
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -72,6 +73,7 @@ static uint64_t* g_saved_outer;     // stored by the guest thread
+ static uint64_t* g_saved_detached;  // stored by a callback on a host thread without guest code
+ static uint64_t* g_tsd;             // a gs base: gs:[8] holds 0x5eed
+
++static uintptr_t g_read_version, g_read_signature, g_copy_page, g_read_index, g_lea, g_read_tail;
+ static uint8_t* g_code;
+ static uintptr_t g_fn_add, g_fn_nested, g_fn_unwinding, g_fn_alignment, g_fn_gs, g_fn_clobber, g_fn_deep;
+ static uintptr_t g_fn_keeps_registers, g_outer_entry, g_many_entry, g_spin_entry;
+@@ -177,6 +179,21 @@ static void build_guest_code(void)
+ 	map_low(1 << 16, HIGH_STACK_ADDR, PROT_READ | PROT_WRITE);
+ 	uint8_t* p = g_code;
+
++	g_read_version = (uintptr_t)p;
++	p = EMIT(p, 0x0f, 0xb7, 0x47, 0x1e, 0xc3);       // movzx eax, word [rdi+30]; ret
++	g_read_index = (uintptr_t)p;
++	p = EMIT(p, 0x0f, 0xb7, 0x04, 0x77, 0xc3);       // movzx eax, word [rdi+rsi*2]; ret
++	g_read_signature = (uintptr_t)p;
++	p = EMIT(p, 0xf3, 0x0f, 0x6f, 0x07,              // movdqu xmm0, [rdi]
++		0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3);         // movq rax, xmm0; ret
++	g_copy_page = (uintptr_t)p;
++	p = EMIT(p, 0xb9, 0x10, 0, 0, 0, 0xf3, 0xa4,      // mov ecx,16; rep movsb
++		0x48, 0x89, 0xf0, 0xc3);                     // mov rax,rsi; ret
++	g_lea = (uintptr_t)p;
++	p = EMIT(p, 0x48, 0x8d, 0x47, 0x1e, 0xc3);       // lea rax, [rdi+30]; ret
++	g_read_tail = (uintptr_t)p;
++	p = EMIT(p, 0x0f, 0xb6, 0x07, 0xc3);             // movzx eax, byte [rdi]; ret
++
+ 	g_fn_add = (uintptr_t)p;                          // rax = rdi + rsi
+ 	p = EMIT(p, 0x48, 0x8d, 0x04, 0x37, 0xc3);
+
+@@ -664,6 +681,10 @@ int main(int argc, char** argv)
+
+ 	// mldr's own loader finds the shim, as in a real run; the test then uses the same loaded copy.
+ 	setenv("DARLING_EMU_BACKEND", argv[1], 1);
++	const uintptr_t guest = commpage_address_arch(true, true);
++	const uintptr_t backing = commpage_setup_arch(true, true);
++	if (guest != backing)
++		emu_register_commpage(guest, backing);
+ 	test_engine_invokes_callbacks();
+ 	void* h = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
+ 	run_thread = h ? (run_fn)dlsym(h, "darling_emu_run_thread") : NULL;
+@@ -672,6 +693,17 @@ int main(int argc, char** argv)
+ 		fprintf(stderr, "cannot find the shim's entry points: %s\n", dlerror());
+ 		return 2;
+ 	}
++	uint64_t signature;
++	memcpy(&signature, "commpage", sizeof(signature));
++	check(guest == 0x7fffffe00000ULL, "canonical guest address");
++	check(callback(g_read_version, guest, 0, 0) == 14, "x86_64 commpage version");
++	check(callback(g_read_index, guest - 2, 16, 0) == 14, "addressing across the page boundary");
++	check(callback(g_read_signature, guest, 0, 0) == signature, "unaligned vector load");
++	check(callback(g_lea, guest, 0, 0) == guest + 30, "LEA preserves the guest address");
++	check(callback(g_read_tail, guest + 4095, 0, 0) == 0, "last byte of guest page");
++	check(callback(g_copy_page, (uintptr_t)g_saved_outer, guest, 0) == guest + 16 &&
++		!memcmp(g_saved_outer, "commpage 64-bit", 16), "rep movsb preserves RSI and copies bytes");
++	check(callback(g_read_version, (uintptr_t)g_saved_outer, 0, 0) == 0, "ordinary memory has no alias");
+ 	test_callbacks_without_guest_thread();
+ 	test_callbacks_nested_in_guest_thread();
+ 	test_concurrent_threads();

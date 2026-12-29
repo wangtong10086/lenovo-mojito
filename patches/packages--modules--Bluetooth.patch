@@ -1,0 +1,66 @@
+diff --git a/android/app/Android.bp b/android/app/Android.bp
+index 016b1cbc0c72a2e475692c27bbfd846c4526d23e..dfe63e40ccdee284a0b67a6c4fd9c70135590d3e 100644
+--- a/android/app/Android.bp
++++ b/android/app/Android.bp
+@@ -182,6 +182,7 @@ android_library {
+     ],
+     static_libs: [
+         "android.bluetooth.platform.flags-aconfig-java-export",
++        "mojito-privacy-aidl",
+         "android.hardware.radio-V1.0-java",
+         "android.hardware.radio.sap-V1-java",
+         "android.media.audio-aconfig-exported-java",
+diff --git a/android/app/src/com/android/bluetooth/btservice/AdapterServiceBinder.java b/android/app/src/com/android/bluetooth/btservice/AdapterServiceBinder.java
+index 1e385e1289166e8d5e609f29dfc710620a8f5457..713de5fbbe92aaa368a3e49278347f47f693506b 100644
+--- a/android/app/src/com/android/bluetooth/btservice/AdapterServiceBinder.java
++++ b/android/app/src/com/android/bluetooth/btservice/AdapterServiceBinder.java
+@@ -96,6 +96,7 @@ import java.util.Optional;
+ import java.util.Set;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.stream.Collectors;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * There is no leak of this binder since it is never re-used and the process is systematically
+@@ -276,6 +277,13 @@ class AdapterServiceBinder extends IBluetooth.Stub {
+             return false;
+         }
+ 
++        final int mojitoDisc = MojitoPrivacyClient.evaluate(
++                Binder.getCallingUid(), source != null ? source.getPackageName() : null,
++                "BLUETOOTH_INFO", "DISCOVER", "bluetooth.startDiscovery");
++        if (mojitoDisc == MojitoPrivacyClient.ACTION_DENY
++                || mojitoDisc == MojitoPrivacyClient.ACTION_MOCK) {
++            return false;
++        }
+         Log.i(TAG, "startDiscovery: from " + getUidPidString());
+         return service.startDiscovery(source);
+     }
+@@ -322,6 +330,13 @@ class AdapterServiceBinder extends IBluetooth.Stub {
+ 
+         service.enforceCallingOrSelfPermission(BLUETOOTH_PRIVILEGED, null);
+ 
++        final int mojitoMru = MojitoPrivacyClient.evaluate(
++                Binder.getCallingUid(), source != null ? source.getPackageName() : null,
++                "BLUETOOTH_INFO", "READ", "bluetooth.getMostRecentlyConnectedDevices");
++        if (mojitoMru == MojitoPrivacyClient.ACTION_DENY
++                || mojitoMru == MojitoPrivacyClient.ACTION_MOCK) {
++            return Collections.emptyList();
++        }
+         return service.getMostRecentlyConnectedDevices();
+     }
+ 
+@@ -333,6 +348,13 @@ class AdapterServiceBinder extends IBluetooth.Stub {
+             return Collections.emptyList();
+         }
+ 
++        final int mojitoBond = MojitoPrivacyClient.evaluate(
++                Binder.getCallingUid(), source != null ? source.getPackageName() : null,
++                "BLUETOOTH_INFO", "READ", "bluetooth.getBondedDevices");
++        if (mojitoBond == MojitoPrivacyClient.ACTION_DENY
++                || mojitoBond == MojitoPrivacyClient.ACTION_MOCK) {
++            return Collections.emptyList();
++        }
+         return List.copyOf(service.getBondedDevices());
+     }
+ 

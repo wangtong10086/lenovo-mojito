@@ -1,0 +1,29 @@
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index c280dc0..17f55c9 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -798,6 +798,15 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 
+ - (id<CAMetalDrawable>)nextDrawable
+ {
++	// An otherwise idle layer need not get a render pass when its parent
++	// is suspended. Keep the existing image if the client stops drawing.
++	// On the next draw use the composited pool before FIFO can wait on
++	// a callback which will not arrive until the parent becomes visible.
++	if ([NSThread isMainThread] && [self presentsThroughSwapchain] &&
++	    !surfaceReady([NS_EXTRA(CALayer, self)->_context subwindow])) {
++		_planeAllowed = _attemptedPlane = _tryPlaneOnAcquire = NO;
++		[self recreateDrawables];
++	}
+ 	if ([NSThread isMainThread] && _tryPlaneOnAcquire && ![self hasQueuedDrawables]) {
+ 		// A paused producer may leave its first frame on screen indefinitely.
+ 		// Acquire the new plane only when there is a replacement frame.
+@@ -1473,7 +1482,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		// device changes, or when the layer becomes uncovered.
+ 		id subwindow = [context subwindow];
+ 		if (_planeAllowed && !_attemptedPlane && [subwindow respondsToSelector:@selector(metalSurfaceReady)] &&
+-		    (_tryPlaneOnAcquire || [self hasQueuedDrawables])) {
++		    (_tryPlaneOnAcquire || _texWritten || [self hasQueuedDrawables])) {
+ 			// Switching pools now would drop a committed startup frame.
+ 			_tryPlaneOnAcquire = YES;
+ 		} else if (subwindow != nil && _planeAllowed &&

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:title="@string/thermal_title">
+
+    <ListPreference
+        android:key="thermal_profile_case"
+        android:defaultValue="0"
+        android:entries="@array/thermal_profile_entries"
+        android:entryValues="@array/thermal_profile_values"
+        android:title="@string/thermal_profile_title"
+        android:summary="@string/thermal_profile_summary" />
+
+</PreferenceScreen>

@@ -1,0 +1,149 @@
+Serialize Vulkan host mapping and binding on the actual slab allocation. (Mesa MIT)
+
+--- a/src/gallium/drivers/zink/zink_bo.h
++++ b/src/gallium/drivers/zink/zink_bo.h
+@@ -122,6 +122,12 @@
+    return bo->offset;
+ }
+
++static ALWAYS_INLINE struct zink_bo *
++zink_bo_allocation(struct zink_bo *bo)
++{
++   return bo->mem ? bo : bo->u.slab.real;
++}
++
+ static ALWAYS_INLINE VkDeviceMemory
+ zink_bo_get_mem(const struct zink_bo *bo)
+ {
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -707,29 +707,25 @@
+       offset = bo->offset - real->offset;
+    }
+
+-   p_atomic_inc(&real->u.real.map_count);
+-   cpu = p_atomic_read(&real->u.real.cpu_ptr);
++   /* Slab entries share VkDeviceMemory. Acquire the reference under
++    * the same lock as the last unmap and all host bindings. */
++   simple_mtx_lock(&real->lock);
++   cpu = real->u.real.cpu_ptr;
+    if (!cpu) {
+-      simple_mtx_lock(&real->lock);
+-      /* Must re-check due to the possibility of a race. Re-check need not
+-       * be atomic thanks to the lock. */
+-      cpu = real->u.real.cpu_ptr;
+-      if (!cpu) {
+-         VkResult result = VKSCR(MapMemory)(screen->dev, real->mem, 0, real->base.base.size, 0, &cpu);
+-         if (result != VK_SUCCESS) {
+-            mesa_loge("ZINK: vkMapMemory failed (%s)", vk_Result_to_str(result));
+-            simple_mtx_unlock(&real->lock);
+-            p_atomic_dec(&real->u.real.map_count);
+-            return NULL;
+-         }
+-         if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
+-            p_atomic_add(&screen->mapped_vram, real->base.base.size);
+-            mesa_loge("NEW MAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.base.size, screen->mapped_vram);
+-         }
+-         p_atomic_set(&real->u.real.cpu_ptr, cpu);
+-      }
+-      simple_mtx_unlock(&real->lock);
+-   }
++      VkResult result = VKSCR(MapMemory)(screen->dev, real->mem, 0, real->base.base.size, 0, &cpu);
++      if (result != VK_SUCCESS) {
++         mesa_loge("ZINK: vkMapMemory failed (%s)", vk_Result_to_str(result));
++         simple_mtx_unlock(&real->lock);
++         return NULL;
++      }
++      if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
++         p_atomic_add(&screen->mapped_vram, real->base.base.size);
++         mesa_loge("NEW MAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.base.size, screen->mapped_vram);
++      }
++      real->u.real.cpu_ptr = cpu;
++   }
++   real->u.real.map_count++;
++   simple_mtx_unlock(&real->lock);
+
+    return (uint8_t*)cpu + offset;
+ }
+@@ -737,20 +733,19 @@
+ void
+ zink_bo_unmap(struct zink_screen *screen, struct zink_bo *bo)
+ {
+-   struct zink_bo *real = bo->mem ? bo : bo->u.slab.real;
+-
++   struct zink_bo *real = zink_bo_allocation(bo);
++
++   simple_mtx_lock(&real->lock);
+    assert(real->u.real.map_count != 0 && "too many unmaps");
+-
+-   if (p_atomic_dec_zero(&real->u.real.map_count)) {
+-      simple_mtx_lock(&real->lock);
+-      p_atomic_set(&real->u.real.cpu_ptr, NULL);
++   if (!--real->u.real.map_count) {
++      real->u.real.cpu_ptr = NULL;
+       if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
+          p_atomic_add(&screen->mapped_vram, -real->base.base.size);
+          mesa_loge("UNMAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.base.size, screen->mapped_vram);
+       }
+       VKSCR(UnmapMemory)(screen->dev, real->mem);
+-      simple_mtx_unlock(&real->lock);
+-   }
++   }
++   simple_mtx_unlock(&real->lock);
+ }
+
+ /* see comment in zink_batch_reference_resource_move for how references on sparse backing buffers are organized */
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1245,12 +1245,14 @@
+       return retval;
+
+    if (!(templ->flags & PIPE_RESOURCE_FLAG_SPARSE)) {
+-      if (VKSCR(BindBufferMemory)(screen->dev, obj->buffer, zink_bo_get_mem(obj->bo), obj->offset) != VK_SUCCESS) {
+-         mesa_loge("ZINK: vkBindBufferMemory failed");
+-         return roc_fail_and_cleanup_all ;
+-      }
+-      if (obj->storage_buffer && VKSCR(BindBufferMemory)(screen->dev, obj->storage_buffer, zink_bo_get_mem(obj->bo), obj->offset) != VK_SUCCESS) {
+-         mesa_loge("ZINK: vkBindBufferMemory failed");
++      struct zink_bo *real = zink_bo_allocation(obj->bo);
++      simple_mtx_lock(&real->lock);
++      VkResult bind = VKSCR(BindBufferMemory)(screen->dev, obj->buffer, real->mem, obj->offset);
++      if (bind == VK_SUCCESS && obj->storage_buffer)
++         bind = VKSCR(BindBufferMemory)(screen->dev, obj->storage_buffer, real->mem, obj->offset);
++      simple_mtx_unlock(&real->lock);
++      if (bind != VK_SUCCESS) {
++         mesa_loge("ZINK: vkBindBufferMemory failed (%s)", vk_Result_to_str(bind));
+          return roc_fail_and_cleanup_all;
+       }
+    }
+@@ -1501,16 +1503,23 @@
+             planes[i].planeAspect = plane_aspects[i];
+          }
+       }
+-      if (VKSCR(BindImageMemory2)(screen->dev, num_planes, infos) != VK_SUCCESS) {
++      struct zink_bo *real = zink_bo_allocation(obj->bo);
++      simple_mtx_lock(&real->lock);
++      VkResult bind = VKSCR(BindImageMemory2)(screen->dev, num_planes, infos);
++      simple_mtx_unlock(&real->lock);
++      if (bind != VK_SUCCESS) {
+          mesa_loge("ZINK: vkBindImageMemory2 failed");
+          return roc_fail_and_cleanup_all;
+       }
+-   } else {
+-      if (!(templ->flags & PIPE_RESOURCE_FLAG_SPARSE))
+-         if (VKSCR(BindImageMemory)(screen->dev, obj->image, zink_bo_get_mem(obj->bo), obj->offset) != VK_SUCCESS) {
+-            mesa_loge("ZINK: vkBindImageMemory failed");
+-            return roc_fail_and_cleanup_all;
+-         }
++   } else if (!(templ->flags & PIPE_RESOURCE_FLAG_SPARSE)) {
++      struct zink_bo *real = zink_bo_allocation(obj->bo);
++      simple_mtx_lock(&real->lock);
++      VkResult bind = VKSCR(BindImageMemory)(screen->dev, obj->image, real->mem, obj->offset);
++      simple_mtx_unlock(&real->lock);
++      if (bind != VK_SUCCESS) {
++         mesa_loge("ZINK: vkBindImageMemory failed");
++         return roc_fail_and_cleanup_all;
++      }
+    }
+    _mesa_set_init(&obj->surface_cache, NULL, NULL, equals_surface_key);
+    return roc_success;

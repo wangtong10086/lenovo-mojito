@@ -1,0 +1,23 @@
+Keep one pipeline library per shared program key in Zink (MIT).
+The asynchronous precompile path must look up an existing key just like
+the foreground draw path. Replacing that key leaks a VkPipeline when
+two contexts share a GLX texture-from-pixmap blit shader.
+
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2501,7 +2501,14 @@
+    zink_screen_get_pipeline_cache(screen, &prog->base, true);
+    if (!screen->info.have_EXT_shader_object) {
+       simple_mtx_lock(&prog->libs->lock);
+-      zink_create_pipeline_lib(screen, prog, &state);
++      /* Programs in different contexts can share the same shader library.
++       * Replacing an existing key here leaks its pipeline and orphans the
++       * key still referenced by queued optimization jobs. Match the lookup
++       * in zink_program_state.hpp while holding the shared cache lock. */
++      const uint32_t key = prog->shaders[MESA_SHADER_VERTEX] ?
++                           state.optimal_key : state.mesh_optimal_key;
++      if (!_mesa_set_search(&prog->libs->libs, &key))
++         zink_create_pipeline_lib(screen, prog, &state);
+       simple_mtx_unlock(&prog->libs->lock);
+    }
+    prog->base.precompile_done = true;

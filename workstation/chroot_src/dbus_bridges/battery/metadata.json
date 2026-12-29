@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "org.mojito.plasma.battery",
+        "Name": "Tablet battery",
+        "Name[zh_CN]": "平板电量",
+        "Description": "Battery charge and external power status",
+        "Description[zh_CN]": "电池百分比与外部供电状态",
+        "Icon": "battery",
+        "Category": "System Information",
+        "License": "GPL-2.0-or-later",
+        "Version": "1.0",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationAreaCategory": "Hardware"
+}

@@ -1,0 +1,188 @@
+diff --git a/QuartzCore/CALayerContext.m b/QuartzCore/CALayerContext.m
+index 0098cb6..c9bd23e 100644
+--- a/QuartzCore/CALayerContext.m
++++ b/QuartzCore/CALayerContext.m
+@@ -17,6 +17,7 @@
+ // CAMetalLayer, including subclasses, in QuartzCore's Objective-C++ code.
+ @interface CAMetalLayer (ContextPrivate)
+ - (BOOL) hasQueuedDrawables;
++- (void) _metalSurfaceChanged;
+ - (BOOL) _deferSuspendedCPUFrame: (CFTimeInterval) now;
+ - (void) prepareRender;
+ @end
+@@ -155,10 +156,23 @@ static void UpdateSubwindowEDRContent(CALayer *layer, CGSubWindow *subwindow) {
+     return _presentationSuspended && ![self _mayHaveMetalLayers];
+ }
+ 
++#ifndef __ppc__
++static void markMetalSurfaces(CALayer *layer) {
++    if ([layer isKindOfClass:[CAMetalLayer class]])
++        [(CAMetalLayer *)layer _metalSurfaceChanged];
++    for (CALayer *child in layer.sublayers)
++        markMetalSurfaces(child);
++}
++#endif
++
+ - (void) _setPresentationSuspended: (BOOL) suspended {
+     if (_presentationSuspended == suspended)
+         return;
+     _presentationSuspended = suspended;
++#ifndef __ppc__
++    if ([self _mayHaveMetalLayers] && [_subwindow respondsToSelector:@selector(metalSurfaceReady)])
++        markMetalSurfaces(_layer);
++#endif
+     if ([self _deferPresentation]) {
+         [_timer invalidate];
+         [_timer release];
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 17f55c9..87e0e81 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -25,6 +25,8 @@
+ #import "CAEDRMetadataInternal.h"
+ #import <objc/runtime.h>
+ #import <Foundation/NSRaise.h>
++#import <Foundation/NSRunLoop.h>
++#import <Foundation/NSArray.h>
+ #import <Metal/MTLDeviceInternal.h>
+ #import <QuartzCore/CALayerContext.h>
+ #import <CoreGraphics/CGColorSpace.h>
+@@ -201,6 +203,12 @@ static const char kCAMetalLayerInternalKey = 0;
+ 	return NO;
+ }
+ 
++- (void)_metalSurfaceChanged
++{
++	if ([self class] != [CAMetalLayerInternal class])
++		[[self _metalInternal] _metalSurfaceChanged];
++}
++
+ - (BOOL)_deferSuspendedCPUFrame:(CFTimeInterval)now
+ {
+ 	return [self class] != [CAMetalLayerInternal class] && [[self _metalInternal] _deferSuspendedCPUFrame:now];
+@@ -796,18 +804,24 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ // methods
+ //
+ 
+-- (id<CAMetalDrawable>)nextDrawable
++- (void)_metalSurfaceChanged
++{
++	__atomic_add_fetch(&_surfaceRevision, 1u, __ATOMIC_RELEASE);
++}
++
++- (void)reviewSurfaceForAcquisition
+ {
++	const uint32_t revision = __atomic_load_n(&_surfaceRevision, __ATOMIC_ACQUIRE);
+ 	// An otherwise idle layer need not get a render pass when its parent
+ 	// is suspended. Keep the existing image if the client stops drawing.
+ 	// On the next draw use the composited pool before FIFO can wait on
+ 	// a callback which will not arrive until the parent becomes visible.
+-	if ([NSThread isMainThread] && [self presentsThroughSwapchain] &&
++	if ([self presentsThroughSwapchain] &&
+ 	    !surfaceReady([NS_EXTRA(CALayer, self)->_context subwindow])) {
+ 		_planeAllowed = _attemptedPlane = _tryPlaneOnAcquire = NO;
+ 		[self recreateDrawables];
+ 	}
+-	if ([NSThread isMainThread] && _tryPlaneOnAcquire && ![self hasQueuedDrawables]) {
++	if (_tryPlaneOnAcquire && ![self hasQueuedDrawables]) {
+ 		// A paused producer may leave its first frame on screen indefinitely.
+ 		// Acquire the new plane only when there is a replacement frame.
+ 		_tryPlaneOnAcquire = NO;
+@@ -821,6 +835,52 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			[self recreateDrawables];
+ 		}
+ 	}
++	if (__atomic_load_n(&_reviewedRevision, __ATOMIC_RELAXED) != revision)
++		__atomic_store_n(&_reviewedRevision, revision, __ATOMIC_RELEASE);
++}
++
++- (void)reviewSurfaceForWorker
++{
++	@try {
++		[self reviewSurfaceForAcquisition];
++	} @finally {
++		[_drawableCondition lock];
++		_surfaceReviewPosted = NO;
++		[_drawableCondition broadcast];
++		[_drawableCondition unlock];
++	}
++}
++
++- (BOOL)requestSurfaceReview
++{
++	// Coalesce simultaneous requests. Never dispatch while holding the
++	// drawable lock or wait forever if the main loop has stopped.
++	NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:1];
++	[_drawableCondition lock];
++	const BOOL post = !_surfaceReviewPosted;
++	_surfaceReviewPosted = YES;
++	[_drawableCondition unlock];
++	if (post) {
++		[self performSelectorOnMainThread:@selector(reviewSurfaceForWorker)
++		                      withObject:nil waitUntilDone:NO
++		                           modes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSRunLoopCommonModes,
++		                                  @"NSEventTrackingRunLoopMode", @"NSModalPanelRunLoopMode", nil]];
++	}
++	[_drawableCondition lock];
++	while (_surfaceReviewPosted && [_drawableCondition waitUntilDate:deadline]) {}
++	const BOOL ready = !_surfaceReviewPosted;
++	[_drawableCondition unlock];
++	return ready;
++}
++
++- (id<CAMetalDrawable>)nextDrawable
++{
++	if ([NSThread isMainThread]) {
++		[self reviewSurfaceForAcquisition];
++	} else if (__atomic_load_n(&_surfaceRevision, __ATOMIC_ACQUIRE) !=
++	           __atomic_load_n(&_reviewedRevision, __ATOMIC_ACQUIRE) && ![self requestSurfaceReview]) {
++		return nil;
++	}
+ 	if ([self presentsThroughSwapchain]) {
+ 		return [self nextSwapchainDrawable];
+ 	}
+@@ -1484,7 +1544,9 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		if (_planeAllowed && !_attemptedPlane && [subwindow respondsToSelector:@selector(metalSurfaceReady)] &&
+ 		    (_tryPlaneOnAcquire || _texWritten || [self hasQueuedDrawables])) {
+ 			// Switching pools now would drop a committed startup frame.
++			const BOOL notify = !_tryPlaneOnAcquire && ![self hasQueuedDrawables];
+ 			_tryPlaneOnAcquire = YES;
++			if (notify) [self _metalSurfaceChanged];
+ 		} else if (subwindow != nil && _planeAllowed &&
+ 		    (subwindow != _attemptedSubwindow || _device != _attemptedDevice || !_attemptedPlane)) {
+ 			_attemptedSubwindow = subwindow;
+@@ -1515,7 +1577,11 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		--_queuedDrawableCount;
+ 		std::copy(_queuedDrawables.begin() + 1, _queuedDrawables.end(), _queuedDrawables.begin());
+ 	}
++	// A worker may have reviewed a visibility change before the FIFO
++	// drained. Revisit promotion only when it can actually proceed.
++	const bool drained = _tryPlaneOnAcquire && drawable && !_queuedDrawableCount;
+ 	[_drawableCondition unlock];
++	if (drained) [self _metalSurfaceChanged];
+ 
+ 	bool copied = false;
+ 	if (drawable) {
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index 6c090d9..ac11345 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -105,6 +105,10 @@ namespace IndiumKit {
+ 	// Drain startup presents on the original pool before promoting. Only
+ 	// the main thread touches this, along with the render pass's plane test.
+ 	BOOL _tryPlaneOnAcquire;
++	// Workers cannot inspect AppKit or rebuild the GL pool. The main
++	// thread publishes an occlusion change, including a pending promotion.
++	uint32_t _surfaceRevision, _reviewedRevision;
++	BOOL _surfaceReviewPosted; // guarded by _drawableCondition
+ 	// Whether the layer, where it is in its tree, may be shown on a native surface of its own above the
+ 	// composited tree (CALayerCanPresentOnOwnPlane). Decided by every render pass, on the main thread.
+ 	BOOL _planeAllowed;
+@@ -120,6 +124,7 @@ namespace IndiumKit {
+ 
+ - (BOOL)hasQueuedDrawables;
+ - (BOOL)_deferSuspendedCPUFrame:(CFTimeInterval)now;
++- (void)_metalSurfaceChanged;
+ 
+ - (void)prepareRender;
+ 

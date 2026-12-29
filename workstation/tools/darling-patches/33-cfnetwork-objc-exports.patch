@@ -1,0 +1,33 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a85fb4e..3d93f0b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -4,6 +4,19 @@ include(darling_framework)
+
+ remove_sdk_framework(CFNetwork)
+
++# Foundation on the fragile i386 runtime exports .objc_class_name_NSHost.
++# Keep the ObjC2 class and metaclass list for every other slice.
++set(reexport_flags "")
++foreach(arch IN LISTS DARLING_ARCHS)
++    if(arch STREQUAL "i386")
++        set(reexports "${CMAKE_CURRENT_BINARY_DIR}/reexport_i386.exp")
++        file(GENERATE OUTPUT "${reexports}" CONTENT ".objc_class_name_NSHost\n")
++    else()
++        set(reexports "${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation.exp")
++    endif()
++    string(APPEND reexport_flags " -Xarch_${arch} -Wl,-reexported_symbols_list,${reexports}")
++endforeach()
++
+ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -include ${CMAKE_SOURCE_DIR}/src/external/corefoundation/macros.h \
+ 	-include ${CMAKE_SOURCE_DIR}/src/external/corefoundation/CoreFoundation_Prefix.h")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \
+@@ -147,7 +160,7 @@ add_framework(CFNetwork
+ 	#UPWARD_DEPENDENCIES
+ 	#	Foundation
+ 	LINK_FLAGS
+-		"-Wl,-upward_library,${CMAKE_BINARY_DIR}/src/external/foundation/Foundation -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation.exp"
++		"-Wl,-upward_library,${CMAKE_BINARY_DIR}/src/external/foundation/Foundation${reexport_flags}"
+ )
+ add_dependencies(CFNetwork
+ 	Foundation

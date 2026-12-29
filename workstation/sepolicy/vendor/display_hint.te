@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Watch the read-only foreground signal. No input events, sysfs writes
+# or IPC permissions for clients inside the workstation.
+type vendor_mojito_display_hint, domain;
+type vendor_mojito_display_hint_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(vendor_mojito_display_hint)
+binder_use(vendor_mojito_display_hint)
+hal_client_domain(vendor_mojito_display_hint, vendor_hal_perf)
+allow vendor_mojito_display_hint cgroup:dir search;
+allow vendor_mojito_display_hint cgroup:file { open getattr read watch };

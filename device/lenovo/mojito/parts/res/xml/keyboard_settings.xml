@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:title="@string/keyboard_title">
+
+    <Preference
+        android:key="keyboard_dock_status"
+        android:selectable="false"
+        android:title="@string/keyboard_status_title"
+        android:summary="@string/keyboard_status_disconnected" />
+
+    <PreferenceCategory
+        android:key="keyboard_cover_category"
+        android:title="@string/keyboard_cover_category">
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_lid_sleep"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_lid_sleep_title"
+            android:summary="@string/keyboard_lid_sleep_summary" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="keyboard_touchpad_category"
+        android:title="@string/keyboard_touchpad_category">
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_enabled"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_title"
+            android:summary="@string/keyboard_touchpad_summary" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="keyboard_touchpad_pointer_speed"
+            android:persistent="false"
+            android:title="@string/keyboard_touchpad_speed_title"
+            android:summary="@string/keyboard_touchpad_speed_summary"
+            app:min="-7"
+            android:max="7"
+            app:showSeekBarValue="true"
+            app:updatesContinuously="true" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_tap_to_click"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_tap_title"
+            android:summary="@string/keyboard_touchpad_tap_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_right_click_zone"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_right_click_zone_title"
+            android:summary="@string/keyboard_touchpad_right_click_zone_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_natural_scrolling"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_natural_title"
+            android:summary="@string/keyboard_touchpad_natural_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_acceleration"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_accel_title"
+            android:summary="@string/keyboard_touchpad_accel_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_touchpad_autosleep"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_touchpad_autosleep_title"
+            android:summary="@string/keyboard_touchpad_autosleep_summary" />
+
+        <Preference
+            android:key="keyboard_touchpad_system_settings"
+            android:title="@string/keyboard_touchpad_more_title"
+            android:summary="@string/keyboard_touchpad_more_summary" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="keyboard_backlight_led_category"
+        android:title="@string/keyboard_backlight_led_category">
+
+        <ListPreference
+            android:key="keyboard_rgb_mode"
+            android:persistent="false"
+            android:defaultValue="0"
+            android:entries="@array/keyboard_rgb_mode_entries"
+            android:entryValues="@array/keyboard_rgb_mode_values"
+            android:title="@string/keyboard_rgb_mode_title"
+            android:summary="@string/keyboard_rgb_mode_summary" />
+
+        <ListPreference
+            android:key="keyboard_rgb_color_preset"
+            android:persistent="false"
+            android:defaultValue="FFFFFF"
+            android:entries="@array/keyboard_rgb_color_entries"
+            android:entryValues="@array/keyboard_rgb_color_values"
+            android:title="@string/keyboard_rgb_color_title"
+            android:summary="@string/keyboard_rgb_color_summary" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="keyboard_rgb_brightness"
+            android:persistent="false"
+            android:title="@string/keyboard_rgb_brightness_title"
+            android:summary="@string/keyboard_rgb_brightness_summary"
+            app:min="0"
+            android:max="255"
+            app:showSeekBarValue="true" />
+
+        <ListPreference
+            android:key="keyboard_rgb_speed"
+            android:persistent="false"
+            android:defaultValue="7"
+            android:entries="@array/keyboard_rgb_speed_entries"
+            android:entryValues="@array/keyboard_rgb_speed_values"
+            android:title="@string/keyboard_rgb_speed_title"
+            android:summary="@string/keyboard_rgb_speed_summary" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="keyboard_rgb_red"
+            android:persistent="false"
+            android:title="@string/keyboard_rgb_red_title"
+            app:min="0"
+            android:max="255"
+            app:showSeekBarValue="true" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="keyboard_rgb_green"
+            android:persistent="false"
+            android:title="@string/keyboard_rgb_green_title"
+            app:min="0"
+            android:max="255"
+            app:showSeekBarValue="true" />
+
+        <androidx.preference.SeekBarPreference
+            android:key="keyboard_rgb_blue"
+            android:persistent="false"
+            android:title="@string/keyboard_rgb_blue_title"
+            app:min="0"
+            android:max="255"
+            app:showSeekBarValue="true" />
+
+        <ListPreference
+            android:key="keyboard_backlight_level"
+            android:persistent="false"
+            android:defaultValue="1"
+            android:entries="@array/keyboard_backlight_entries"
+            android:entryValues="@array/keyboard_backlight_values"
+            android:title="@string/keyboard_backlight_title"
+            android:summary="@string/keyboard_backlight_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_backlight_recover"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_backlight_recover_title"
+            android:summary="@string/keyboard_backlight_recover_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_fn_lock"
+            android:persistent="false"
+            android:defaultValue="false"
+            android:title="@string/keyboard_fnlock_title"
+            android:summary="@string/keyboard_fnlock_summary" />
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_mute_led_sync"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_led_sync_title"
+            android:summary="@string/keyboard_led_sync_summary" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="keyboard_shortcuts_category"
+        android:title="@string/keyboard_shortcuts_category">
+
+        <SwitchPreferenceCompat
+            android:key="keyboard_fnq_thermal_cycle"
+            android:persistent="false"
+            android:defaultValue="true"
+            android:title="@string/keyboard_fnq_title"
+            android:summary="@string/keyboard_fnq_summary" />
+
+    </PreferenceCategory>
+
+</PreferenceScreen>

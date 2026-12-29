@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Prepare patched sources out of tree. Does not touch the upstream checkout."""
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+
+if len(sys.argv) != 4 or sys.argv[3] not in ("0", "1", "rusticl"):
+    sys.exit("usage: prepare-mesa MESA_GIT CACHE 0|1|rusticl")
+rev = "875160ed32cc5bc32777fa04870a0a57ed38c987"
+src_dir, cache, desktop = sys.argv[1:]
+ws = Path(__file__).resolve().parent.parent
+with tempfile.TemporaryDirectory(dir=cache) as out:
+    with sp.Popen(["git", "-C", src_dir, "archive", rev], stdout=sp.PIPE) as src:
+        sp.run(["tar", "xf", "-"], cwd=out, stdin=src.stdout, check=True)
+        if src.wait():
+            raise SystemExit("failed to archive Mesa")
+    if desktop == "rusticl":
+        for name in (
+            'chrome-workers', 'kgsl-time', 'rusticl-kgsl', 'rusticl-device',
+            'rusticl-descriptors', 'rusticl-images', 'rusticl-fma', 'rusticl-priority',
+            'zink-shared', 'rusticl-gl', 'rusticl-dmabuf', 'rusticl-va',
+            'rusticl-il', 'zink-events', 'rusticl-events', 'rusticl-scans',
+            'zink-layout-lifetime', 'zink-batch-wait', 'zink-memory', 'zink-scope',
+            'zink-slab-reclaim',
+        ):
+            path = ws / "tools" / ("mesa-" + name + ".patch")
+            with path.open("rb") as diff:
+                sp.run(["patch", "-p1", "--batch", "--fuzz=0", "--no-backup-if-mismatch"],
+                       stdin=diff, cwd=out, check=True)
+    else:
+        for patch in ("ubwc5", "wayland-lifetime", "wayland-dmabuf", "xwayland",
+                      "chrome-workers", "chrome-nodes", "chrome-sync", "kgsl-queue",
+                      "kgsl-memory", "kgsl-deadlines", "kgsl-time", "kgsl-timeline", "kgsl-pitch", "kgsl-p010",
+                      "kgsl-implicit", "kgsl-shaders", "kgsl-priority", "soft-fp64", "zink-precision",
+                      "gl-derivatives", "x11-pixmaps", "wayland-kgsl", "x11-dmabuf", "wayland-wide", "zink-shared",
+                      "zink-events", "gl-events", "zink-present", "zink-sub-buffer", "zink-gpl",
+                      "zink-acquire", "threaded-uploads", "zink-nearest", "gles-precision", "gles-angles",
+                      "kgsl-display", "kgsl-copies", "kgsl-depth", "kgsl-render", "kgsl-fdm",
+                      "kgsl-tess", "pbo-lifetime", "deterministic-tables", "ir3-broadcast",
+                      "kgsl-sparse-layout", "zink-sparse-pages", "zink-layout-lifetime", "zink-batch-wait",
+                      "zink-memory", "zink-scope", "kgsl-drm-node", "kgsl-restart-index",
+                      "zink-slab-reclaim"):
+            path = Path(ws, "tools", "mesa-" + patch + ".patch").resolve()
+            # The older KWin patches include context-free hunks. Require normal
+            # context and whitespace validation for the private browser patches.
+            opts = (["--unidiff-zero", "--whitespace=nowarn"]
+                    if patch in ("ubwc5", "wayland-lifetime", "wayland-dmabuf", "xwayland")
+                    else ["--whitespace=error"])
+            if patch == "kgsl-priority":
+                # The pinned source has a spaces-only line after the queue
+                # count. Match the four preceding lines and omit that context.
+                opts.append("--unidiff-zero")
+            sp.run(["git", "apply", *opts, path], cwd=out, check=True)
+        if desktop == "1":
+            sp.run(["git", "apply", str(Path(ws, "tools/mesa-desktop-kopper.patch").resolve())], cwd=out, check=True)
+    sp.run(["tar", "cf", Path(cache, "src.tar"), "."], cwd=out, check=True)

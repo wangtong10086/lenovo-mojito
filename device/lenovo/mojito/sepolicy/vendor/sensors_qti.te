@@ -1,0 +1,5 @@
+# QTI Sensors MultiHAL runtime data access
+allow vendor_sensors_qti vendor_sensors_vendor_data_file:dir create_dir_perms;
+allow vendor_sensors_qti vendor_sensors_vendor_data_file:file create_file_perms;
+allow vendor_sensors_qti vendor_sensors_vendor_data_file:fifo_file create_file_perms;
+allow vendor_sensors_qti vendor_sysfs_hardinfo:file r_file_perms;

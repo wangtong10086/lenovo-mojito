@@ -1,0 +1,13 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-native zero-Magisk Linux Workstation & External Display package
+// for Lenovo Legion Y900 13 / Yoga Tab Plus Gen 2 (TB522FU / mojito, SM8750P).
+//
+
+soong_namespace {
+    imports: [
+        "device/lenovo/mojito",
+    ],
+}

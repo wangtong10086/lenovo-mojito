@@ -1,0 +1,26 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "folio-daemon",
+
+    init_rc: ["folio_daemon.rc"],
+
+    shared_libs: [
+        "libandroid",
+        "libcutils",
+        "liblog",
+    ],
+
+    srcs: ["main.cpp"],
+
+    cflags: [
+        "-DLOG_TAG=\"folio-daemon\"",
+        "-Wall",
+        "-Werror",
+    ],
+
+    system_ext_specific: true,
+}

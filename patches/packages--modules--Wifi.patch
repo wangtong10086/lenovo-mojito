@@ -1,0 +1,58 @@
+diff --git a/service/Android.bp b/service/Android.bp
+index 6f9044cd42bd532cb7155b06816bac4c11fff67e..821c8020edb761d1268879532bbac1dcb2d55f98 100644
+--- a/service/Android.bp
++++ b/service/Android.bp
+@@ -77,6 +77,7 @@ java_library {
+     ],
+ 
+     static_libs: [
++        "mojito-privacy-aidl",
+         // Types-only package shared across the HALs
+         "android.hardware.wifi.common-V2-java",
+         // AIDL vendor hal implementation
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index 77b36226e65ed096a49557f3b1d88b1e73c07dc9..663eb3a2c88e396a0511801a3cf4c0b0aad9f456 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -277,6 +277,7 @@ import java.util.concurrent.TimeUnit;
+ import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+ import java.util.function.IntConsumer;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * WifiService handles remote WiFi operation requests by implementing
+@@ -5327,6 +5328,16 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                     Log.v(TAG, "Keeping REDACT_FOR_ACCESS_FINE_LOCATION:" + ignored);
+                 }
+             }
++            final int mojitoWifiAction = MojitoPrivacyClient.evaluate(
++                    uid, callingPackage, "WIFI_INFO", "READ", "wifi.getConnectionInfo");
++            if (mojitoWifiAction == MojitoPrivacyClient.ACTION_DENY) {
++                return new WifiInfo();
++            }
++            if (mojitoWifiAction == MojitoPrivacyClient.ACTION_MOCK) {
++                redactions |= NetworkCapabilities.REDACT_FOR_ACCESS_FINE_LOCATION
++                        | NetworkCapabilities.REDACT_FOR_LOCAL_MAC_ADDRESS
++                        | NetworkCapabilities.REDACT_FOR_NETWORK_SETTINGS;
++            }
+             return wifiInfo.makeCopy(redactions);
+         } finally {
+             Binder.restoreCallingIdentity(ident);
+@@ -5367,6 +5378,16 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         try {
+             mWifiPermissionsUtil.enforceCanAccessScanResults(callingPackage, callingFeatureId,
+                     uid, null);
++            final int mojitoWifiScan = MojitoPrivacyClient.evaluate(
++                    uid, callingPackage, "WIFI_INFO", "READ", "wifi.getScanResults");
++            final int mojitoLocScan = MojitoPrivacyClient.evaluate(
++                    uid, callingPackage, "LOCATION", "READ", "wifi.getScanResults");
++            if (mojitoWifiScan == MojitoPrivacyClient.ACTION_DENY
++                    || mojitoWifiScan == MojitoPrivacyClient.ACTION_MOCK
++                    || mojitoLocScan == MojitoPrivacyClient.ACTION_DENY
++                    || mojitoLocScan == MojitoPrivacyClient.ACTION_MOCK) {
++                return new ParceledListSlice<>(Collections.emptyList());
++            }
+             List<ScanResult> scanResults = mWifiThreadRunner.call(
+                     mScanRequestProxy::getScanResults, Collections.emptyList(),
+                     TAG + "#getScanResults");

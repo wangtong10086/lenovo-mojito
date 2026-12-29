@@ -1,0 +1,24 @@
+--- a/mojito_hwc_egl_backend.cpp
++++ b/mojito_hwc_egl_backend.cpp
+@@ -3,2 +3,3 @@
+ #include "mojito_hwc_backend.h"
++#include "motion_probe.h"
+ #include "mojito_hwc_output.h"
+@@ -1570,2 +1571,3 @@
+ {
++    motionProbe().detach();
+     clearDirectCache(false);
+@@ -1759,2 +1761,3 @@
+     m_swapchainSize = size;
++    motionProbe().attach(init, slotFds);
+     m_swapchainActive = true;
+@@ -1784,2 +1787,3 @@
+ {
++    motionProbe().release(slotIndex);
+     if (slotIndex >= m_slotCount || !m_slots[slotIndex].valid) {
+@@ -3037,2 +3041,4 @@
+-                submitted = m_backend->sendPresentFrame(slotIndex, damage, std::move(renderFence));
++                const auto observation = motionProbe().begin(renderFence.get());
++                submitted = m_backend->sendPresentFrame(slotIndex, damage, std::move(renderFence)); // sample after enqueue
++                motionProbe().end(observation, slotIndex, submitted, layer->texture(), eglDisplayObject());
+                 if (!submitted) {

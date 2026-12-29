@@ -1,0 +1,145 @@
+diff --git a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+index b07a775..c972ed6 100644
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -379,6 +379,32 @@ ONYX2D_STATIC BOOL O2ContextClipMaskToPixelRectangles(O2Path *path, BOOL evenOdd
+     return YES;
+ }
+
++// With a common winding direction the nonzero fill is the union. If
++// even one rectangle covers the clipped viewport, intersecting a mask
++// with that union cannot change any visible pixel. Keep the inherited
++// mask intact. Holes, fractional edges and arbitrary paths use the
++// existing coverage rasterizer.
++static BOOL rectanglesCoverViewport(O2Path *path, long x, long y, long w, long h)
++{
++    O2Rect rects[16];
++    BOOL sameDirection;
++    NSUInteger count = O2PathGetRectangles(path, rects, 16, &sameDirection);
++    if (!count || !sameDirection || w <= 0 || h <= 0)
++        return NO;
++    BOOL covers = NO;
++    for (NSUInteger i = 0; i < count; ++i) {
++        const O2Rect r = rects[i];
++        if (!isfinite(r.origin.x) || !isfinite(r.origin.y) || !isfinite(r.size.width) ||
++            !isfinite(r.size.height) || r.origin.x != floor(r.origin.x) || r.origin.y != floor(r.origin.y) ||
++            r.size.width != floor(r.size.width) || r.size.height != floor(r.size.height))
++            return NO;
++        if (r.origin.x <= x && r.origin.y <= y &&
++            r.origin.x + r.size.width >= x + w && r.origin.y + r.size.height >= y + h)
++            covers = YES;
++    }
++    return covers;
++}
++
+ /* Clipping to a path keeps the area the path covers, with the coverage of its
+    edge pixels, in the per pixel clip mask that masks and earlier paths also
+    use. An axis aligned rectangle only narrows the viewport, as before, so
+@@ -400,6 +426,9 @@ ONYX2D_STATIC void O2ContextClipToPathShape(O2Context_builtin *self,
+     if (width == 0 || height == 0)
+         return;
+
++    if (!evenOdd && rectanglesCoverViewport(path, self->_vpx, self->_vpy, self->_vpwidth, self->_vpheight))
++        return;
++
+     if (self->_clipMask == nil) {
+         // The mask of an earlier clip is reused when it is the surface's size; only the viewport is read from it
+         // (everything outside is clipped away before the mask is looked at), so only the viewport is set.
+diff --git a/Onyx2D/O2Context_builtin_FT.m b/Onyx2D/O2Context_builtin_FT.m
+index 5b964ce..90ea7bd 100644
+--- a/Onyx2D/O2Context_builtin_FT.m
++++ b/Onyx2D/O2Context_builtin_FT.m
+@@ -5,6 +5,9 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
++#include <arm_neon.h>
++#endif
+
+ @implementation O2Context (O2BitmapContext)
+
+@@ -221,6 +224,55 @@ static inline void applySolidGlyphCoverage(O2argb8u *dst, const uint8_t *mask,
+     }
+ }
+
++// Normal blend for a premultiplied solid colour. Round source-over to
++// the nearest byte (as in O2BlendSpanNormal_8888) before applying
++// coverage. In particular 255/256 is not full coverage here.
++static inline void applyOverGlyphCoverage(O2argb8u *dst, const uint8_t *mask,
++                                          O2argb8u color, NSInteger count) {
++    const uint32_t alpha = 255 - color.a;
++#if defined(__aarch64__) && defined(__LITTLE_ENDIAN__)
++    const uint8x8_t inv = vdup_n_u8(alpha);
++    const uint8x8x4_t ink = vld4_dup_u8((const uint8_t *)&color);
++    while (count >= 8) {
++        uint8x8_t cov = vld1_u8(mask);
++        if (vget_lane_u64(vreinterpret_u64_u8(cov), 0)) {
++            uint8x8x4_t pixels = vld4_u8((const uint8_t *)dst);
++            for (int c = 0; c < 4; ++c) {
++                uint8x8_t d = pixels.val[c];
++                uint16x8_t p = vmull_u8(d, inv);
++                uint8x8_t r = vadd_u8(ink.val[c], vraddhn_u16(p, vrshrq_n_u16(p, 8)));
++                uint16x8_t background = vmlsl_u8(vshll_n_u8(d, 8), d, cov);
++                pixels.val[c] = vadd_u8(vshrn_n_u16(vmull_u8(r, cov), 8),
++                                         vshrn_n_u16(background, 8));
++            }
++            vst4_u8((uint8_t *)dst, pixels);
++        }
++        count -= 8;
++        mask += 8;
++        dst += 8;
++    }
++#endif
++    const uint32_t lanes = 0x00ff00ffu;
++    uint32_t source;
++    memcpy(&source, &color, sizeof(source));
++    uint32_t lo = source & lanes, hi = (source >> 8) & lanes;
++    for (NSInteger i = 0; i < count; ++i) {
++        uint32_t cov = mask[i];
++        if (!cov) continue;
++        uint32_t d;
++        memcpy(&d, dst + i, sizeof(d));
++        uint32_t invCov = inverseCoverage(cov);
++        // Each source channel is <= alpha of the ink, so neither sum
++        // can overflow a byte, even on a fully opaque destination.
++        uint32_t a = lo + Mul8x2(d, alpha);
++        uint32_t b = hi + Mul8x2(d >> 8, alpha);
++        a = ((a * cov >> 8) & lanes) + (((d & lanes) * invCov >> 8) & lanes);
++        b = ((b * cov) & ~lanes) + ((((d >> 8) & lanes) * invCov) & ~lanes);
++        d = a | b;
++        memcpy(dst + i, &d, sizeof(d));
++    }
++}
++
+ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+                                  FT_Bitmap *bitmap, NSInteger x, NSInteger y,
+                                  O2Paint *paint, O2Float globalAlpha)
+@@ -264,11 +316,11 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+     O2argb8u *dstBuffer = __builtin_alloca(renderWidth * sizeof(O2argb8u));
+     O2argb8u *srcBuffer = __builtin_alloca(renderWidth * sizeof(O2argb8u));
+     O2argb8u solid;
++    BOOL copy = self->_blend_argb8u_PRE == O2BlendSpanCopy_8888;
+     BOOL simple = bitmap->pixel_mode == FT_PIXEL_MODE_GRAY &&
+-                  O2PaintGetSolidColor_argb8u_PRE(paint, &solid) &&
+-                  (self->_blend_argb8u_PRE == O2BlendSpanCopy_8888 ||
+-                   (solid.a == 255 && (self->_blend_argb8u_PRE == NULL ||
+-                                      self->_blend_argb8u_PRE == O2BlendSpanNormal_8888)));
++                  (copy || self->_blend_argb8u_PRE == NULL ||
++                   self->_blend_argb8u_PRE == O2BlendSpanNormal_8888) &&
++                  O2PaintGetSolidColor_argb8u_PRE(paint, &solid);
+
+     for (NSInteger row = 0; row < renderHeight; row++) {
+         // Geometry of this row.
+@@ -293,7 +345,10 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+             dst = direct;
+
+         if (simple) {
+-            applySolidGlyphCoverage(dst, coverage, solid, remainingLength);
++            if (copy || solid.a == 255)
++                applySolidGlyphCoverage(dst, coverage, solid, remainingLength);
++            else
++                applyOverGlyphCoverage(dst, coverage, solid, remainingLength);
+             if (!direct)
+                 O2SurfaceWriteSpan_argb8u_PRE(surface, curX, curY, dst, remainingLength);
+             continue;

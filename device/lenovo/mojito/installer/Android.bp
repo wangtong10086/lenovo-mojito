@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+cc_binary {
+    name: "mojito-install-linux",
+    srcs: ["install_linux.cpp"],
+    static_libs: ["libzstd"],
+    shared_libs: ["libcrypto"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    system_ext_specific: true,
+}

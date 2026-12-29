@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Keep the vendor KGSL readers on read-only graphics statistics after
+# relabeling, without exposing the rest of vendor_sysfs_kgsl to the chroot.
+allow {
+    hal_graphics_composer_default
+    hal_lenovoperformance_default
+    hal_power_default
+    surfaceflinger
+    vendor_fm_app
+    vendor_hal_perf_default
+    vendor_hal_poweroptservice_qti
+    vendor_qcc_trd_2
+    vendor_qvrd_vndr
+    vendor_thermal-engine
+    userdebug_or_eng(`
+        vendor_libsochelpertest_app
+        vendor_location_app_test
+        vendor_ppat_stats
+    ')
+} sysfs_mojito_gpu_stats:file r_file_perms;
+
+# Qualcomm labels the diagnostic perfcounter toggle vendor_sysfs_kgsl_shell.
+# No sysfs writes from the Debian domain.
+allow mojito_gpu_counter_controller vendor_sysfs_kgsl_shell:file { open read write getattr };
+allow mojito_gpu_counter_controller vendor_sysfs_kgsl:dir search;

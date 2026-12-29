@@ -1,0 +1,340 @@
+Support opaque binary semaphore payloads in the private KGSL ICD.
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1874,11 +1874,31 @@
+
+ static uint32_t instance_count = 0;
+
++/* The Linux GPU broker knows the standard arm64 Freedreno manifest, so
++ * this private ICD lives in a discovery directory. Be inert for ordinary
++ * loader discovery, including KWin, Chromium and resource probes. */
++static bool
++tu_chrome_icd_selected()
++{
++   const char *files = getenv("VK_DRIVER_FILES");
++   if (!files)
++      return false;
++   if (!strcmp(files, "/etc/vulkan/icd.d/freedreno_icd.aarch64.json"))
++      return true;
++   static const char prefix[] = "/usr/local/lib/mojito-gpu/";
++   return !strncmp(files, prefix, sizeof(prefix) - 1) &&
++          strspn(files + sizeof(prefix) - 1, "0123456789abcdef") == 16 &&
++          !strcmp(files + sizeof(prefix) - 1 + 16, "/icd.json");
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkInstance *pInstance)
+ {
++   if (!tu_chrome_icd_selected())
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
+    struct tu_instance *instance;
+    VkResult result;
+
+@@ -3371,6 +3391,11 @@
+ {
+    if (pLayerName)
+       return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
++
++   if (!tu_chrome_icd_selected()) {
++      *pPropertyCount = 0;
++      return VK_SUCCESS;
++   }
+
+    return vk_enumerate_instance_extension_properties(
+       &tu_instance_extensions_supported, pPropertyCount, pProperties);
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -13,6 +13,7 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <linux/dma-heap.h>
++#include "drm-uapi/dma-buf.h"
+
+ #define __user
+ #include "msm_kgsl.h"
+@@ -1161,7 +1162,139 @@
+ {
+    struct vk_sync vk;
+    struct kgsl_syncobj syncobj;
++   int shared_fd;
+ };
++
++/* Linux Vulkan OPAQUE_FD binary semaphores transfer a reference, whereas
++ * SYNC_FD transfers a snapshot. Use a private, one-page dma-buf reservation
++ * as the shared payload, without ever mapping it. Each signal publishes a
++ * real KGSL completion fence. Snapshot at wait submission, not at import:
++ * a semaphore may be imported before the signal operation is submitted.
++ * Binary waits must already have a matching signal submitted. There is no
++ * CPU-visible state query on a binary semaphore. Never expose this as an
++ * opaque VkFence or a timeline semaphore.
++ */
++static int
++kgsl_payload_create(int heap)
++{
++   struct dma_heap_allocation_data alloc = {
++      .len = 4096, .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   if (safe_ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc))
++      return -1;
++   return alloc.fd;
++}
++
++static int
++kgsl_payload_snapshot(int payload)
++{
++   struct dma_buf_export_sync_file out = { .flags = DMA_BUF_SYNC_READ, .fd = -1 };
++   if (safe_ioctl(payload, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &out))
++      return -1;
++   return out.fd;
++}
++
++static bool
++kgsl_payload_publish(int payload, int fd)
++{
++   struct dma_buf_import_sync_file in = { .flags = DMA_BUF_SYNC_WRITE, .fd = fd };
++   return safe_ioctl(payload, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &in) == 0;
++}
++
++static bool
++kgsl_payload_supported(int heap)
++{
++   int payload = kgsl_payload_create(heap);
++   if (payload < 0)
++      return false;
++   int fence = kgsl_payload_snapshot(payload);
++   bool ok = fence >= 0 && kgsl_payload_publish(payload, fence);
++   if (fence >= 0)
++      close(fence);
++   close(payload);
++   return ok;
++}
++
++static VkResult
++kgsl_publish_signal(struct vk_device *device, struct vk_kgsl_syncobj *s)
++{
++   if (s->shared_fd < 0)
++      return VK_SUCCESS;
++   int fd = -1;
++   VkResult result = kgsl_syncobj_export(&s->syncobj, &fd);
++   if (result != VK_SUCCESS)
++      return result;
++   if (fd < 0) {
++      if (s->syncobj.state == KGSL_SYNCOBJ_STATE_TS ||
++          (s->syncobj.state == KGSL_SYNCOBJ_STATE_FD && s->syncobj.fd >= 0))
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return VK_SUCCESS;
++   }
++   bool ok = kgsl_payload_publish(s->shared_fd, fd);
++   close(fd);
++   return ok ? VK_SUCCESS : vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++}
++
++static VkResult
++kgsl_publish_signals(struct vk_device *device,
++                     const struct vk_sync_signal *signals, uint32_t count)
++{
++   for (uint32_t i = 0; i < count; ++i) {
++      auto *s = container_of(signals[i].sync, struct vk_kgsl_syncobj, vk);
++      if (kgsl_publish_signal(device, s) != VK_SUCCESS)
++         return vk_device_set_lost(device, "failed to publish KGSL semaphore");
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++kgsl_snapshot_wait(struct vk_device *device, struct vk_kgsl_syncobj *s)
++{
++   if (s->shared_fd < 0)
++      return VK_SUCCESS;
++   int fd = kgsl_payload_snapshot(s->shared_fd);
++   if (fd < 0)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   return kgsl_syncobj_import(&s->syncobj, fd);
++}
++
++static VkResult
++vk_kgsl_sync_import_opaque_fd(struct vk_device *device, struct vk_sync *sync, int fd)
++{
++   auto *s = container_of(sync, struct vk_kgsl_syncobj, vk);
++   int test = kgsl_payload_snapshot(fd);
++   if (test < 0)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   close(test);
++   int copy = os_dupfd_cloexec(fd);
++   if (copy < 0)
++      return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
++   if (s->shared_fd >= 0)
++      close(s->shared_fd);
++   kgsl_syncobj_reset(&s->syncobj);
++   s->shared_fd = copy;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_kgsl_sync_export_opaque_fd(struct vk_device *device, struct vk_sync *sync, int *out)
++{
++   auto *s = container_of(sync, struct vk_kgsl_syncobj, vk);
++   if (s->shared_fd < 0) {
++      auto *dev = container_of(device, struct tu_device, vk);
++      s->shared_fd = kgsl_payload_create(dev->physical_device->kgsl_dma_fd);
++      if (s->shared_fd < 0)
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      VkResult result = kgsl_publish_signal(device, s);
++      if (result != VK_SUCCESS) {
++         close(s->shared_fd);
++         s->shared_fd = -1;
++         return result;
++      }
++   }
++   *out = os_dupfd_cloexec(s->shared_fd);
++   return *out < 0 ? vk_error(device, VK_ERROR_TOO_MANY_OBJECTS) : VK_SUCCESS;
++}
+
+ static VkResult
+ vk_kgsl_sync_init(struct vk_device *device,
+@@ -1170,6 +1303,7 @@
+ {
+    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
+    kgsl_syncobj_init(&s->syncobj, initial_value != 0);
++   s->shared_fd = -1;
+    return VK_SUCCESS;
+ }
+
+@@ -1178,6 +1312,8 @@
+ {
+    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
+    kgsl_syncobj_destroy(&s->syncobj);
++   if (s->shared_fd >= 0)
++      close(s->shared_fd);
+ }
+
+ static VkResult
+@@ -1195,6 +1331,9 @@
+ {
+    struct vk_kgsl_syncobj *d = container_of(dst, struct vk_kgsl_syncobj, vk);
+    struct vk_kgsl_syncobj *s = container_of(src, struct vk_kgsl_syncobj, vk);
++   VkResult result = kgsl_snapshot_wait(device, s);
++   if (result != VK_SUCCESS)
++      return result;
+    kgsl_syncobj_reset(&d->syncobj);
+    d->syncobj = s->syncobj;
+    kgsl_syncobj_init(&s->syncobj, false);
+@@ -1214,6 +1353,9 @@
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
+
++   VkResult result = kgsl_snapshot_wait(_device, s);
++   if (result != VK_SUCCESS)
++      return result;
+    return kgsl_syncobj_wait(device, &s->syncobj, abs_timeout_ns);
+ }
+
+@@ -1228,6 +1370,13 @@
+
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
++
++   for (uint32_t i = 0; i < wait_count; i++) {
++      auto *s = container_of(waits[i].sync, struct vk_kgsl_syncobj, vk);
++      VkResult result = kgsl_snapshot_wait(_device, s);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+
+    if (wait_flags & VK_SYNC_WAIT_ANY) {
+       struct kgsl_syncobj *syncobjs[wait_count];
+@@ -1275,6 +1424,9 @@
+                               int *pFd)
+ {
+    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
++   VkResult result = kgsl_snapshot_wait(device, s);
++   if (result != VK_SUCCESS)
++      return result;
+    return kgsl_syncobj_export(&s->syncobj, pFd);
+ }
+
+@@ -1428,6 +1580,13 @@
+    uint64_t start_ts = tu_perfetto_begin_submit();
+ #endif
+
++   for (uint32_t i = 0; i < wait_count; i++) {
++      auto *s = container_of(waits[i].sync, struct vk_kgsl_syncobj, vk);
++      VkResult result = kgsl_snapshot_wait(&queue->device->vk, s);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    if (submit->commands.size == 0 && submit->bind_cmds.size == 0) {
+       /* This handles the case where we have a wait and no commands to submit.
+        * It is necessary to handle this case separately as the kernel will not
+@@ -1486,7 +1645,7 @@
+
+       kgsl_syncobj_destroy(&last_submit_sync);
+
+-      return VK_SUCCESS;
++      return kgsl_publish_signals(&queue->device->vk, signals, signal_count);
+    }
+
+    VkResult result = VK_SUCCESS;
+@@ -1699,6 +1858,7 @@
+       signal_sync->queue = queue;
+       signal_sync->timestamp = timestamp;
+    }
++   result = kgsl_publish_signals(&queue->device->vk, signals, signal_count);
+
+    if (u_trace_submission_data) {
+       struct tu_u_trace_submission_data *submission_data =
+@@ -1938,6 +2098,14 @@
+-   device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
+-
+-   device->sync_types[0] = &vk_kgsl_sync_type;
++   static const struct vk_sync_type shared_binary = [] {
++      struct vk_sync_type type = vk_kgsl_sync_type;
++      type.import_opaque_fd = vk_kgsl_sync_import_opaque_fd;
++      type.export_opaque_fd = vk_kgsl_sync_export_opaque_fd;
++      type.opaque_fd_semaphore_only = true;
++      return type;
++   }();
++   device->sync_types[0] = (device->kgsl_dma_type == TU_KGSL_DMA_TYPE_DMAHEAP &&
++                            kgsl_payload_supported(dma_fd)) ?
++                              &shared_binary : &vk_kgsl_sync_type;
++   device->timeline_type = vk_sync_timeline_get_type(device->sync_types[0]);
+    device->sync_types[1] = &device->timeline_type.sync;
+    device->sync_types[2] = NULL;
+
+--- a/src/vulkan/runtime/vk_fence.c
++++ b/src/vulkan/runtime/vk_fence.c
+@@ -41,7 +41,7 @@
+ {
+    VkExternalFenceHandleTypeFlags handle_types = 0;
+
+-   if (type->import_opaque_fd)
++   if (type->import_opaque_fd && !type->opaque_fd_semaphore_only)
+       handle_types |= VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    if (type->import_sync_file)
+@@ -55,7 +55,7 @@
+ {
+    VkExternalFenceHandleTypeFlags handle_types = 0;
+
+-   if (type->export_opaque_fd)
++   if (type->export_opaque_fd && !type->opaque_fd_semaphore_only)
+       handle_types |= VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    if (type->export_sync_file)
+--- a/src/vulkan/runtime/vk_sync.h
++++ b/src/vulkan/runtime/vk_sync.h
+@@ -265,6 +265,10 @@
+                                 struct vk_sync *sync,
+                                 int *fd);
+
++   /** A binary semaphore may share GPU dependencies even when fences
++    * cannot expose a CPU-observable reset state through an opaque fd. */
++   bool opaque_fd_semaphore_only;
++
+    /** Imports a sync file into this binary vk_sync
+     *
+     * If this completes successfully, the vk_sync will now signal whenever

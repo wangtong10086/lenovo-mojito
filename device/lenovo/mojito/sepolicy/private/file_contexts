@@ -1,0 +1,5 @@
+# Stock Lenovo extra partition mount point (verified in live fstab.qcom)
+/dataext(/.*)?    u:object_r:dataext_file:s0
+
+# Magnetic folio Hall -> SW_LID daemon
+/(system_ext|system/system_ext)/bin/folio-daemon           u:object_r:folio_daemon_exec:s0

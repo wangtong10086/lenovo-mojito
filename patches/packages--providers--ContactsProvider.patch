@@ -1,0 +1,58 @@
+diff --git a/Android.bp b/Android.bp
+index e50306eaa2b555d5257f44313be70892b6a25257..6faed97324638e28b50560529e1c9655f0cf40af 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -24,6 +24,7 @@ android_app {
+         "android.content.pm.flags-aconfig-java",
+         "android.provider.flags-aconfig-java",
+         "android.app.privatecompute.flags-aconfig-java",
++        "mojito-privacy-aidl",
+     ],
+ 
+     // The Jacoco tool analyzes code coverage when running unit tests on the
+diff --git a/src/com/android/providers/contacts/ContactsProvider2.java b/src/com/android/providers/contacts/ContactsProvider2.java
+index 0b37058e0fc532cd265448aae5d3d36f326fb94d..d0a73772c89f9d4f2285525ea8bfb8db72e6e084 100644
+--- a/src/com/android/providers/contacts/ContactsProvider2.java
++++ b/src/com/android/providers/contacts/ContactsProvider2.java
+@@ -243,6 +243,7 @@ import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.function.Supplier;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * Contacts content provider. The contract between this provider and applications
+@@ -6279,6 +6280,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
+ 
+     private Cursor queryInternal(Uri uri, String[] projection, String selection,
+             String[] selectionArgs, String sortOrder, CancellationSignal cancellationSignal) {
++        final int mojitoAction = MojitoPrivacyClient.evaluate(
++                Binder.getCallingUid(), getCallingPackage(),
++                "CONTACTS", "READ", "contacts.query");
++        final boolean mojitoEmpty = (mojitoAction == MojitoPrivacyClient.ACTION_DENY
++                || mojitoAction == MojitoPrivacyClient.ACTION_MOCK);
++        if (mojitoEmpty && projection != null) {
++            return new MatrixCursor(projection, 0);
++        }
++
+         if (VERBOSE_LOGGING) {
+             Log.v(TAG, "query: uri=" + uri + "  projection=" + Arrays.toString(projection) +
+                     "  selection=[" + selection + "]  args=" + Arrays.toString(selectionArgs) +
+@@ -6288,8 +6298,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
+         }
+ 
+         mContactsHelper.validateProjection(getCallingPackage(), projection);
+-        mContactsHelper.validateSql(getCallingPackage(), selection);
+-        mContactsHelper.validateSql(getCallingPackage(), sortOrder);
++        if (mojitoEmpty) {
++            // Preserve URI-specific default column schema with zero rows when projection == null.
++            selection = "0=1";
++            selectionArgs = null;
++            sortOrder = null;
++        } else {
++            mContactsHelper.validateSql(getCallingPackage(), selection);
++            mContactsHelper.validateSql(getCallingPackage(), sortOrder);
++        }
+ 
+         waitForAccess(mReadAccessLatch);
+ 

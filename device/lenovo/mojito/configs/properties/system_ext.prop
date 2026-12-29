@@ -1,0 +1,18 @@
+# System_ext properties for Lenovo Legion Y900 13 (TB522FU / mojito)
+
+# Audio (forward vendor parameters to QTI AudioReach AIDL HAL)
+ro.audio.ihaladaptervendorextension_enabled=true
+
+# Match the primary QTI Audio HAL. Persisted user selections take priority
+# over these defaults. The Bluetooth software audio module remains available.
+ro.bluetooth.a2dp_offload.supported=true
+persist.bluetooth.a2dp_offload.disabled=false
+persist.bluetooth.a2dp_offload.cap=sbc-aac-aptx-aptxhd-ldac
+
+# Bluetooth LE Audio (QTI BT audio HAL hardware offload + WCN compatibility guards)
+ro.bluetooth.leaudio_offload.supported=true
+bluetooth.gatt.read_multiple_variable.enabled=false
+bluetooth.le_audio.connection_subrating.enabled=false
+
+# DPM
+persist.vendor.dpm.vndr.feature=11

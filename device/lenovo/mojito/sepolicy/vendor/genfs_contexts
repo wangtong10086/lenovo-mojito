@@ -1,0 +1,50 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Novatek touchscreen & pen procfs nodes (verified in 2.5.10.076 vendor_sepolicy.cil & touchscreen-service.rc)
+genfscon proc /gesture_mode u:object_r:vendor_proc_tp:s0
+genfscon proc /panel_direction u:object_r:vendor_proc_tp:s0
+genfscon proc /game_mode u:object_r:vendor_proc_tp:s0
+genfscon proc /hall_mode u:object_r:vendor_proc_tp:s0
+genfscon proc /edge_grid_zone u:object_r:vendor_proc_tp:s0
+genfscon proc /haptics u:object_r:vendor_proc_tp:s0
+genfscon proc /Pen_ID u:object_r:vendor_proc_tp:s0
+genfscon proc /HighReportRate u:object_r:vendor_proc_tp:s0
+genfscon proc /game_edge u:object_r:vendor_proc_tp:s0
+genfscon proc /report_threshold u:object_r:vendor_proc_tp:s0
+genfscon proc /pen_wakeup_mode u:object_r:vendor_proc_tp:s0
+genfscon proc /pen_type u:object_r:vendor_proc_tp:s0
+genfscon proc /NVTSPI u:object_r:vendor_proc_tp:s0
+genfscon proc /nvt_fw_version u:object_r:vendor_proc_tp:s0
+
+# Pogo keyboard sysfs & wakeup nodes (verified in 2.5.10.076 vendor_sepolicy.cil & tb522fu_hw_nodes.txt)
+genfscon sysfs /devices/platform/soc/soc:lenovo_kb u:object_r:vendor_sysfs_kb:s0
+genfscon sysfs /devices/platform/soc/soc:lenovo_kb/wakeup u:object_r:sysfs_wakeup:s0
+
+# Stylus wireless TX wakeup nodes (prevent system_suspend AVC denials)
+genfscon sysfs /devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/wls_tx/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/8c0000.qcom,qupv3_2_geni_se/88c000.i2c/i2c-11/11-0041/power_supply/cps_wls_tx/wakeup u:object_r:sysfs_wakeup:s0
+
+# Remaining stock 2.5.10.076 SPI/I2C wakeup nodes queried by system_suspend
+genfscon sysfs /devices/platform/soc/1ac0000.qcom,qupv3_4_geni_se/1a80000.spi/spi_master/spi19/spi19.0/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/ac0000.qcom,qupv3_1_geni_se/a8c000.i2c/i2c-13/13-000e/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/ac0000.qcom,qupv3_1_geni_se/a8c000.i2c/i2c-16/16-000e/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc/ac0000.qcom,qupv3_1_geni_se/a90000.spi/spi_master/spi0/spi0.0/wakeup u:object_r:sysfs_wakeup:s0
+
+# USB-C UCSI power supply exposed by pmic_glink (verified live in tb522fu_hw_nodes.txt)
+genfscon sysfs /devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,ucsi/power_supply u:object_r:vendor_sysfs_usb_supply:s0
+
+# Wireless TX power supply exposed by pmic_glink battery_charger (read by hal_health_default)
+genfscon sysfs /devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,battery_charger/power_supply/wls_tx u:object_r:vendor_sysfs_usb_supply:s0
+
+# USB UDC controller & Type-C port0 sysfs nodes (SM8750 / TB522FU; read by vendor_hal_usb_qti)
+genfscon sysfs /devices/platform/soc/a600000.ssusb/a600000.dwc3/udc/a600000.dwc3 u:object_r:sysfs_udc:s0
+genfscon sysfs /devices/platform/soc/soc:qcom,pmic_glink/soc:qcom,pmic_glink:qcom,ucsi/typec u:object_r:sysfs_typec:s0
+
+# Device identification nodes queried by sensors HAL
+genfscon sysfs /devices/virtual/hardinfo/interface/hardware_info/gsensor u:object_r:vendor_sysfs_hardinfo:s0
+genfscon sysfs /devices/virtual/hardinfo/interface/hardware_info/alsps u:object_r:vendor_sysfs_hardinfo:s0
+genfscon sysfs /devices/virtual/hardinfo/interface/hardware_info/gyro u:object_r:vendor_sysfs_hardinfo:s0
+genfscon sysfs /devices/virtual/hardinfo/interface/hardware_info/hall u:object_r:vendor_sysfs_hardinfo:s0

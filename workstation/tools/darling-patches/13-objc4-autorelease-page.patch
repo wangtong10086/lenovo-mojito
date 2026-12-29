@@ -1,0 +1,67 @@
+diff --git a/runtime/NSObject-internal.h b/runtime/NSObject-internal.h
+index 978799a..eb7aa80 100644
+--- a/runtime/NSObject-internal.h
++++ b/runtime/NSObject-internal.h
+@@ -106,7 +106,16 @@ struct magic_t {
+ 	}
+ 
+ 	bool check() const {
++#if defined(DARLING) && defined(__aarch64__)
++		// Both fields contain exactly 12 bytes, with no terminator in
++		// the expected tag. Keep the full check on every page access
++		// while letting Clang compare the two fixed extents inline.
++		static_assert(sizeof(M1) - 1 == M1_len && sizeof(m) - sizeof(m[0]) == M1_len,
++		              "unexpected autorelease page tag length");
++		return (m[0] == M0 && 0 == __builtin_memcmp(&m[1], M1, M1_len));
++#else
+ 		return (m[0] == M0 && 0 == strncmp((char *)&m[1], M1, M1_len));
++#endif
+ 	}
+ 
+ 	bool fastcheck() const {
+diff --git a/tests/autorelease-pages.m b/tests/autorelease-pages.m
+new file mode 100644
+index 0000000..5b78635
+--- /dev/null
++++ b/tests/autorelease-pages.m
+@@ -0,0 +1,40 @@
++// Compile without ARC and link Foundation. Cross several page boundaries,
++// pop back into a partially full parent, and exercise the retained hot page.
++#import <Foundation/Foundation.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static unsigned destroyed;
++
++@interface PoolPageObject : NSObject
++@end
++@implementation PoolPageObject
++- (void)dealloc {
++    ++destroyed;
++    [super dealloc];
++}
++@end
++
++int main(void) {
++    for (int round = 0; round < 3; ++round) {
++        unsigned before = destroyed;
++        PoolPageObject *survivor;
++        @autoreleasepool {
++            [[[PoolPageObject alloc] init] autorelease];
++            survivor = [[[[PoolPageObject alloc] init] autorelease] retain];
++            for (unsigned i = 0; i < 32; ++i) {
++                @autoreleasepool {
++                    for (unsigned j = 0; j < 8192; ++j)
++                        [[[PoolPageObject alloc] init] autorelease];
++                    if (destroyed != before + 8192 * i) abort();
++                }
++                if (destroyed != before + 8192 * (i + 1)) abort();
++            }
++        }
++        if (destroyed != before + 8192 * 32 + 1) abort();
++        [survivor release];
++        if (destroyed != before + 8192 * 32 + 2) abort();
++    }
++    printf("PASS across pages, %u deallocations\n", destroyed);
++    return 0;
++}

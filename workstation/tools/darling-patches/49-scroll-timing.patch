@@ -1,0 +1,174 @@
+diff --git a/AppKit/NSScrollView.m b/AppKit/NSScrollView.m
+index 1b5084e..524521c 100644
+--- a/AppKit/NSScrollView.m
++++ b/AppKit/NSScrollView.m
+@@ -31,6 +31,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSScrollView.h>
+ #import <AppKit/NSScroller.h>
+ #import <CoreGraphics/CGSubWindow.h>
++#include <CoreGraphics/CGSPresentationTrace.h>
+ 
+ @interface _NSScrollViewFloatingSubviewsContainerView : NSView {
+     NSScrollView *_scrollView;
+@@ -1818,6 +1819,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+ }
+ 
+ - (void) _motionTick: (NSScrollViewMotion *) motion {
++    const unsigned long long tick = CGSPresentationStamp();
+     NSView *documentView = [self documentView];
+     if (documentView == nil || [self window] == nil || motion->mode == 0) {
+         [motion stop];
+@@ -1891,6 +1893,12 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+         }
+     } else if (motion->mode == 2 && motion->velocity.x == 0 && motion->velocity.y == 0)
+         motion->mode = 0;
++    if (tick && [self documentView] == documentView) {
++        NSRect current = [documentView visibleRect];
++        fprintf(stderr, "SCROLL T %llu %llu %.3f %.3f %.3f %.3f %d\n", tick,
++                CGSPresentationStamp(), (double)visible.origin.y, (double)current.origin.y,
++                (double)motion->position.y, (double)motion->target.y, motion->mode);
++    }
+     if (motion->mode == 0) {
+         [motion stop];
+         if ([self documentView] == documentView && [documentView isKindOfClass:[NSTableView class]])
+@@ -1899,6 +1907,9 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+ }
+ 
+ - (void) scrollWheel: (NSEvent *) event {
++    const unsigned long long stamp = CGSPresentationStamp();
++    if (stamp) fprintf(stderr, "SCROLL E %llu %.3f %.6f\n", stamp, (double)[event scrollingDeltaY],
++                       NSEventCurrentTime() - [event timestamp]);
+     NSView *documentView = [self documentView];
+     // An idle row callback can otherwise run between the wheel event and
+     // the first animation tick, blocking the very first visible movement.
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index add7f09..8ab6047 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -35,6 +35,7 @@
+ #import <AppKit/NSWindow.h>
+ #import "../NSWindow-Private.h"
+ #import <AppKit/NSGraphicsContext.h>
++#import <CoreGraphics/CGSPresentationTrace.h>
+ #import <AppKit/NSGraphics.h>
+ #import <AppKit/NSBezierPath.h>
+ #import <AppKit/NSFont.h>
+@@ -1848,6 +1849,8 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
+     [_cgsWindow setPresentedBackingScale: _renderScale120
+                             integerScale: _bufferScale
+                              logicalSize: NSSizeToCGSize([self logicalSurfaceSize])];
++    const unsigned long long stamp = CGSPresentationStamp();
++    if (stamp) fprintf(stderr, "SCROLL D %llu %zu %zu %u\n", stamp, width, height, _pendingDamage.count);
+     BOOL accepted = _pendingDamage.count == 1
+         ? [_cgsWindow presentBackingBytes: pixels width: width height: height bytesPerRow: stride
+                                    damage: _pendingDamage.rects[0] opaque: _isOpaque owner: _context]
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.h b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+index dac090c..6b478cc 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.h
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+@@ -205,6 +205,8 @@ typedef enum {
+     struct CGSWaylandPresentBuffer _uiBuffers[2];
+     struct wl_proxy *_uiFrameCallback;
+     BOOL _uiReleasePollPending; // a look at the release points of the buffers is scheduled
++    uint64_t _uiTraceSignature;
++    BOOL _uiTraceSampled;
+     // The UI layer applied a configure of this showing, and the last one it was told of is not applied yet.
+     BOOL _uiConfigureApplied, _uiConfigureUnapplied;
+     struct wl_proxy *_uiFractionalScale, *_uiViewport;
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+index a9f4de9..0f4f369 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+@@ -25,6 +25,7 @@
+ #import "WaylandLibrary.h"
+ #import "WaylandProtocol.h"
+ #import "WaylandRender.h"
++#import <CoreGraphics/CGSPresentationTrace.h>
+ 
+ #import <Foundation/NSDictionary.h>
+ #import <Foundation/NSNumber.h>
+@@ -220,6 +221,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+ // backing stays, to be shown again with the next showing.
+ - (void) presentSurfaceHidden {
+     _uiCommittedSize = CGSizeZero;
++    _uiTraceSampled = NO;
+     if (_uiFrameCallback != NULL) {
+         WL.wl_proxy_destroy(_uiFrameCallback);
+         _uiFrameCallback = NULL;
+@@ -456,6 +458,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+         _uiConfigureUnapplied || _uiFrameCallback != NULL || _uiFullscreenSettling || _uiBacking == nil)
+         return;
+ 
++    const unsigned long long stamp = CGSPresentationStamp();
+     size_t width = _uiBackingWidth, height = _uiBackingHeight;
+     size_t sourceStride = _uiBackingRowBytes;
+     const uint8_t *pixels = _uiBackingBytes;
+@@ -466,6 +469,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     uint32_t format = _uiBackingOpaque ? WP_SHM_FORMAT_XRGB8888 : WP_SHM_FORMAT_ARGB8888;
+     struct CGSWaylandPresentBuffer *buffer = [self presentBufferWithWidth: (int32_t) width height: (int32_t) height format: format];
+     if (buffer == NULL) {
++        if (stamp) fprintf(stderr, "SCROLL B %llu\n", stamp);
+         // Both buffers are held by the compositor. A release event presents again (-presentBufferEvent:proxy:). A frame
+         // callback is no wake-up here: the compositor registers it with the next commit, and there is nothing to commit, so
+         // it would never fire and the window would show no frame again.
+@@ -528,6 +532,26 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     _uiCommittedSize = CGSizeMake(logicalWidth, logicalHeight);
+     _uiFrameCallback = [self newFrameCallback];
+ 
++    // Sample only a bounded grid on the client side in diagnostic runs.
++    // A mismatch proves a change, equality is inconclusive. Don't log any
++    // pixels, hashes, contents or window identifiers.
++    int changed = -1;
++    if (stamp && sourceStride >= width * 4) {
++        uint64_t signature = UINT64_C(14695981039346656037);
++        size_t dx = MAX((size_t)1, (width + 63) / 64);
++        size_t dy = MAX((size_t)1, (height + 63) / 64);
++        for (size_t y = 0; y < height; y += dy) {
++            for (size_t x = (y / dy) % dx; x < width; x += dx) {
++                uint32_t pixel;
++                memcpy(&pixel, pixels + y * sourceStride + x * 4, sizeof(pixel));
++                signature = (signature ^ pixel) * UINT64_C(1099511628211);
++            }
++        }
++        if (_uiTraceSampled)
++            changed = signature != _uiTraceSignature;
++        _uiTraceSampled = YES;
++        _uiTraceSignature = signature;
++    }
+     [self updateWindowGeometryForSize: _uiCommittedSize];
+     // fifo (and explicit sync for a dma-buf buffer, if one was attached) must be set before commit.
+     buffer->explicitSync = [[_waylandConnection renderManager] beginFrameForSurface: _surface buffer: buffer->buffer];
+@@ -536,6 +560,8 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     _uiBackingPending = NO;
+     _uiBackingDamage.count = 0;
+     [_waylandConnection flush];
++    if (stamp) fprintf(stderr, "SCROLL P %llu %llu %zu %zu %d %d\n", stamp,
++                       CGSPresentationStamp(), width, height, !!buffer->explicitSync, changed);
+ }
+ 
+ @end
+diff --git a/CoreGraphics/include/CoreGraphics/CGSPresentationTrace.h b/CoreGraphics/include/CoreGraphics/CGSPresentationTrace.h
+new file mode 100644
+index 0000000..b2e7373
+--- /dev/null
++++ b/CoreGraphics/include/CoreGraphics/CGSPresentationTrace.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++// Opt-in diagnostics for the isolated scroll probe. No titles or text.
++// Darling backs mach_absolute_time with the host CLOCK_MONOTONIC.
++static inline unsigned long long CGSPresentationStamp(void) {
++    static int active;
++    int mode = __atomic_load_n(&active, __ATOMIC_RELAXED);
++    if (!mode) {
++        const char *flag = getenv("DARLING_WAYLAND_SCROLL_TRACE");
++        mode = flag && !strcmp(flag, "1") ? 1 : -1;
++        __atomic_store_n(&active, mode, __ATOMIC_RELAXED);
++    }
++    return mode > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
++}

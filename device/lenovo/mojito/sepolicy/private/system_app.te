@@ -1,0 +1,25 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pure-native system_app (LenovoParts) rules — strictly SELinux Enforcing, zero Magisk/su.
+#
+
+allow system_app proc_pen:file rw_file_perms;
+set_prop(system_app, lenovo_pen_high_touch_polling_prop)
+
+# Rear AW22xxx RGB lightring (native LenovoParts controller)
+allow system_app sysfs_leds:dir search;
+allow system_app sysfs_aw22xxx:dir search;
+allow system_app sysfs_aw22xxx:file rw_file_perms;
+
+# Battery bypass charging & stylus wireless TX telemetry
+allow system_app sysfs_battery_maintenance:file { getattr open read write };
+allow system_app sysfs_pen_battery:dir r_dir_perms;
+allow system_app sysfs_pen_battery:file r_file_perms;
+
+# Memory stats reported through Settings / battery stats
+allow system_app sysfs_zram:file r_file_perms;
+
+# SM8750P thermal-engine-v2 profile control (/sys/devices/system/cpu/cpu0/thermal/control)
+allow system_app sysfs_thermal_control:file rw_file_perms;

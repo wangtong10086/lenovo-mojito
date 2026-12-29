@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Package a single private Qt Quick SONAME for a matching Debian ARM64 desktop."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+STOCK = "90f9614419ac7ec2890ba49d5d539b6941fdc73da0b652aa2f6b8f509f93e4a1"
+LIB = "libQt6Quick.so.6"
+PATCH = Path(__file__).resolve().with_name("pixel-scroll.patch")
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def digest(path):
+    require(path.is_file() and not path.is_symlink(), f"Invalid file {path}")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify(dest):
+    require(not dest.is_symlink() and dest.is_dir() and
+            {p.name for p in dest.iterdir()} == {LIB, "manifest"}, "Invalid Qt Quick bundle")
+    digest(dest / "manifest")
+    lib = dest / LIB
+    actual = digest(lib)
+    require(actual != STOCK and (dest/"manifest").read_bytes() == f"{STOCK} {actual}\n".encode(),
+            "Qt Quick manifest mismatch")
+    elf = subprocess.check_output(["readelf", "-hWd", str(lib)], text=True, env=dict(os.environ, LC_ALL="C"))
+    require("AArch64" in elf and "ELF64" in elf and "DYN " in elf and
+            f"Library soname: [{LIB}]" in elf and "(RPATH)" not in elf and "(RUNPATH)" not in elf,
+            "Invalid ARM64 Qt Quick library")
+
+
+def prepare(src, dest):
+    require(not dest.exists() and not dest.is_symlink(), "Output directory must be new")
+    digest(src/"SHA256SUMS")
+    records = (src/"SHA256SUMS").read_text().splitlines()
+    hashes = {}
+    for name in (f"stock/{LIB}", f"ref/{LIB}", f"patched/{LIB}", PATCH.name):
+        hashes[name] = digest(src/name)
+        require(f"{hashes[name]}  {name}" in records, f"Unverified input {name}")
+    actual = hashes[f"patched/{LIB}"]
+    require(hashes[f"stock/{LIB}"] == STOCK and hashes[f"ref/{LIB}"] != actual and
+            hashes[PATCH.name] == digest(PATCH), "Wrong system library, reference or source patch")
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        stage = Path(temp)/"qt-quick"
+        stage.mkdir()
+        shutil.copyfile(src/"patched"/LIB, stage/LIB)
+        (stage/"manifest").write_text(f"{STOCK} {actual}\n")
+        for path in stage.iterdir():
+            path.chmod(0o644)
+        verify(stage)
+        stage.rename(dest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("paths", type=Path, nargs="+", metavar="PATH")
+    args = parser.parse_args()
+    try:
+        if args.check and len(args.paths) == 1:
+            verify(*args.paths)
+        elif not args.check and len(args.paths) == 2:
+            prepare(*args.paths)
+        else:
+            parser.error("Use VERIFIED_BUILD NEW_DIRECTORY or --check DIRECTORY")
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    print("Verified private ARM64 Qt Quick library and manifest")

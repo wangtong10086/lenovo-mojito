@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Run with unshare -Ur on the host. Test only disposable files.
+set -eu
+[ "$(id -u)" = 0 ] && [ "$#" = 2 ] || {
+    echo "usage: unshare -Ur $0 QT_BUNDLE DEBIAN_LIB" >&2
+    exit 2
+}
+here=$(cd "$(dirname "$0")"/../.. && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' 0
+umask 022
+ROOTFS_MNT="$scratch/os"
+STAGE_DIR="$scratch/firmware"
+abi="$ROOTFS_MNT/usr/lib/aarch64-linux-gnu"
+prefix="$ROOTFS_MNT/usr/local"
+qt="$prefix/lib/mojito-qt"
+name=libQt6Quick.so.6
+mkdir -p "$STAGE_DIR/kwin-pair" "$prefix/lib" "$prefix/bin" "$abi"
+for bin in mojito-input-mux kwin_wayland_mojito; do
+    echo stub > "$STAGE_DIR/kwin-pair/$bin"
+    cp "$STAGE_DIR/kwin-pair/$bin" "$prefix/bin/$bin"
+done
+cp -R "$1" "$STAGE_DIR/qt-quick"
+cp "$2" "$abi/$name.8.2"
+ln -s "$name.8.2" "$abi/$name"
+sed -n '/^sync_quick_library() (/,/^)/p' "$here/scripts/mojito-linux-setup" > "$scratch/install"
+sed -n '/^mojito_quick_dir() (/,/^unset -f mojito_quick_dir/p' \
+    "$here/chroot_src/chrome_gpu/gpu_env.sh" | sed "s#/usr/#$ROOTFS_MNT/usr/#g" > "$scratch/choose"
+# shellcheck source=/dev/null
+. "$scratch/install"
+selected() (
+    MOJITO_GPU_ENV_ROLE=${1:-plasma}
+    XDG_SESSION_TYPE=${2:-wayland}
+    LIBGL_ALWAYS_SOFTWARE=${3:-0}
+    QSG_RHI_BACKEND=${4:-vulkan}
+    DARLING_WAYLAND_DAMAGE_REGIONS=0
+    unset DARLING_WAYLAND_DMA_HEAP DARLING_WAYLAND_CPU_UPLOAD DARLING_APPKIT_EARLY_WHEEL \
+        DARLING_WAYLAND_WHEEL_CLOCK DARLING_APPKIT_PIXEL_TAIL
+    LD_LIBRARY_PATH="previous"
+    # shellcheck source=/dev/null
+    . "$scratch/choose"
+    [ "$DARLING_WAYLAND_DAMAGE_REGIONS" = 0 ]
+    if [ "$LD_LIBRARY_PATH" = previous ]; then
+        [ -z "${DARLING_WAYLAND_DMA_HEAP:-}" ]
+    else
+        [ "$DARLING_WAYLAND_DMA_HEAP$DARLING_WAYLAND_CPU_UPLOAD$DARLING_APPKIT_EARLY_WHEEL$DARLING_WAYLAND_WHEEL_CLOCK$DARLING_APPKIT_PIXEL_TAIL" = 11111 ]
+    fi
+    printf '%s' "$LD_LIBRARY_PATH"
+)
+candidate=$(cut -d ' ' -f2 "$STAGE_DIR/qt-quick/manifest")
+[ "$(selected)" = previous ]
+sync_quick_library
+cmp "$1/$name" "$qt/$candidate/$name"
+[ "$(selected)" = "$qt/$candidate:previous" ]
+[ "$(selected recovery)" = previous ]
+[ "$(selected plasma x11)" = previous ]
+[ "$(selected plasma wayland 1)" = previous ]
+[ "$(selected plasma wayland true)" = previous ]
+[ "$(selected plasma wayland 0 opengl)" = previous ]
+[ "$(selected compositor)" = previous ]
+cmp "$2" "$abi/$name.8.2"
+# Expire immediately on version drift, package updates, or corruption.
+echo x >> "$abi/$name.8.2"
+[ "$(selected)" = previous ]
+! sync_quick_library || exit 1
+cp "$2" "$abi/$name.8.2"
+sync_quick_library
+echo x >> "$qt/$candidate/$name"
+[ "$(selected)" = previous ]
+sync_quick_library
+[ "$(selected)" = "$qt/$candidate:previous" ]
+chmod 0777 "$qt/$candidate"
+[ "$(selected)" = previous ]
+! sync_quick_library || exit 1
+chmod 0755 "$qt/$candidate"
+sync_quick_library
+mv "$qt/$candidate" "$scratch/destination"
+ln -s "$scratch/destination" "$qt/$candidate"
+[ "$(selected)" = previous ]
+! sync_quick_library || exit 1
+unlink "$qt/$candidate"
+sync_quick_library
+echo mismatch > "$prefix/bin/mojito-input-mux"
+! sync_quick_library || exit 1
+[ "$(selected)" = previous ]
+echo stub > "$prefix/bin/mojito-input-mux"
+sync_quick_library
+mv "$STAGE_DIR/qt-quick" "$scratch/previous"
+sync_quick_library
+[ "$(selected)" = previous ]
+cmp "$2" "$abi/$name.8.2"
+echo "PASS Qt desktop scope, ABI upgrade, integrity, redirection, fallback and rollback"

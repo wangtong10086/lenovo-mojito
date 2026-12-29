@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build the optional vendor module against the existing mojito10 KMI.
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$tools/../../../.." && pwd)
+work=${GKI_WORK:-$root/out/mojito-chrome}
+# Clang records the source and output paths in DWARF. LLD uses those
+# notes when computing the kernel, both vDSOs and the vendor module build IDs.
+# Map the dedicated scratch root, including the compat compiler's separate flags.
+work=$(cd "$work" && pwd -P)
+debug_map="-fdebug-prefix-map=$work=/usr/src/mojito"
+out=$work/pid
+module=$work/video-busy
+release=6.6.139-android15-8-g5d4cdf2ffe45-mojito10-4k
+grep -Fxq "$release" "$out/include/config/kernel.release"
+cmp "$out/arch/arm64/boot/Image" "$tools/../Image-pidns"
+export PATH="$work/prebuilt-clang/clang-r510928/bin:$PATH"
+export ARCH=arm64 LLVM=1 LLVM_IAS=1 LC_ALL=C
+mkdir -p "$module"
+cp "$tools/video-busy/"{Makefile,mojito_video_busy.c} "$module/"
+make -C "$work/common" O="$out" M="$module" KERNELRELEASE="$release" \
+    "KCPPFLAGS=$debug_map" "KCPPFLAGS_COMPAT=$debug_map" \
+    PAHOLE="$root/prebuilts/kernel-build-tools/linux-x86/bin/pahole" modules
+llvm-strip --strip-debug "$module/mojito_video_busy.ko"
+install -m 0644 "$module/mojito_video_busy.ko" "${1:-$tools/../vendor_dlkm/mojito_video_busy.ko}"

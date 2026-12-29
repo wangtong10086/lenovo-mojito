@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "mojito-privacy-core",
+    srcs: ["src/org/mojito/privacy/**/*.java"],
+    sdk_version: "core_current",
+    host_supported: true,
+    visibility: [
+        "//vendor/mojito/privacy:__subpackages__",
+        "//frameworks/base:__subpackages__",
+        "//packages/apps/Settings:__subpackages__",
+    ],
+}
+
+java_test_host {
+    name: "mojito-privacy-core-tests",
+    srcs: ["test/org/mojito/privacy/**/*.java"],
+    static_libs: [
+        "mojito-privacy-core",
+        "junit",
+    ],
+}

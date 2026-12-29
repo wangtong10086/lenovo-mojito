@@ -1,0 +1,43 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+index 7fb8af0..ac4956e 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+@@ -16,2 +16,8 @@ int _dup_4libkqueue(int fd);
+
++#if defined(__aarch64__) && defined(__LP64__)
++struct epoll_event;
++int _epoll_wait_ns_4libkqueue(int fd, struct epoll_event *events, int count,
++                              int64_t sec, int64_t nsec);
++#endif
++
+ // Counts each delivery of the BSD signal on the eventfd, whichever thread
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c
+index 99f31ea..6281a2e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c
+@@ -3,2 +3,3 @@
+ #include <darling/emulation/linux_premigration/ext/sys/epoll.h>
++#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -9,2 +10,21 @@ extern long cerror(int __err);
+
++#if defined(__aarch64__) && defined(__LP64__)
++// The Linux arm64 syscall ABI uses __kernel_timespec with two 64-bit fields.
++// The headers bundled with the compatibility layer predate epoll_pwait2.
++#ifndef __NR_epoll_pwait2
++#define __NR_epoll_pwait2 441
++#endif
++int _epoll_wait_ns_4libkqueue(int fd, struct epoll_event *events, int count,
++                              int64_t sec, int64_t nsec)
++{
++    const int64_t timeout[2] = { sec, nsec };
++    int rv = LINUX_SYSCALL(__NR_epoll_pwait2, fd, events, count, timeout, NULL, 8);
++    if (rv < 0) {
++        cerror(errno_linux_to_bsd(-rv));
++        return -1;
++    }
++    return rv;
++}
++#endif
++
+ VISIBLE

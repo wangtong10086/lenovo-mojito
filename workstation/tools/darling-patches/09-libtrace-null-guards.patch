@@ -1,0 +1,102 @@
+diff --git a/libsystem_trace/os_log.c b/libsystem_trace/os_log.c
+index f566d04..70a8c60 100644
+--- a/libsystem_trace/os_log.c
++++ b/libsystem_trace/os_log.c
+@@ -105,6 +105,17 @@ static bool os_log_stderr_enabled(void) {
+ // for debug with no environment and with OS_ACTIVITY_DT_MODE set; 1 for debug with OS_ACTIVITY_MODE=debug; 0 for debug
+ // with OS_ACTIVITY_MODE=info. (OS_ACTIVITY_MODE=disable made every type 0 on both; that is not reproduced.) The
+ // environment is read once, on first use. Test: tests/host/os-log-levels.c.
++static bool info_persist_enabled(void) {
++	static int state;
++	int current = __atomic_load_n(&state, __ATOMIC_RELAXED);
++	if (current == 0) {
++		const char *mode = getenv("OS_ACTIVITY_MODE");
++		current = (mode != NULL && (strcmp(mode, "info") == 0 || strcmp(mode, "debug") == 0)) ? 2 : 1;
++		__atomic_store_n(&state, current, __ATOMIC_RELAXED);
++	}
++	return current == 2;
++}
++
+ static bool type_enabled(os_log_type_t type) {
+ 	static bool debug_enabled;
+ 	static dispatch_once_t token;
+@@ -137,7 +148,7 @@ static void os_log_echo_to_stderr(os_log_t log, const char *text) {
+ 	strftime(zone, sizeof(zone), "%z", &local);
+ 	uint64_t thread = __thread_selfid();
+ 	char category[256] = "";
+-	if (log->magic != OS_LOG_DEFAULT_MAGIC)
++	if (log != NULL && log->magic != OS_LOG_DEFAULT_MAGIC && log->category != NULL && log->category[0] != '\0')
+ 		snprintf(category, sizeof(category), "[%s] ", log->category);
+ 	// one call, so that lines of racing threads do not interleave
+ 	fprintf(stderr, "%s.%06d%s %s[%d:%llu] %s%s\n", date, (int)now.tv_usec, zone, getprogname(), (int)getpid(),
+@@ -146,19 +157,21 @@ static void os_log_echo_to_stderr(os_log_t log, const char *text) {
+ 
+ void
+ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size) {
+-	libtrace_precondition(log != NULL, "os_log_t cannot be NULL");
++	if (log == NULL || log == OS_LOG_DISABLED) return;
+ 	if (log->magic == OS_LOG_DISABLED_MAGIC) return;
+-	libtrace_precondition(log->magic == OS_LOG_DEFAULT_MAGIC || log->magic == OS_LOG_MAGIC, "Invalid os_log_t pointer parameter passed to _os_log_impl()");
+-	libtrace_precondition(type >= OS_LOG_TYPE_DEFAULT && type <= OS_LOG_TYPE_FAULT, "Invalid os_log_type_t parameter passed to _os_log_impl()");
++	if (log->magic != OS_LOG_DEFAULT_MAGIC && log->magic != OS_LOG_MAGIC) return;
+ 	if (!type_enabled(type)) return;
++	// On macOS, OS_LOG_TYPE_INFO is memory-only and not persisted to disk by default.
++	// Skip ASL disk logging (and hex/decode formatting) for INFO unless explicitly requested.
++	if (type == OS_LOG_TYPE_INFO && !os_log_stderr_enabled() && !info_persist_enabled()) return;
+ 
+ 	aslmsg message = asl_new(ASL_TYPE_MSG);
+ 	asl_set(message, "os_log(3)", "TRUE");
+ 
+ 	const char *subsystem = log->subsystem;
+-	if (strlen(subsystem) == 0) subsystem = "(default)";
++	if (subsystem == NULL || subsystem[0] == '\0') subsystem = "(default)";
+ 	const char *category = log->category;
+-	if (strlen(category) == 0) category = "(default)";
++	if (category == NULL || category[0] == '\0') category = "(default)";
+ 
+ 	asl_set(message, "Subsystem", subsystem);
+ 	asl_set(message, "Category", category);
+@@ -186,13 +199,15 @@ _os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, ui
+ 			break;
+ 
+ 		default:
+-			libtrace_assert(false, "Invalid os_log_type_t not caught by precondition");
++			level = ASL_LEVEL_INFO;
++			break;
+ 	}
+ 
+ 	char *decodedBuffer = os_log_decode_buffer(format, buf, size);
++	const char *rendered = decodedBuffer ? decodedBuffer : "(undecodable)";
+ 	if (type != OS_LOG_TYPE_DEBUG && os_log_stderr_enabled())
+-		os_log_echo_to_stderr(log, decodedBuffer ? decodedBuffer : "(undecodable)");
+-	asl_log(get_client(), message, level, "%s", decodedBuffer);
++		os_log_echo_to_stderr(log, rendered);
++	asl_log(get_client(), message, level, "%s", rendered);
+ 	asl_release(message);
+ 	free(decodedBuffer);
+ 	free((void *)buffer_hex);
+diff --git a/libsystem_trace/os_log_create.c b/libsystem_trace/os_log_create.c
+index 2ebab8f..46f19ff 100644
+--- a/libsystem_trace/os_log_create.c
++++ b/libsystem_trace/os_log_create.c
+@@ -48,15 +48,17 @@ static struct os_log_node *s_logs;
+ // The caller holds s_logs_lock.
+ static os_log_t find_log(const char *subsystem, const char *category) {
+ 	for (struct os_log_node *node = s_logs; node != NULL; node = node->next) {
+-		if (strcmp(node->log->subsystem, subsystem) == 0 && strcmp(node->log->category, category) == 0)
++		const char *sub = node->log->subsystem ? node->log->subsystem : "";
++		const char *cat = node->log->category ? node->log->category : "";
++		if (strcmp(sub, subsystem) == 0 && strcmp(cat, category) == 0)
+ 			return node->log;
+ 	}
+ 	return NULL;
+ }
+ 
+ os_log_t os_log_create(const char *subsystem, const char *category) {
+-	libtrace_precondition(subsystem != NULL, "subsystem cannot be NULL");
+-	libtrace_precondition(category != NULL, "category cannot be NULL");
++	if (subsystem == NULL) subsystem = "";
++	if (category == NULL) category = "";
+ 
+ 	os_unfair_lock_lock(&s_logs_lock);
+ 	os_log_t found = find_log(subsystem, category);

@@ -1,0 +1,34 @@
+diff --git a/gen/clock_gettime.c b/gen/clock_gettime.c
+index 658ffed..63951b2 100644
+--- a/gen/clock_gettime.c
++++ b/gen/clock_gettime.c
+@@ -40,2 +40,15 @@ extern uint64_t __thread_selfusage(void);
+
++#if defined(DARLING) && defined(__LP64__)
++// Darwin CLOCK_MONOTONIC counts suspend time. Linux CLOCK_BOOTTIME (7)
++// has that same origin, independent of any adjustment to wall-clock time.
++// Use the kernel shim's vDSO path. The sysctl fallback rounds btime to
++// seconds on Linux and reads both clocks twice for every call.
++extern int __linux_clock_gettime(int, struct timespec *);
++static inline int
++darling_monotonic(struct timespec *ts)
++{
++    return __linux_clock_gettime(7, ts);
++}
++#endif
++
+ #define timeval2nsec(tv) (tv.tv_sec * NSEC_PER_SEC + tv.tv_usec * NSEC_PER_USEC)
+@@ -86,2 +99,7 @@ clock_gettime_nsec_np(clockid_t clock_id)
+     case CLOCK_MONOTONIC: {
++#if defined(DARLING) && defined(__LP64__)
++        struct timespec ts;
++        if (darling_monotonic(&ts) == 0)
++            return (uint64_t)ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec;
++#endif
+         struct timeval tv;
+@@ -148,2 +166,5 @@ clock_gettime(clockid_t clk_id, struct timespec *tp)
+     case CLOCK_MONOTONIC: {
++#if defined(DARLING) && defined(__LP64__)
++        if (darling_monotonic(tp) == 0) return 0;
++#endif
+         struct timeval tv;

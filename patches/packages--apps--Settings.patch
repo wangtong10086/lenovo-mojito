@@ -1,0 +1,864 @@
+diff --git a/Android.bp b/Android.bp
+index 7f51f2e7c61c50de0e0e486d14aa00da40cb67a2..88539fd748770decfec646ae013dfc37d9f26d88 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -132,6 +132,7 @@ android_library {
+         // Lineage dependencies
+         "org.lineageos.platform.internal",
+         "LineagePreferenceLib",
++        "mojito-privacy-aidl",
+     ],
+ 
+     plugins: [
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index e45bc1b23bf66abe198c3c9aac4d468cc21cc028..02fb6f577ce9e1ca9d43fc4394b9f150dcf711cf 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -6310,6 +6310,19 @@
+             </intent-filter>
+         </service>
+ 
++        <activity
++            android:name="Settings$MojitoPrivacyDashboardActivity"
++            android:label="@string/mojito_privacy_title"
++            android:exported="true"
++            android:taskAffinity="com.android.settings.root">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++            <meta-data android:name="com.android.settings.FRAGMENT_CLASS"
++                android:value="com.android.settings.mojito.privacy.MojitoPrivacyDashboardFragment" />
++        </activity>
++
+         <!-- This is the longest AndroidManifest.xml ever. -->
+ 
+     </application>
+diff --git a/res/values/mojito_privacy_strings.xml b/res/values/mojito_privacy_strings.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecfedb6b80cba97af0ddb1e7e045b95b0c5f1904
+--- /dev/null
++++ b/res/values/mojito_privacy_strings.xml
+@@ -0,0 +1,29 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: Apache-2.0 -->
++<resources>
++    <string name="mojito_privacy_title">App Privacy Control</string>
++    <string name="mojito_privacy_summary">Per-app resource access, synthetic values and audit history</string>
++    <string name="mojito_privacy_keywords">privacy, isolation, mock, permissions, mojito</string>
++
++    <string name="mojito_privacy_cat_overview">Service status</string>
++    <string name="mojito_privacy_status_title">Native Privacy Engine</string>
++    <string name="mojito_privacy_audit_title">Privacy Audit Log</string>
++    <string name="mojito_privacy_cat_apps">Installed Applications</string>
++    <string name="mojito_privacy_no_apps">No managed applications available</string>
++
++    <string name="mojito_privacy_cat_templates">Quick Templates</string>
++    <string name="mojito_privacy_apply_template_title">Apply Privacy Template</string>
++    <string name="mojito_privacy_apply_template_summary">Replace this app\'s rules using a built-in tablet profile</string>
++    <string name="mojito_privacy_reset_title">Reset to Default Policy</string>
++    <string name="mojito_privacy_reset_summary">Restore default ASK rules for all 25 tablet resources</string>
++
++    <string name="mojito_privacy_cat_identifiers">Identifiers &amp; Debug</string>
++    <string name="mojito_privacy_cat_connectivity">Connectivity &amp; Network Location</string>
++    <string name="mojito_privacy_cat_personal_data">Personal Data &amp; Clipboard</string>
++    <string name="mojito_privacy_cat_hardware">Camera, Microphone &amp; Sensors</string>
++    <string name="mojito_privacy_cat_system">System, IPC &amp; Background</string>
++
++    <string name="mojito_privacy_template_applied">Privacy template applied</string>
++    <string name="mojito_privacy_reset_done">App privacy rules reset to default</string>
++    <string name="mojito_privacy_update_failed">Failed updating privacy policy</string>
++</resources>
+diff --git a/res/xml/mojito_privacy_app_details.xml b/res/xml/mojito_privacy_app_details.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cbfab58d1f3f1c04779c1bcf301a3b062d4679b
+--- /dev/null
++++ b/res/xml/mojito_privacy_app_details.xml
+@@ -0,0 +1,43 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: Apache-2.0 -->
++<PreferenceScreen
++    xmlns:android="http://schemas.android.com/apk/res/android"
++    android:key="mojito_privacy_app_details_screen"
++    android:title="@string/mojito_privacy_title">
++
++    <PreferenceCategory
++        android:key="mojito_privacy_templates_category"
++        android:title="@string/mojito_privacy_cat_templates">
++
++        <ListPreference
++            android:key="mojito_privacy_apply_template"
++            android:title="@string/mojito_privacy_apply_template_title"
++            android:summary="@string/mojito_privacy_apply_template_summary" />
++
++        <Preference
++            android:key="mojito_privacy_reset_app"
++            android:title="@string/mojito_privacy_reset_title"
++            android:summary="@string/mojito_privacy_reset_summary" />
++    </PreferenceCategory>
++
++    <PreferenceCategory
++        android:key="cat_identifiers"
++        android:title="@string/mojito_privacy_cat_identifiers" />
++
++    <PreferenceCategory
++        android:key="cat_connectivity"
++        android:title="@string/mojito_privacy_cat_connectivity" />
++
++    <PreferenceCategory
++        android:key="cat_personal_data"
++        android:title="@string/mojito_privacy_cat_personal_data" />
++
++    <PreferenceCategory
++        android:key="cat_hardware"
++        android:title="@string/mojito_privacy_cat_hardware" />
++
++    <PreferenceCategory
++        android:key="cat_system"
++        android:title="@string/mojito_privacy_cat_system" />
++
++</PreferenceScreen>
+diff --git a/res/xml/mojito_privacy_dashboard.xml b/res/xml/mojito_privacy_dashboard.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3f8b4f5b09a18732142ca3c6280a6b8cfa91151
+--- /dev/null
++++ b/res/xml/mojito_privacy_dashboard.xml
+@@ -0,0 +1,26 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-License-Identifier: Apache-2.0 -->
++<PreferenceScreen
++    xmlns:android="http://schemas.android.com/apk/res/android"
++    android:key="mojito_privacy_dashboard_screen"
++    android:title="@string/mojito_privacy_title">
++
++    <PreferenceCategory
++        android:key="mojito_privacy_overview_category"
++        android:title="@string/mojito_privacy_cat_overview">
++
++        <Preference
++            android:key="mojito_privacy_status"
++            android:title="@string/mojito_privacy_status_title"
++            android:selectable="false" />
++
++        <Preference
++            android:key="mojito_privacy_audit_log"
++            android:title="@string/mojito_privacy_audit_title" />
++    </PreferenceCategory>
++
++    <PreferenceCategory
++        android:key="mojito_privacy_apps_category"
++        android:title="@string/mojito_privacy_cat_apps" />
++
++</PreferenceScreen>
+diff --git a/res/xml/more_security_privacy_settings.xml b/res/xml/more_security_privacy_settings.xml
+index af3b5ecb22d3ebda2b3db36656514008596ef938..762b5720d159bbbb63e99e1254bf28cee42d3430 100644
+--- a/res/xml/more_security_privacy_settings.xml
++++ b/res/xml/more_security_privacy_settings.xml
+@@ -249,4 +249,13 @@
+                 android:targetPackage="com.google.attestation.verifier" />
+     </Preference>
+ 
++    <!-- Pure-native tablet App Privacy Control -->
++    <Preference
++        android:key="mojito_privacy_control"
++        android:title="@string/mojito_privacy_title"
++        android:summary="@string/mojito_privacy_summary"
++        android:fragment="com.android.settings.mojito.privacy.MojitoPrivacyDashboardFragment"
++        settings:keywords="@string/mojito_privacy_keywords"
++        settings:controller="com.android.settings.mojito.privacy.MojitoPrivacyEntryPreferenceController"/>
++
+ </PreferenceScreen>
+diff --git a/res/xml/mouse_settings.xml b/res/xml/mouse_settings.xml
+index 4b5cb9791db641b9339307ec8717d0b8956eee07..f3e2f5ddc11e727f8ff9e13c8c6d787fdee5a8da 100644
+--- a/res/xml/mouse_settings.xml
++++ b/res/xml/mouse_settings.xml
+@@ -31,7 +31,7 @@
+         android:key="pointer_speed"
+         android:title="@string/pointer_speed"
+         android:order="20"
+-        android:selectable="false"
++        android:selectable="true"
+         settings:seekBarIncrement="1"
+         settings:iconEnd="@drawable/ic_add_24dp"
+         settings:iconStart="@drawable/ic_remove_24dp"
+@@ -71,7 +71,7 @@
+     <com.android.settingslib.widget.SliderPreference
+         android:key="mouse_scrolling_speed"
+         android:order="60"
+-        android:selectable="false"
++        android:selectable="true"
+         android:title="@string/mouse_scrolling_speed"
+         settings:iconEnd="@drawable/ic_add_24dp"
+         settings:iconStart="@drawable/ic_remove_24dp"
+diff --git a/res/xml/privacy_dashboard_settings.xml b/res/xml/privacy_dashboard_settings.xml
+index a430e00ac8af5f007a72926394eeb0d11f10160c..c5df80a3e3c215e79375b2c62ba64a212a6b0fc0 100644
+--- a/res/xml/privacy_dashboard_settings.xml
++++ b/res/xml/privacy_dashboard_settings.xml
+@@ -174,4 +174,13 @@
+         android:summary="@string/show_clip_access_notification_summary"
+         settings:controller="com.android.settings.privacy.ShowClipAccessNotificationPreferenceController"/>
+ 
++    <!-- Pure-native tablet App Privacy Control -->
++    <Preference
++        android:key="mojito_privacy_control"
++        android:title="@string/mojito_privacy_title"
++        android:summary="@string/mojito_privacy_summary"
++        android:fragment="com.android.settings.mojito.privacy.MojitoPrivacyDashboardFragment"
++        settings:keywords="@string/mojito_privacy_keywords"
++        settings:controller="com.android.settings.mojito.privacy.MojitoPrivacyEntryPreferenceController"/>
++
+ </PreferenceScreen>
+diff --git a/res/xml/touchpad_settings.xml b/res/xml/touchpad_settings.xml
+index 75ba38dee8b72bea24a3584d060c5a9d7dcc65bf..87ce5f1ccfee2b1b693f955bae257577825b6f3f 100644
+--- a/res/xml/touchpad_settings.xml
++++ b/res/xml/touchpad_settings.xml
+@@ -78,7 +78,7 @@
+         settings:iconStart="@drawable/ic_remove_24dp"
+         settings:iconEndContentDescription="@string/trackpad_pointer_speed_make_faster_desc"
+         settings:iconStartContentDescription="@string/trackpad_pointer_speed_make_slower_desc"
+-        android:selectable="false"
++        android:selectable="true"
+         settings:controller="com.android.settings.inputmethod.TouchpadPointerSpeedPreferenceController"/>
+ 
+     <Preference
+diff --git a/src/com/android/settings/Settings.java b/src/com/android/settings/Settings.java
+index 5562158557e9ab4ac94536d6759e2dda7f77f785..ca31c9dc76ad4700f91b89eb850a9281d899fd27 100644
+--- a/src/com/android/settings/Settings.java
++++ b/src/com/android/settings/Settings.java
+@@ -791,6 +791,8 @@ public class Settings extends SettingsActivity {
+     }
+ 
+     /** Activity for Network & Internet -> Airplane Mode. */
++    public static class MojitoPrivacyDashboardActivity extends SettingsActivity { /* empty */ }
++
+     public static class AirplaneModeSettingsActivity extends CatalystSettingsActivity {
+         public AirplaneModeSettingsActivity() {
+             super(AirplaneModeSettingsScreen.KEY);
+diff --git a/src/com/android/settings/core/gateway/SettingsGateway.java b/src/com/android/settings/core/gateway/SettingsGateway.java
+index 2a05a30620ce5852437602d2bf2370f645463f55..ff947f9dbdebbe848fdfba7c6a855f011eaf3c54 100644
+--- a/src/com/android/settings/core/gateway/SettingsGateway.java
++++ b/src/com/android/settings/core/gateway/SettingsGateway.java
+@@ -138,6 +138,7 @@ import com.android.settings.inputmethod.NewKeyboardLayoutEnabledLocalesFragment;
+ import com.android.settings.inputmethod.PhysicalKeyboardFragment;
+ import com.android.settings.inputmethod.SpellCheckersSettings;
+ import com.android.settings.inputmethod.TouchpadAndMouseSettings;
++import com.android.settings.inputmethod.TouchpadSettingFragment;
+ import com.android.settings.inputmethod.UserDictionaryList;
+ import com.android.settings.inputmethod.UserDictionarySettings;
+ import com.android.settings.language.LanguageAndRegionSettings;
+@@ -192,6 +193,8 @@ import com.android.settings.regionalpreferences.NumberingSystemLocaleListFragmen
+ import com.android.settings.regionalpreferences.RegionPickerFragment;
+ import com.android.settings.regionalpreferences.TemperatureUnitFragment;
+ import com.android.settings.safetycenter.MoreSecurityPrivacyFragment;
++import com.android.settings.mojito.privacy.MojitoPrivacyAppDetailsFragment;
++import com.android.settings.mojito.privacy.MojitoPrivacyDashboardFragment;
+ import com.android.settings.safetycenter.ui.SafetyCenterFragment;
+ import com.android.settings.safetycenter.ui.SafetyCenterQsFragment;
+ import com.android.settings.security.ContentProtectionPreferenceFragment;
+@@ -253,6 +256,7 @@ public class SettingsGateway {
+             ModifierKeysSettings.class.getName(),
+             NewKeyboardLayoutEnabledLocalesFragment.class.getName(),
+             TouchpadAndMouseSettings.class.getName(),
++            TouchpadSettingFragment.class.getName(),
+             SpellCheckersSettings.class.getName(),
+             UserDictionaryList.class.getName(),
+             UserDictionarySettings.class.getName(),
+@@ -432,6 +436,8 @@ public class SettingsGateway {
+             SummarizationPreferenceFragment.class.getName(),
+             SafetyCenterFragment.class.getName(),
+             SafetyCenterQsFragment.class.getName(),
++            MojitoPrivacyDashboardFragment.class.getName(),
++            MojitoPrivacyAppDetailsFragment.class.getName(),
+     };
+ 
+     public static final String[] SETTINGS_FOR_RESTRICTED = {
+@@ -479,5 +485,6 @@ public class SettingsGateway {
+             Settings.MemtagPageActivity.class.getName(),
+             Settings.NavigationModeSettingsActivity.class.getName(),
+             Settings.ShadeSettingsActivity.class.getName(),
++            Settings.MojitoPrivacyDashboardActivity.class.getName(),
+     };
+ }
+diff --git a/src/com/android/settings/mojito/privacy/MojitoPrivacyAppDetailsFragment.java b/src/com/android/settings/mojito/privacy/MojitoPrivacyAppDetailsFragment.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7ab86818fa65e1dd77faa55123f8c34bed4b989
+--- /dev/null
++++ b/src/com/android/settings/mojito/privacy/MojitoPrivacyAppDetailsFragment.java
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: Apache-2.0
++package com.android.settings.mojito.privacy;
++
++import android.app.settings.SettingsEnums;
++import android.content.Context;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.util.Log;
++import android.widget.Toast;
++
++import androidx.preference.ListPreference;
++import androidx.preference.Preference;
++import androidx.preference.PreferenceCategory;
++
++import com.android.settings.R;
++import com.android.settings.SettingsPreferenceFragment;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++import org.mojito.privacy.IMojitoAppEnvironmentManager;
++import org.mojito.privacy.MojitoPrivacyClient;
++
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.Map;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Per-app 25-resource tablet privacy matrix for Lenovo Legion Y900 13 (TB522FU / mojito).
++ * Excludes cellular telephony, SMS, call log, NFC, and hardware GNSS controls.
++ */
++public class MojitoPrivacyAppDetailsFragment extends SettingsPreferenceFragment {
++    private static final String TAG = "MojitoPrivacyDetails";
++
++    public static final String EXTRA_PACKAGE_NAME = "mojito_package_name";
++    public static final String EXTRA_APP_LABEL = "mojito_app_label";
++    public static final String EXTRA_USER_ID = "mojito_user_id";
++
++    private static final String KEY_TEMPLATE_PICKER = "mojito_privacy_apply_template";
++    private static final String KEY_RESET_APP = "mojito_privacy_reset_app";
++
++    private record ResourceSpec(
++            String categoryKey,
++            String resource,
++            String operation,
++            String title,
++            boolean supportsMock) {}
++
++    /** Complete 25-resource tablet privacy matrix (Wi-Fi-only TB522FU). */
++    private static final ResourceSpec[] TABLET_RESOURCES = new ResourceSpec[]{
++            // Identifiers & Debug
++            new ResourceSpec("cat_identifiers", "DEVICE_INFO", "READ", "Device Identifiers (Android ID / Serial)", true),
++            new ResourceSpec("cat_identifiers", "DEBUG_SETTINGS", "READ", "Developer & ADB Settings Visibility", true),
++            new ResourceSpec("cat_identifiers", "PACKAGES", "DISCOVER", "Installed Applications List", true),
++            new ResourceSpec("cat_identifiers", "NATIVE_FILE_PROBE", "READ", "Native Filesystem Probing", false),
++
++            // Connectivity & Network Location (no cellular/NFC/GNSS hardware on TB522FU)
++            new ResourceSpec("cat_connectivity", "LOCATION", "READ", "Network Location (Wi-Fi / Bluetooth)", true),
++            new ResourceSpec("cat_connectivity", "WIFI_INFO", "READ", "Wi-Fi SSID / BSSID & Scan Results", true),
++            new ResourceSpec("cat_connectivity", "BLUETOOTH_INFO", "READ", "Bluetooth Bonded Devices & Info", true),
++            new ResourceSpec("cat_connectivity", "BLUETOOTH_INFO", "DISCOVER", "Bluetooth Discovery / Scanning", false),
++            new ResourceSpec("cat_connectivity", "NETWORK", "CONNECT", "Network Connectivity & Capabilities", false),
++            new ResourceSpec("cat_connectivity", "USB", "USE", "USB Host / Peripheral Access", false),
++
++            // Personal Data & Clipboard
++            new ResourceSpec("cat_personal_data", "CLIPBOARD", "READ", "Clipboard Read", true),
++            new ResourceSpec("cat_personal_data", "CONTACTS", "READ", "Contacts", true),
++            new ResourceSpec("cat_personal_data", "CALENDAR", "READ", "Calendar Events", true),
++            new ResourceSpec("cat_personal_data", "ACCOUNTS", "READ", "Registered Accounts", true),
++            new ResourceSpec("cat_personal_data", "MEDIA", "READ", "Photos, Videos & Media Store", true),
++            new ResourceSpec("cat_personal_data", "FILES", "READ", "Shared Storage Files", true),
++
++            // Hardware, Media Capture & Sensors
++            new ResourceSpec("cat_hardware", "CAMERA", "USE", "Camera Capture", true),
++            new ResourceSpec("cat_hardware", "MICROPHONE", "USE", "Microphone Recording", true),
++            new ResourceSpec("cat_hardware", "SENSORS", "READ", "Motion & Environment Sensors", true),
++            new ResourceSpec("cat_hardware", "SCREEN_CAPTURE", "USE", "Screen Capture / Projection", true),
++
++            // System, IPC & Background
++            new ResourceSpec("cat_system", "IPC", "CALL", "Cross-App IPC / Binder", false),
++            new ResourceSpec("cat_system", "NOTIFICATIONS", "READ", "Notifications Access", false),
++            new ResourceSpec("cat_system", "ACCESSIBILITY", "USE", "Accessibility Interaction", false),
++            new ResourceSpec("cat_system", "INPUT_METHOD", "USE", "Input Method / Keyboard", false),
++            new ResourceSpec("cat_system", "BACKGROUND", "RUN", "Background Execution", false),
++            new ResourceSpec("cat_system", "EXPORT", "EXPORT", "Data Export / Sharing", false),
++    };
++
++    private static final String[] ACTIONS_WITH_MOCK = {"ALLOW", "MOCK", "DENY", "ASK"};
++    private static final String[] ACTIONS_NO_MOCK = {"ALLOW", "DENY", "ASK"};
++
++    private final ExecutorService mExecutor = Executors.newSingleThreadExecutor();
++    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
++    private final Map<String, ListPreference> mRulePrefs = new HashMap<>();
++
++    private String mPackageName;
++    private int mUserId;
++    private ListPreference mTemplatePref;
++
++    @Override
++    public int getMetricsCategory() {
++        return SettingsEnums.PAGE_UNKNOWN;
++    }
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        addPreferencesFromResource(R.xml.mojito_privacy_app_details);
++
++        Bundle args = getArguments();
++        mPackageName = args != null ? args.getString(EXTRA_PACKAGE_NAME, "") : "";
++        mUserId = args != null ? args.getInt(EXTRA_USER_ID, UserHandle.myUserId()) : UserHandle.myUserId();
++
++        mTemplatePref = findPreference(KEY_TEMPLATE_PICKER);
++        if (mTemplatePref != null) {
++            mTemplatePref.setOnPreferenceChangeListener((pref, newVal) -> {
++                String templateId = String.valueOf(newVal);
++                applyTemplateAsync(templateId);
++                return false;
++            });
++        }
++
++        Preference resetPref = findPreference(KEY_RESET_APP);
++        if (resetPref != null) {
++            resetPref.setOnPreferenceClickListener(pref -> {
++                resetPackageAsync();
++                return true;
++            });
++        }
++
++        buildResourceMatrix();
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        loadPolicyAsync();
++    }
++
++    @Override
++    public void onDestroy() {
++        super.onDestroy();
++        mExecutor.shutdownNow();
++    }
++
++    private void buildResourceMatrix() {
++        final Context ctx = getContext();
++        if (ctx == null) return;
++        for (ResourceSpec spec : TABLET_RESOURCES) {
++            PreferenceCategory cat = findPreference(spec.categoryKey());
++            if (cat == null) continue;
++            String key = spec.resource() + "/" + spec.operation();
++            ListPreference lp = new ListPreference(ctx);
++            lp.setKey(key);
++            lp.setTitle(spec.title());
++            String[] choices = spec.supportsMock() ? ACTIONS_WITH_MOCK : ACTIONS_NO_MOCK;
++            lp.setEntries(choices);
++            lp.setEntryValues(choices);
++            lp.setValue("ASK");
++            lp.setSummary("ASK (Default)");
++            lp.setOnPreferenceChangeListener((pref, newVal) -> {
++                String action = String.valueOf(newVal);
++                setRuleAsync(spec.resource(), spec.operation(), action, lp);
++                return false;
++            });
++            cat.addPreference(lp);
++            mRulePrefs.put(key, lp);
++        }
++    }
++
++    private void loadPolicyAsync() {
++        if (mPackageName.isEmpty()) return;
++        mExecutor.execute(() -> {
++            IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++            Map<String, String> actions = new HashMap<>();
++            String[] templates = new String[0];
++            if (mgr != null) {
++                try {
++                    String raw = mgr.getPackagePolicyJson(mUserId, mPackageName);
++                    if (raw != null) {
++                        JSONObject root = new JSONObject(raw);
++                        JSONObject rules = root.optJSONObject("rules");
++                        if (rules != null) {
++                            Iterator<String> keys = rules.keys();
++                            while (keys.hasNext()) {
++                                String k = keys.next();
++                                String val = rules.optString(k, "ASK:ALWAYS");
++                                int colon = val.indexOf(':');
++                                actions.put(k, colon > 0 ? val.substring(0, colon) : val);
++                            }
++                        }
++                    }
++                    String[] t = mgr.listTemplates();
++                    if (t != null) {
++                        templates = t;
++                    }
++                } catch (RemoteException | SecurityException | JSONException e) {
++                    Log.w(TAG, "Failed loading policy for " + mPackageName, e);
++                }
++            }
++            final String[] finalTemplates = templates;
++            mMainHandler.post(() -> {
++                if (!isAdded()) return;
++                if (mTemplatePref != null && finalTemplates.length > 0) {
++                    mTemplatePref.setEntries(finalTemplates);
++                    mTemplatePref.setEntryValues(finalTemplates);
++                }
++                for (Map.Entry<String, ListPreference> entry : mRulePrefs.entrySet()) {
++                    String effective = actions.getOrDefault(entry.getKey(), "ASK");
++                    ListPreference lp = entry.getValue();
++                    lp.setValue(effective);
++                    lp.setSummary(effective);
++                }
++            });
++        });
++    }
++
++    private void setRuleAsync(String resource, String op, String action, ListPreference lp) {
++        lp.setEnabled(false);
++        mExecutor.execute(() -> {
++            boolean ok = false;
++            IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++            if (mgr != null) {
++                try {
++                    ok = mgr.setRule(mUserId, mPackageName, resource, op, action, "ALWAYS");
++                } catch (RemoteException | SecurityException | IllegalArgumentException e) {
++                    Log.w(TAG, "setRule failed for " + mPackageName + " " + resource + "/" + op, e);
++                }
++            }
++            final boolean finalOk = ok;
++            mMainHandler.post(() -> {
++                if (!isAdded()) return;
++                lp.setEnabled(true);
++                if (finalOk) {
++                    lp.setValue(action);
++                    lp.setSummary(action);
++                } else if (getContext() != null) {
++                    Toast.makeText(getContext(), R.string.mojito_privacy_update_failed, Toast.LENGTH_SHORT).show();
++                }
++            });
++        });
++    }
++
++    private void applyTemplateAsync(String templateId) {
++        mExecutor.execute(() -> {
++            boolean ok = false;
++            IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++            if (mgr != null) {
++                try {
++                    ok = mgr.applyTemplate(mUserId, mPackageName, templateId, "REPLACE");
++                } catch (RemoteException | SecurityException | IllegalArgumentException e) {
++                    Log.w(TAG, "applyTemplate failed for " + mPackageName, e);
++                }
++            }
++            final boolean finalOk = ok;
++            mMainHandler.post(() -> {
++                if (!isAdded() || getContext() == null) return;
++                Toast.makeText(getContext(),
++                        finalOk ? R.string.mojito_privacy_template_applied : R.string.mojito_privacy_update_failed,
++                        Toast.LENGTH_SHORT).show();
++                loadPolicyAsync();
++            });
++        });
++    }
++
++    private void resetPackageAsync() {
++        mExecutor.execute(() -> {
++            boolean ok = false;
++            IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++            if (mgr != null) {
++                try {
++                    ok = mgr.resetPackage(mUserId, mPackageName);
++                } catch (RemoteException | SecurityException e) {
++                    Log.w(TAG, "resetPackage failed for " + mPackageName, e);
++                }
++            }
++            final boolean finalOk = ok;
++            mMainHandler.post(() -> {
++                if (!isAdded() || getContext() == null) return;
++                Toast.makeText(getContext(),
++                        finalOk ? R.string.mojito_privacy_reset_done : R.string.mojito_privacy_update_failed,
++                        Toast.LENGTH_SHORT).show();
++                loadPolicyAsync();
++            });
++        });
++    }
++}
+diff --git a/src/com/android/settings/mojito/privacy/MojitoPrivacyDashboardFragment.java b/src/com/android/settings/mojito/privacy/MojitoPrivacyDashboardFragment.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f74aaf892bf6f4b8179319b1cee055195d2980a0
+--- /dev/null
++++ b/src/com/android/settings/mojito/privacy/MojitoPrivacyDashboardFragment.java
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: Apache-2.0
++package com.android.settings.mojito.privacy;
++
++import android.app.AlertDialog;
++import android.app.settings.SettingsEnums;
++import android.content.Context;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageManager;
++import android.graphics.drawable.Drawable;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.util.Log;
++
++import androidx.preference.Preference;
++import androidx.preference.PreferenceCategory;
++
++import com.android.settings.R;
++import com.android.settings.SettingsPreferenceFragment;
++import com.android.settings.core.SubSettingLauncher;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++import org.mojito.privacy.IMojitoAppEnvironmentManager;
++import org.mojito.privacy.MojitoPrivacyClient;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Native Privacy Control dashboard for Lenovo Legion Y900 13 (TB522FU / mojito).
++ * All Binder RPCs and package icon loads run off the UI thread.
++ */
++public class MojitoPrivacyDashboardFragment extends SettingsPreferenceFragment {
++    private static final String TAG = "MojitoPrivacyDash";
++    private static final String KEY_SERVICE_STATUS = "mojito_privacy_status";
++    private static final String KEY_AUDIT_LOG = "mojito_privacy_audit_log";
++    private static final String KEY_APPS_CATEGORY = "mojito_privacy_apps_category";
++
++    private final ExecutorService mExecutor = Executors.newSingleThreadExecutor();
++    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
++
++    private Preference mStatusPref;
++    private Preference mAuditPref;
++    private PreferenceCategory mAppsCategory;
++
++    private record AppEntry(String packageName, String label, Drawable icon) {}
++
++    private record DashboardSnapshot(
++            boolean enabled,
++            boolean policyHealthy,
++            long policyVersion,
++            int resourceCount,
++            int trackedInstallations,
++            int auditCount,
++            List<AppEntry> apps) {}
++
++    @Override
++    public int getMetricsCategory() {
++        return SettingsEnums.PAGE_UNKNOWN;
++    }
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        addPreferencesFromResource(R.xml.mojito_privacy_dashboard);
++
++        mStatusPref = findPreference(KEY_SERVICE_STATUS);
++        mAuditPref = findPreference(KEY_AUDIT_LOG);
++        mAppsCategory = findPreference(KEY_APPS_CATEGORY);
++
++        if (mAuditPref != null) {
++            mAuditPref.setOnPreferenceClickListener(pref -> {
++                showAuditDialogAsync();
++                return true;
++            });
++        }
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        refreshAsync();
++    }
++
++    @Override
++    public void onDestroy() {
++        super.onDestroy();
++        mExecutor.shutdownNow();
++    }
++
++    private void refreshAsync() {
++        final Context ctx = getContext();
++        if (ctx == null) return;
++        final PackageManager pm = ctx.getPackageManager();
++        final int userId = UserHandle.myUserId();
++
++        mExecutor.execute(() -> {
++            DashboardSnapshot snap = loadSnapshot(pm, userId);
++            mMainHandler.post(() -> {
++                if (!isAdded() || getContext() == null) return;
++                bindSnapshot(snap);
++            });
++        });
++    }
++
++    private DashboardSnapshot loadSnapshot(PackageManager pm, int userId) {
++        IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++        if (mgr == null) {
++            return new DashboardSnapshot(false, false, 0, 0, 0, 0, List.of());
++        }
++        boolean enabled = false;
++        boolean healthy = false;
++        long version = 0;
++        int resourceCount = 25;
++        int tracked = 0;
++        int auditCount = 0;
++
++        try {
++            String statusRaw = mgr.getStatusJson();
++            if (statusRaw != null) {
++                JSONObject obj = new JSONObject(statusRaw);
++                enabled = obj.optBoolean("enabled", false);
++                healthy = obj.optBoolean("policy_healthy", false);
++                version = obj.optLong("policy_version", 0);
++                resourceCount = obj.optInt("resource_count", 25);
++                tracked = obj.optInt("tracked_installations", 0);
++                auditCount = obj.optInt("audit_events", 0);
++            }
++        } catch (RemoteException | SecurityException | JSONException e) {
++            Log.w(TAG, "Failed loading mojito_app_environment status", e);
++        }
++
++        List<AppEntry> apps = new ArrayList<>();
++        try {
++            String[] pkgNames = mgr.listManagedPackages(userId);
++            if (pkgNames != null) {
++                for (String pkg : pkgNames) {
++                    try {
++                        ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
++                        String label = String.valueOf(pm.getApplicationLabel(ai));
++                        Drawable icon = pm.getApplicationIcon(ai);
++                        apps.add(new AppEntry(pkg, label, icon));
++                    } catch (PackageManager.NameNotFoundException ignored) {
++                        // Package removed concurrently.
++                    }
++                }
++            }
++        } catch (RemoteException | SecurityException e) {
++            Log.w(TAG, "Failed listing managed packages", e);
++        }
++        apps.sort(Comparator.comparing(AppEntry::label, String.CASE_INSENSITIVE_ORDER));
++
++        return new DashboardSnapshot(enabled, healthy, version, resourceCount, tracked,
++                auditCount, apps);
++    }
++
++    private void bindSnapshot(DashboardSnapshot snap) {
++        final Context ctx = getContext();
++        if (ctx == null) return;
++
++        if (mStatusPref != null) {
++            String state = snap.enabled()
++                    ? (snap.policyHealthy() ? "Active (Healthy)" : "Active (Recovery Needed)")
++                    : "Inactive";
++            mStatusPref.setSummary(state + " • v" + snap.policyVersion()
++                    + " • " + snap.resourceCount() + " tablet resources"
++                    + " • " + snap.trackedInstallations() + " configured");
++        }
++        if (mAuditPref != null) {
++            mAuditPref.setSummary(snap.auditCount() + " recorded enforcement event(s)");
++        }
++        if (mAppsCategory != null) {
++            mAppsCategory.removeAll();
++            if (snap.apps().isEmpty()) {
++                Preference empty = new Preference(ctx);
++                empty.setTitle(R.string.mojito_privacy_no_apps);
++                empty.setSelectable(false);
++                mAppsCategory.addPreference(empty);
++            } else {
++                for (AppEntry app : snap.apps()) {
++                    Preference pref = new Preference(ctx);
++                    pref.setKey("app:" + app.packageName());
++                    pref.setTitle(app.label());
++                    pref.setSummary(app.packageName());
++                    pref.setIcon(app.icon());
++                    pref.setOnPreferenceClickListener(p -> {
++                        Bundle args = new Bundle();
++                        args.putString(MojitoPrivacyAppDetailsFragment.EXTRA_PACKAGE_NAME, app.packageName());
++                        args.putString(MojitoPrivacyAppDetailsFragment.EXTRA_APP_LABEL, app.label());
++                        args.putInt(MojitoPrivacyAppDetailsFragment.EXTRA_USER_ID, UserHandle.myUserId());
++                        new SubSettingLauncher(ctx)
++                                .setDestination(MojitoPrivacyAppDetailsFragment.class.getName())
++                                .setTitleText(app.label())
++                                .setArguments(args)
++                                .setSourceMetricsCategory(getMetricsCategory())
++                                .launch();
++                        return true;
++                    });
++                    mAppsCategory.addPreference(pref);
++                }
++            }
++        }
++    }
++
++    private void showAuditDialogAsync() {
++        mExecutor.execute(() -> {
++            StringBuilder text = new StringBuilder();
++            IMojitoAppEnvironmentManager mgr = MojitoPrivacyClient.getService();
++            if (mgr == null) {
++                text.append("Service unavailable.");
++            } else {
++                try {
++                    String raw = mgr.getAuditLogJson(50);
++                    JSONArray arr = new JSONArray(raw == null ? "[]" : raw);
++                    if (arr.length() == 0) {
++                        text.append("No audit events recorded yet.");
++                    } else {
++                        for (int i = arr.length() - 1; i >= 0; i--) {
++                            JSONObject ev = arr.getJSONObject(i);
++                            text.append(ev.optString("subject"))
++                                    .append(" • ")
++                                    .append(ev.optString("resource")).append('/').append(ev.optString("operation"))
++                                    .append(" -> ").append(ev.optString("result"))
++                                    .append(" (x").append(ev.optLong("count", 1)).append(")\n");
++                        }
++                    }
++                } catch (RemoteException | SecurityException | JSONException e) {
++                    text.append("Failed reading audit log: ").append(e.getMessage());
++                }
++            }
++            final String message = text.toString();
++            mMainHandler.post(() -> {
++                if (!isAdded() || getContext() == null) return;
++                new AlertDialog.Builder(getContext())
++                        .setTitle(R.string.mojito_privacy_audit_title)
++                        .setMessage(message)
++                        .setPositiveButton(android.R.string.ok, null)
++                        .show();
++            });
++        });
++    }
++}
+diff --git a/src/com/android/settings/mojito/privacy/MojitoPrivacyEntryPreferenceController.java b/src/com/android/settings/mojito/privacy/MojitoPrivacyEntryPreferenceController.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4de83a7e5a7475ced4b337a5d5b20f8d5c3f5dd
+--- /dev/null
++++ b/src/com/android/settings/mojito/privacy/MojitoPrivacyEntryPreferenceController.java
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: Apache-2.0
++package com.android.settings.mojito.privacy;
++
++import android.content.Context;
++import android.os.SystemProperties;
++
++import com.android.settings.core.BasePreferenceController;
++
++/**
++ * Controls visibility of the pure-native Privacy Control entry in
++ * {@code privacy_dashboard_settings.xml} and {@code more_security_privacy_settings.xml}.
++ */
++public class MojitoPrivacyEntryPreferenceController extends BasePreferenceController {
++    private static final String PROP_NATIVE_ENVIRONMENT = "ro.mojito.native_environment";
++
++    public MojitoPrivacyEntryPreferenceController(Context context, String preferenceKey) {
++        super(context, preferenceKey);
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        return SystemProperties.getBoolean(PROP_NATIVE_ENVIRONMENT, false)
++                ? AVAILABLE
++                : UNSUPPORTED_ON_DEVICE;
++    }
++}

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow vendor mediacodec services (Dolby C2) to register and transact with servicemanager.
+binder_use(mediacodec)

@@ -1,0 +1,12 @@
+Backport KGSL UBWC 5 layout selection from Mesa 26.3.2.
+--- a/src/freedreno/vulkan/msm_kgsl.h
++++ b/src/freedreno/vulkan/msm_kgsl.h
+@@ -249,1 +249,2 @@
+ #define KGSL_UBWC_4_0	4
++#define KGSL_UBWC_5_0	5
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1891,2 +1891,3 @@
+    case KGSL_UBWC_4_0:
++   case KGSL_UBWC_5_0:
+       device->ubwc_config.bank_swizzle_levels = 0x6;

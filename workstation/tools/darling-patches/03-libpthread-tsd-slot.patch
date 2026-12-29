@@ -1,0 +1,13 @@
+diff --git a/private/pthread/tsd_private.h b/private/pthread/tsd_private.h
+index c26a716..7e93cee 100644
+--- a/private/pthread/tsd_private.h
++++ b/private/pthread/tsd_private.h
+@@ -263,6 +263,8 @@
+ #ifdef DARLING
+ /* Private libsystem_kernel transport state, beyond the iOS Simulator keys. */
+ #define __PTK_DARLING_RPC_RING 230
++/* Per-thread cached CPU number + timer epoch when kernel lacks CONFIG_RSEQ. */
++#define __PTK_DARLING_CPU_CACHE 231
+ #define BSDTHREAD_CTL_DARLING_RPC_RING_CLEANUP 0x44525250
+ #define BSDTHREAD_CTL_DARLING_RPC_RING_ENABLE  0x44525251
+ #endif

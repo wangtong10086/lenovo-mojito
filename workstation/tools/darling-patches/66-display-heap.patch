@@ -1,0 +1,102 @@
+diff --git a/src/frameworks/IOSurface/src/dmabuf.c b/src/frameworks/IOSurface/src/dmabuf.c
+index 65139817..dac8fc81 100644
+--- a/src/frameworks/IOSurface/src/dmabuf.c
++++ b/src/frameworks/IOSurface/src/dmabuf.c
+@@ -74,7 +74,9 @@ static bool enabledInDefaults(void)
+ 	return enabled;
+ }
+ 
+-static void probe(void)
++static pthread_once_t host_once = PTHREAD_ONCE_INIT;
++
++static void probeHost(void)
+ {
+ 	if (!_elfcalls || !_elfcalls->dlopen || !_elfcalls->dlsym || !enabledInDefaults())
+ 		return;
+@@ -86,6 +88,11 @@ static void probe(void)
+ 	host_fcntl = _elfcalls->dlsym(libc, "fcntl");
+ 	host_ioctl = _elfcalls->dlsym(libc, "ioctl");
+ 	host_open = _elfcalls->dlsym(libc, "open");
++}
++
++static void probe(void)
++{
++	pthread_once(&host_once, probeHost);
+ 	if (!host_memfd_create || !host_fcntl || !host_ioctl || !host_open)
+ 		return;
+ 
+@@ -101,6 +108,35 @@ bool _IOSurfaceDMABufAvailable(void)
+ 	return g_available;
+ }
+ 
++// The Wayland CPU producer has no clients of its own and needs no
++// cross-process IOSurface metadata or shared memfd. The compositor still
++// imports a normal linear DMA-BUF. Keep the same user preference and
++// host ioctl ABI as public surfaces, even if /dev/udmabuf is absent.
++int _IOSurfaceCreateDisplayBuffer(uint64_t size)
++{
++	if (!size || size > 64 * 1024 * 1024 || size % getpagesize())
++		return -1;
++	pthread_once(&host_once, probeHost);
++	if (!host_open || !host_ioctl)
++		return -1;
++	int heap = host_open("/dev/dma_heap/system", LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
++	if (heap < 0)
++		return -1;
++	struct linux_dma_heap_allocation_data request = {
++		.len = size,
++		.fd_flags = LINUX_O_RDWR | LINUX_O_CLOEXEC,
++	};
++	int status = host_ioctl(heap, LINUX_DMA_HEAP_IOCTL_ALLOC, &request);
++	close(heap);
++	return status == 0 ? (int)request.fd : -1;
++}
++
++bool _IOSurfaceSyncDisplayBuffer(int fd, bool end)
++{
++	pthread_once(&host_once, probeHost);
++	return host_ioctl && _IOSurfaceDMABufCPUUpload(fd, end);
++}
++
+ int _IOSurfaceDMABufCreateMemory(void)
+ {
+ 	if (!_IOSurfaceDMABufAvailable())
+diff --git a/src/frameworks/IOSurface/src/dmabuf.h b/src/frameworks/IOSurface/src/dmabuf.h
+index 50fcc4ec..64683f90 100644
+--- a/src/frameworks/IOSurface/src/dmabuf.h
++++ b/src/frameworks/IOSurface/src/dmabuf.h
+@@ -41,6 +41,11 @@ __BEGIN_DECLS
+ __attribute__((visibility("hidden")))
+ bool _IOSurfaceDMABufAvailable(void);
+ 
++// Private display-only allocation. The caller owns the file descriptor
++// and the mapping and pairs each WRITE START/END before submission.
++int _IOSurfaceCreateDisplayBuffer(uint64_t size);
++bool _IOSurfaceSyncDisplayBuffer(int fd, bool end);
++
+ // Creates an empty sealable memory file, or returns -1.
+ __attribute__((visibility("hidden")))
+ int _IOSurfaceDMABufCreateMemory(void);
+diff --git a/src/frameworks/IOSurface/src/linux_dmabuf.h b/src/frameworks/IOSurface/src/linux_dmabuf.h
+index 4fcf2ce1..fb01f991 100644
+--- a/src/frameworks/IOSurface/src/linux_dmabuf.h
++++ b/src/frameworks/IOSurface/src/linux_dmabuf.h
+@@ -57,6 +57,18 @@ struct linux_udmabuf_create
+ #define LINUX_UDMABUF_FLAGS_CLOEXEC 0x01
+ #define LINUX_UDMABUF_CREATE LINUX_IOW('u', 0x42, sizeof(struct linux_udmabuf_create))
+ 
++// <linux/dma-heap.h>. _IOWR includes both the read and write bits.
++struct linux_dma_heap_allocation_data
++{
++	uint64_t len;
++	uint32_t fd;
++	uint32_t fd_flags;
++	uint64_t heap_flags;
++};
++
++#define LINUX_DMA_HEAP_IOCTL_ALLOC (LINUX_IOW('H', 0, sizeof(struct linux_dma_heap_allocation_data)) | (2U << 30))
++_Static_assert(sizeof(struct linux_dma_heap_allocation_data) == 24, "dma_heap_allocation_data layout");
++
+ // <linux/dma-buf.h>
+ struct linux_dma_buf_sync
+ {

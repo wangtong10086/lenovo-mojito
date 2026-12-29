@@ -1,0 +1,76 @@
+Release Zink's private push descriptors when their context dies. (Mesa MIT)
+
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -99,7 +99,7 @@
+ }
+
+ static struct zink_descriptor_layout *
+-create_layout(struct zink_screen *screen, enum zink_descriptor_type type,
++create_layout(struct zink_screen *screen, const void *owner, enum zink_descriptor_type type,
+               VkDescriptorSetLayoutBinding *bindings, unsigned num_bindings,
+               struct zink_descriptor_layout_key **layout_key)
+ {
+@@ -108,14 +108,21 @@
+       return NULL;
+
+    size_t bindings_size = num_bindings * sizeof(VkDescriptorSetLayoutBinding);
+-   struct zink_descriptor_layout_key *k = ralloc_size(screen, sizeof(struct zink_descriptor_layout_key) + bindings_size);
++   /* Cached layouts live with the screen. Private push layouts, including
++    * any replaced by the first framebuffer fetch, belong to the context. */
++   struct zink_descriptor_layout *layout = rzalloc(owner, struct zink_descriptor_layout);
++   struct zink_descriptor_layout_key *k = layout ? ralloc_size(layout, sizeof(*k) + bindings_size) : NULL;
++   if (!k) {
++      VKSCR(DestroyDescriptorSetLayout)(screen->dev, dsl, NULL);
++      ralloc_free(layout);
++      return NULL;
++   }
+    k->num_bindings = num_bindings;
+    if (num_bindings) {
+       k->bindings = (void *)(k + 1);
+       memcpy(k->bindings, bindings, bindings_size);
+    }
+
+-   struct zink_descriptor_layout *layout = rzalloc(screen, struct zink_descriptor_layout);
+    layout->layout = dsl;
+    *layout_key = k;
+    return layout;
+@@ -144,7 +151,7 @@
+       }
+    }
+
+-   struct zink_descriptor_layout *layout = create_layout(screen, type, bindings, num_bindings, layout_key);
++   struct zink_descriptor_layout *layout = create_layout(screen, screen, type, bindings, num_bindings, layout_key);
+    if (layout && type != ZINK_DESCRIPTOR_TYPE_UNIFORMS) {
+       simple_mtx_lock(&screen->desc_set_layouts_lock);
+       struct hash_entry *he = _mesa_hash_table_search_pre_hashed(&screen->desc_set_layouts[type], hash, &key);
+@@ -260,7 +267,7 @@
+       bindings[ZINK_GFX_SHADER_COUNT].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+       bindings[ZINK_GFX_SHADER_COUNT].pImmutableSamplers = NULL;
+    }
+-   return create_layout(screen, dsl_type, bindings, fbfetch ? ARRAY_SIZE(bindings) : ARRAY_SIZE(bindings) - 1, layout_key);
++   return create_layout(screen, ctx, dsl_type, bindings, fbfetch ? ARRAY_SIZE(bindings) : ARRAY_SIZE(bindings) - 1, layout_key);
+ }
+
+ static bool
+@@ -272,7 +279,7 @@
+    VkDescriptorType vktype = get_push_types(screen, &dsl_type);
+    init_push_binding(&compute_binding, MESA_SHADER_COMPUTE, BITFIELD_BIT(MESA_SHADER_COMPUTE), vktype);
+    ctx->dd.push_dsl[0] = create_gfx_layout(ctx, &ctx->dd.push_layout_keys[0], false);
+-   ctx->dd.push_dsl[1] = create_layout(screen, dsl_type, &compute_binding, 1, &ctx->dd.push_layout_keys[1]);
++   ctx->dd.push_dsl[1] = create_layout(screen, ctx, dsl_type, &compute_binding, 1, &ctx->dd.push_layout_keys[1]);
+    return ctx->dd.push_dsl[0] && ctx->dd.push_dsl[1];
+ }
+
+@@ -1771,10 +1778,8 @@
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+    /* save this layout; it may be used by programs, and tracking that is extra complexity */
+    ctx->dd.old_push_dsl = ctx->dd.push_dsl[0]->layout;
+-   //don't free these now, let ralloc free on teardown to avoid invalid access
+-   //ralloc_free(ctx->dd.push_dsl[0]);
+-   //ralloc_free(ctx->dd.push_layout_keys[0]);
++   /* The old metadata stays valid until ralloc_free(ctx). */
+    ctx->dd.push_dsl[0] = create_gfx_layout(ctx, &ctx->dd.push_layout_keys[0], true);
+    ctx->dd.has_fbfetch = true;
+
+    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB) {

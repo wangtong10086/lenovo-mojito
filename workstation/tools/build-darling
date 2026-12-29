@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Reproducible build & staging driver for Darling (ARM64-first + FEXCore x86_64)
+# on Lenovo Legion Y900 13 (TB522FU / mojito, Debian 13 trixie arm64 workstation).
+#
+# Architecture:
+# - Upstream baseline: https://github.com/darlinghq/darling @ 01484cb7838f6fab88ba8626919d07864b0e505c
+# - Patch series:      tools/darling-patches/SERIES
+# - Mach-O build:      Debian 13 (trixie) amd64 Docker container (`mojito-darling-builder:trixie-amd64`)
+#                      guaranteeing exact Debian 13 wrapgen DT_SONAME parity (FFmpeg 7, LLVM 19,
+#                      libjpeg.so.62, libwebp.so.7, libwebpdemux.so.2, libharfbuzz.so.0, libpulse.so.0, Wayland)
+# - Native host ELFs:  AArch64 Debian 13 cross/container build (`DARLING_BUILD_MACHO=OFF`,
+#                      `DARLING_SETUID_LAUNCHER=OFF`, `WITH_FEXCORE=ON`, `CMAKE_INSTALL_PREFIX=/opt/darling`)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSTATION="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$WORKSTATION/.." && pwd)"
+PATCH_DIR="$SCRIPT_DIR/darling-patches"
+SERIES_FILE="$PATCH_DIR/SERIES"
+WORK_BASE="${MOJITO_DARLING_WORK:-$REPO_ROOT/out/mojito-darling}"
+DARLING_SRC="${MOJITO_DARLING_SRC:-$WORK_BASE/darling}"
+BUILD_MACHO="${MOJITO_DARLING_BUILD_MACHO:-$WORK_BASE/build-arm64}"
+BUILD_NATIVE="${MOJITO_DARLING_BUILD_NATIVE:-$WORK_BASE/build-native-arm64}"
+STAGE_DIR="${MOJITO_DARLING_STAGE:-$WORK_BASE/stage-unified/opt/darling}"
+BUILDER_IMAGE="${MOJITO_DARLING_IMAGE:-mojito-darling-builder:trixie-amd64}"
+CROSS_IMAGE="${MOJITO_DARLING_CROSS_IMAGE:-mojito-darling-builder:trixie-arm64-cross}"
+FEX_REV="8e95a994a014b0e68fa38b7bf17d84987102e374"
+FEX_READ_PATCH="$SCRIPT_DIR/darling-build/fex-commpage.patch"
+FEX_READ_SHA="15ee65dfdce3508bbd64bc2eb2976133a2afed9e3252912404f1d489f515d585"
+UPSTREAM_REV="01484cb7838f6fab88ba8626919d07864b0e505c"
+
+usage() {
+    cat <<EOF >&2
+Usage: $(basename "$0") <command> [options]
+
+Commands:
+  --verify-patches           Verify all patches in tools/darling-patches/ against SERIES SHA-256.
+  --verify-source            Match patched source to every pinned upstream revision and the patch series.
+  --apply-patches            Apply SERIES patches cleanly to \$MOJITO_DARLING_SRC ($DARLING_SRC).
+  --build-macho [targets...] Build ARM64 Mach-O frameworks + WebKit in $BUILDER_IMAGE (offline).
+  --build-intel [targets...] Build the supplemental Darwin x86_64 and i386 slices in build-x86.
+  --build-native             Build AArch64 host core_native + FEXCore into $BUILD_NATIVE/stage/opt/darling.
+  --assemble <tcl> <classic> Refresh the native stage and combine both Mach-O builds with the pinned
+                             Tcl checkout and original darling-20261221 root. Requires a new STAGE.
+  --build-tcl <checkout>     Build pinned Tcl into an assembled, unversioned stage under $STAGE_DIR.
+  -h, --help                 Show this help message.
+
+Environment overrides:
+  MOJITO_DARLING_WORK        Workspace root (default: $WORK_BASE)
+  MOJITO_DARLING_CROSS_IMAGE Native builder image (default: $CROSS_IMAGE)
+  JOBS                       Parallel jobs (default 8 for Mach-O, 4 for Linux)
+  MOJITO_DARLING_IMAGE       Debian 13 builder image (default: $BUILDER_IMAGE)
+EOF
+}
+
+verify_patches() {
+    echo "$FEX_READ_SHA  $FEX_READ_PATCH" | sha256sum -c --status
+    python3 - "$PATCH_DIR" "$SERIES_FILE" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+patch_dir = Path(sys.argv[1])
+series = Path(sys.argv[2])
+seen = set()
+files = {p.name for p in patch_dir.glob('*.patch')}
+for raw in series.read_text(encoding='utf-8').splitlines():
+    line = raw.strip()
+    if not line or line.startswith('#'):
+        continue
+    fname, subdir, expected = line.split()
+    if fname in seen or fname not in files:
+        sys.exit(f'Duplicate or missing patch: {fname}')
+    seen.add(fname)
+    p = patch_dir / fname
+    if not p.is_file():
+        sys.exit(f'Missing patch: {p}')
+    actual = hashlib.sha256(p.read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f'SHA-256 mismatch for {fname}: got {actual}, expected {expected}')
+if len(seen) < 35 or files != seen:
+    sys.exit(f'Expected the complete Darling series, found {len(seen)} patches, unlisted: {sorted(files - seen)}')
+print(f'Verified {len(seen)}/{len(files)} Darling patches against SERIES OK')
+PY
+}
+
+apply_patches() {
+    verify_patches
+    [[ -d "$DARLING_SRC/.git" ]] || {
+        echo "build-darling: Darling checkout not found at $DARLING_SRC (clone darlinghq/darling @ $UPSTREAM_REV)" >&2
+        exit 1
+    }
+    [[ $(git -C "$DARLING_SRC" rev-parse HEAD) == "$UPSTREAM_REV" ]]
+    while read -r fname subdir _sha; do
+        [[ -n "${fname:-}" && "${fname:0:1}" != "#" ]] || continue
+        target="$DARLING_SRC/$subdir"
+        patch_file="$PATCH_DIR/$fname"
+        echo "Applying $fname -> $subdir"
+        if [[ "$fname" == "darling-native-arm64.patch" ]]; then
+            # Spans root src/startup/ and submodule src/external/darlingserver/
+            patch -d "$DARLING_SRC" -p1 --forward --batch < "$patch_file"
+        else
+            git -C "$target" apply --check "$patch_file"
+            git -C "$target" apply "$patch_file"
+        fi
+    done < "$SERIES_FILE"
+    python3 -IB "$SCRIPT_DIR/verify-darling" --source "$DARLING_SRC"
+    echo "Applied all patches cleanly"
+}
+
+run_builder() {
+    local image=$1
+    shift
+    mkdir -p "$BUILD_MACHO" "$BUILD_NATIVE"
+    docker run --rm --platform linux/amd64 --network=none \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp -e CCACHE_DISABLE=1 \
+        -e CMAKE_BUILD_PARALLEL_LEVEL="${SUBJOBS:-4}" \
+        -v "$WORK_BASE:/work" \
+        -v "$DARLING_SRC:/work/darling" \
+        -v "$BUILD_MACHO:/work/build-arm64" \
+        -v "$BUILD_NATIVE:/work/build-native-arm64" \
+        -w /work "$image" "$@"
+}
+
+build_macho() {
+    local tree=$1 archs=$2 swift_jobs=$3
+    shift 3
+    test -x "$WORK_BASE/swift-6.3.3/usr/bin/swiftc"
+    test -f "$WORK_BASE/swift-demangle-6.3.3/CMakeLists.txt"
+    # Pin this in the cache on the first configure. CMake can otherwise
+    # reset the upstream setting at project() and embed host paths in Mach-O.
+    run_builder "$BUILDER_IMAGE" cmake -S /work/darling -B "/work/$tree" -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/darling \
+        -DCMAKE_SKIP_RPATH:BOOL=ON \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON "-DDARLING_ARCHS=$archs" \
+        -DCOMPONENTS=stock,jsc,webkit -DENABLE_METAL=ON -DENABLE_PIPEWIRE=OFF \
+        -DDARLING_BUILD_CHESS=OFF \
+        -DDARLING_SETUID_LAUNCHER=OFF -DDARLING_REEXPORT_SWIFT_OVERLAYS=ON \
+        -DDARLING_BUILD_OPENSWIFTUI=ON -DSWIFT_TOOLCHAIN=/work/swift-6.3.3 \
+        -DDARLING_SWIFT_JOBS="$swift_jobs" \
+        -DFETCHCONTENT_SOURCE_DIR_DARLING_SWIFT_DEMANGLE=/work/swift-demangle-6.3.3
+    run_builder "$BUILDER_IMAGE" ninja -C "/work/$tree" -j "${JOBS:-8}" "$@"
+}
+
+assemble() (
+    local tcl=$1 classic=$2 tmp
+    test ! -e "$STAGE_DIR" && test ! -L "$STAGE_DIR" ||
+        { echo "Refusing to overwrite $STAGE_DIR" >&2; exit 2; }
+    test -d "$classic/libexec/darling"
+    test -d "$tcl"
+    # Check Tcl before doing two complete installs.
+    git -C "$tcl" rev-parse --git-dir >/dev/null || { echo "Expected a Tcl git checkout: $tcl" >&2; exit 2; }
+    verify_patches
+    python3 -IB "$SCRIPT_DIR/verify-darling" --source "$DARLING_SRC"
+    # Both sides of the guest commpage translation have to agree. An
+    # installed ELF of the correct architecture may predate the FEX change.
+    # Validate the pinned patch, then let Ninja update the affected objects
+    # and the bridge even when the native build directory already exists.
+    build_native
+    tmp=$(mktemp -d "$WORK_BASE/.assemble.XXXXXXXX")
+    cleanup_assembly() {
+        [[ $tmp == "$WORK_BASE"/.assemble.???????? && -d $tmp && ! -L $tmp ]] &&
+            rm -rf -- "$tmp"
+    }
+    trap cleanup_assembly EXIT
+    # Keep host install prefixes separate: a second cmake --install in the
+    # first tree can replace an entire universal framework with one slice.
+    run_builder "$BUILDER_IMAGE" bash -euc '
+        for arch in arm64 x86; do
+            grep -qx "DARLING_BUILD_CHESS:BOOL=OFF" "build-$arch/CMakeCache.txt"
+            grep -qx "PC_HARFBUZZ_FOUND:INTERNAL=1" "build-$arch/CMakeCache.txt"
+            grep -aqF "/usr/lib/native/libharfbuzz.dylib" "build-$arch/src/external/cocotron/CoreText/CoreText"
+            grep -aqF "libharfbuzz.so.0" "build-$arch/src/native/libharfbuzz.dylib"
+            DESTDIR="/work/$1/$arch" cmake --install "build-$arch"
+        done
+    ' install "${tmp##*/}"
+    MOJITO_DARLING_WORK="$WORK_BASE" "$SCRIPT_DIR/build-darling-tcl" "$tcl" "$tmp/Tcl.framework"
+    mkdir -p "$(dirname "$STAGE_DIR")"
+    python3 -IB "$SCRIPT_DIR/merge-darling" --arm64 "$tmp/arm64/opt/darling" \
+        --intel "$tmp/x86/opt/darling" --native "$BUILD_NATIVE/stage/opt/darling" \
+        --tcl "$tmp/Tcl.framework" --classic "$classic" --output "$STAGE_DIR"
+)
+
+prepare_fex() {
+    local fex="$1"
+    echo "$FEX_READ_SHA  $FEX_READ_PATCH" | sha256sum -c --status
+    [[ $(git -C "$fex" rev-parse HEAD) == "$FEX_REV" ]]
+    [[ -z $(git -C "$fex" ls-files --others --exclude-standard) ]]
+    # Permit a clean checkout or the exact pinned change. Never reset other work.
+    if git -C "$fex" diff --exit-code --quiet HEAD --; then
+        git -C "$fex" apply --check "$FEX_READ_PATCH"
+        git -C "$fex" apply "$FEX_READ_PATCH"
+    fi
+    git -C "$fex" -c diff.suppressBlankEmpty=true -c diff.algorithm=myers diff \
+        --no-color --no-ext-diff --no-textconv --no-renames --full-index \
+        --src-prefix=a/ --dst-prefix=b/ -U3 HEAD -- | cmp - "$FEX_READ_PATCH"
+}
+
+build_native() {
+    local fex=$BUILD_NATIVE/fex-src dep
+    local toolchain=$SCRIPT_DIR/darling-build/toolchain-aarch64.cmake
+    prepare_fex "$fex"
+    for dep in External/{fmt,range-v3,unordered_dense,xxhash} Source/Common/cpp-optparse; do
+        [[ -e "$fex/$dep/.git" &&
+            $(git -C "$fex" rev-parse "HEAD:$dep") == "$(git -C "$fex/$dep" rev-parse HEAD)" ]]
+        git -C "$fex/$dep" diff --exit-code --quiet HEAD --
+    done
+    if [[ -e "$BUILD_NATIVE/toolchain-aarch64.cmake" ]]; then
+        cmp "$toolchain" "$BUILD_NATIVE/toolchain-aarch64.cmake"
+    else
+        install -m 0644 "$toolchain" "$BUILD_NATIVE/"
+    fi
+    run_builder "$CROSS_IMAGE" bash -euo pipefail -c '
+        cd /work/build-native-arm64
+        common=(-GNinja -DCMAKE_TOOLCHAIN_FILE="$PWD/toolchain-aarch64.cmake")
+        # Both FEXCore and the bridge must use the exact bundled fmt ABI.
+        cmake -S fex-src/External/fmt -B fex-build/fmt "${common[@]}" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DFMT_DOC=OFF -DFMT_TEST=OFF -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="$PWD/fex-build/fmt-prefix"
+        cmake --build fex-build/fmt -j "$1" --target install
+        cmake -S fex-src -B fex-build "${common[@]}" -DCMAKE_BUILD_TYPE=Release \
+            -Dfmt_DIR="$PWD/fex-build/fmt-prefix/lib/cmake/fmt" -DTUNE_CPU=none \
+            -DCMAKE_C_FLAGS= -DCMAKE_CXX_FLAGS= -DBUILD_FEXCONFIG=OFF \
+            -DBUILD_STEAM_SUPPORT=OFF -DBUILD_TESTING=OFF -DBUILD_THUNKS=OFF \
+            -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_GLIBC_ALLOCATOR_HOOK_FAULT=OFF \
+            -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_LTO=OFF -DENABLE_WERROR=OFF \
+            -DENABLE_ZYDIS=OFF -DENABLE_ASSERTIONS=OFF -DENABLE_OFFLINE_TELEMETRY=OFF \
+            -DENABLE_CCACHE=OFF
+        ninja -C fex-build -j "$1" FEXCore FEXCore_Base softfloat_3e cephes_128bit
+        cmake -S /work/darling -B build "${common[@]}" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/darling \
+            -DCMAKE_C_FLAGS=-I/usr/include/aarch64-linux-gnu \
+            -DCMAKE_CXX_FLAGS=-I/usr/include/aarch64-linux-gnu \
+            -DDARLING_CROSS_BUILD=ON -DDARLING_ARCHS=arm64 -DDARLING_BUILD_MACHO=OFF \
+            -DDARLING_SETUID_LAUNCHER=OFF -DWITH_FEXCORE=ON \
+            -DFEXCORE_SOURCE_DIR="$PWD/fex-src" -DFEXCORE_BUILD_DIR="$PWD/fex-build" \
+            -DDARLING_EMU_GUESTS="x86_64;i386;ppc"
+        # Only build the Linux runtime. Carbon tests require a Mach-O SDK.
+        ninja -C build -j "$1" darling darlingserver mldr darpath darling-binfmt \
+            darling-coredump darling-fexcore darling-heif-elf darling-svg-elf \
+            darling-ppc darling-m68k-elf src/appinfo/all
+        DESTDIR="$PWD/stage" cmake --install build --component core_native
+        while IFS= read -r item || [[ -n $item ]]; do
+            [[ $item == /opt/darling/* && -e stage$item ]]
+        done < build/install_manifest_core_native.txt
+        for item in stage/opt/darling/{bin/{darling,darlingserver},libexec/darling/{bin/{mldr,darling-binfmt},lib/libdarling-fexcore.so}}; do
+            readelf -h "$item" | grep "Machine:.*AArch64" >/dev/null
+        done
+    ' native "${JOBS:-4}"
+}
+
+CMD="${1:-}"
+[[ -n "$CMD" ]] || { usage; exit 2; }
+shift
+
+case "$CMD" in
+    --verify-patches)
+        verify_patches
+        ;;
+    --verify-source)
+        verify_patches
+        exec python3 -IB "$SCRIPT_DIR/verify-darling" --source "$DARLING_SRC"
+        ;;
+    --apply-patches)
+        apply_patches
+        ;;
+    --build-macho)
+        build_macho build-arm64 arm64 4 "$@"
+        ;;
+    --build-intel)
+        build_macho build-x86 'x86_64;i386' 3 "$@"
+        ;;
+    --assemble)
+        [[ $# == 2 ]] || { usage; exit 2; }
+        assemble "$1" "$2"
+        ;;
+    --build-native)
+        build_native
+        ;;
+    --build-tcl)
+        [[ $# == 1 ]] || { usage; exit 2; }
+        export MOJITO_DARLING_WORK="$WORK_BASE"
+        exec "$SCRIPT_DIR/build-darling-tcl" "$1" \
+            "$STAGE_DIR/libexec/darling/System/Library/Frameworks/Tcl.framework"
+        ;;
+    -h|--help)
+        usage
+        ;;
+    *)
+        echo "build-darling: unknown command: $CMD" >&2
+        usage
+        exit 2
+        ;;
+esac

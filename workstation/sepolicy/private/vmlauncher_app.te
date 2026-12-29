@@ -1,0 +1,34 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Native SELinux Enforcing rules for VmTerminalApp (vmlauncher_app) on mojito.
+# Replaces legacy Magisk `magiskpolicy --live` rules with strict least-privilege policy:
+#   - Connect to mojito_linux_mgr (kwin_wayland_mojito, mojito-pw-bridge, mojito-input-mux)
+#     and mojito_sysctrl (/mnt/linux_ipc/sysctrl_app.sock) over /mnt/linux_ipc (mojito_linux_ipc_file)
+#   - Pass AHardwareBuffer / memfd file descriptors across AF_UNIX SCM_RIGHTS
+#   - Access AAudio / mediametrics services for zero-copy PipeWire -> AAudio playback
+#
+
+# AAudio playback from linux_aaudio_jni.cpp (replaces system/sepolicy patch cleanly in system_ext)
+allow vmlauncher_app audioserver_service:service_manager find;
+allow vmlauncher_app mediametrics_service:service_manager find;
+binder_call(vmlauncher_app, audioserver)
+
+# Shared tmpfs IPC directory (/mnt/linux_ipc) — ZERO app_data_file / privapp_data_file abuse
+# vmlauncher_app connects to display/audio/input/sysctrl_app sockets and binds wake.sock (DGRAM).
+allow vmlauncher_app mojito_linux_ipc_file:dir { r_dir_perms add_name remove_name write };
+allow vmlauncher_app mojito_linux_ipc_file:file r_file_perms;
+allow vmlauncher_app mojito_linux_ipc_file:sock_file { create unlink setattr rw_file_perms };
+type_transition vmlauncher_app mojito_linux_ipc_file:sock_file mojito_linux_ipc_file;
+
+# Connect to Debian GUI/Audio/Input daemons (mojito_linux_mgr) & sysctrl app socket (mojito_sysctrl)
+allow vmlauncher_app mojito_linux_mgr:unix_stream_socket connectto;
+allow vmlauncher_app mojito_linux_mgr:unix_dgram_socket sendto;
+allow vmlauncher_app mojito_linux_mgr:fd use;
+allow vmlauncher_app mojito_linux_mgr_tmpfs:file { getattr read write map };
+allow vmlauncher_app mojito_linux_mgr:memfd_file { getattr read write map };
+allow vmlauncher_app mojito_sysctrl:unix_stream_socket connectto;
+
+# Read workstation backend toggle (persist.mojito.linux.backend=chroot|avf)
+get_prop(vmlauncher_app, mojito_workstation_prop)

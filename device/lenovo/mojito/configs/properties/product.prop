@@ -1,0 +1,14 @@
+# Product properties for Lenovo Legion Y900 13 (TB522FU / mojito)
+
+# Audio
+af.fast_track_multiplier=1
+audio.deep_buffer.media=true
+audio.offload.min.duration.secs=30
+audio.offload.video=true
+ro.af.client_heap_size_kbyte=7168
+
+# Remote key provisioning (KeyMint v3 attestation)
+remote_provisioning.hostname=remoteprovisioning.googleapis.com
+
+# ZRAM writeback threshold (read by fs_mgr in init; skip backing file if /data < 1.5 GiB free)
+ro.zram_backing_device_min_free_mb=1536

@@ -1,0 +1,426 @@
+Present KGSL images through linux-dmabuf v4 in the private Mesa WSI (MIT).
+Only with matching dev_t, RGB format, modifier feedback and external image
+support. Import asynchronously on an isolated queue so rejection can roll
+the entire swapchain back to the existing wl_shm allocation path.
+
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -215,8 +215,7 @@
+    WSI_GET_CB(GetImageDrmFormatModifierPropertiesEXT);
+    WSI_GET_CB(GetImageMemoryRequirements);
+    WSI_GET_CB(GetImageSubresourceLayout);
+-   if (!wsi->sw)
+-      WSI_GET_CB(GetMemoryFdKHR);
++   WSI_GET_CB(GetMemoryFdKHR);
+    WSI_GET_CB(GetPhysicalDeviceCalibrateableTimeDomainsKHR);
+    WSI_GET_CB(GetPhysicalDeviceProperties);
+    WSI_GET_CB(GetPhysicalDeviceFormatProperties);
+@@ -568,9 +567,15 @@
+       goto fail;
+
+ #ifdef HAVE_LIBDRM
+-   result = wsi_drm_init_swapchain_implicit_sync(chain);
+-   if (result != VK_SUCCESS)
+-      goto fail;
++   /* Export support on the device says nothing about a CPU image. A
++    * KGSL shared-memory chain may even mix DMA-BUFs and sealed memfds.
++    * The latter have no dma_resv. The SW present path waits for each
++    * blit fence before handing either kind of buffer to the server. */
++   if (!wsi->sw || image_params->image_type != WSI_IMAGE_TYPE_CPU) {
++      result = wsi_drm_init_swapchain_implicit_sync(chain);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
+ #endif
+
+    if (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) {
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -38,6 +38,8 @@
+ #include <sys/types.h>
+
+ #include "drm-uapi/drm_fourcc.h"
++#include <sys/stat.h>
++#include "util/u_debug.h"
+
+ #include "vk_instance.h"
+ #include "vk_device.h"
+@@ -141,6 +143,8 @@
+    struct u_vector colorspaces;
+
+    bool sw;
++   unsigned kgsl_linear, kgsl_ubwc;
++   bool kgsl_tranche;
+
+    dev_t main_device;
+    bool same_gpu;
+@@ -881,8 +885,12 @@
+ {
+    struct wsi_wl_display *display = data;
+
+-   assert(device->size == sizeof(dev_t));
+-   memcpy(&display->main_device, device->data, device->size);
++   display->kgsl_linear = 0;
++   display->kgsl_ubwc = 0;
++   display->kgsl_tranche = false;
++   display->main_device = 0;
++   if (device->size == sizeof(dev_t))
++      memcpy(&display->main_device, device->data, sizeof(dev_t));
+ }
+
+ static void
+@@ -890,7 +898,11 @@
+                                               struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                               struct wl_array *device)
+ {
+-   /* ignore this event */
++   struct wsi_wl_display *display = data;
++   dev_t target = 0;
++   if (device->size == sizeof(target))
++      memcpy(&target, device->data, sizeof(target));
++   display->kgsl_tranche = target == display->main_device;
+ }
+
+ static void
+@@ -901,6 +913,18 @@
+    /* ignore this event */
+ }
+
++static unsigned
++kgsl_format_bit(uint32_t format)
++{
++   switch (format) {
++   case DRM_FORMAT_XRGB8888: return 1;
++   case DRM_FORMAT_ARGB8888: return 2;
++   case DRM_FORMAT_XBGR8888: return 4;
++   case DRM_FORMAT_ABGR8888: return 8;
++   default: return 0;
++   }
++}
++
+ static void
+ default_dmabuf_feedback_tranche_formats(void *data,
+                                         struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+@@ -918,8 +942,19 @@
+       return;
+
+    wl_array_for_each(index, indices) {
++      if (*index >= display->format_table.size / sizeof(*display->format_table.data))
++         continue;
+       format = display->format_table.data[*index].format;
+       modifier = display->format_table.data[*index].modifier;
++      if (display->sw) {
++         if (!display->kgsl_tranche)
++            continue;
++         if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED)
++            display->kgsl_ubwc |= kgsl_format_bit(format);
++         if (modifier == DRM_FORMAT_MOD_LINEAR)
++            display->kgsl_linear |= kgsl_format_bit(format);
++         continue;
++      }
+       wsi_wl_display_add_drm_format_modifier(display, &display->formats,
+                                              format, modifier);
+    }
+@@ -1462,7 +1497,13 @@
+          display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+          wl_shm_add_listener(display->wl_shm, &shm_listener, display);
+       }
+-   } else {
++   }
++   /* Keep wl_shm as our format list and fallback on KGSL. In addition,
++    * v4 lets us identify a compatible compositor by device number. */
++   if (!display->sw || (version >= 4 &&
++                        strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 &&
++                        debug_get_bool_option("MOJITO_WSI_DMA", false) &&
++                        debug_get_bool_option("MOJITO_WSI_NATIVE", true))) {
+       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
+          display->wl_dmabuf =
+             wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface,
+@@ -1607,7 +1648,7 @@
+
+    /* Round-trip to get wl_shm and zwp_linux_dmabuf_v1 globals */
+    wl_display_roundtrip_queue(display->wl_display, display->queue);
+-   if (!display->wl_dmabuf && !display->wl_shm) {
++   if (!display->wl_shm && (display->sw || !display->wl_dmabuf)) {
+       result = VK_ERROR_SURFACE_LOST_KHR;
+       goto fail_registry;
+    }
+@@ -2479,7 +2520,7 @@
+    }
+
+    /* Bind wsi_wl_surface to dma-buf feedback. */
+-   if (wsi_wl_surface->display->wl_dmabuf &&
++   if (!wsi_device->sw && wsi_wl_surface->display->wl_dmabuf &&
+        zwp_linux_dmabuf_v1_get_version(wsi_wl_surface->display->wl_dmabuf) >=
+        ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK_SINCE_VERSION) {
+       result = wsi_wl_surface_bind_to_dmabuf_feedback(wsi_wl_surface);
+@@ -3519,6 +3560,59 @@
+    return ptr;
+ }
+
++struct kgsl_import {
++   struct wl_buffer *buffer;
++   bool done;
++};
++
++static void
++kgsl_buffer_created(void *data, struct zwp_linux_buffer_params_v1 *params,
++                    struct wl_buffer *buffer)
++{
++   struct kgsl_import *import = data;
++   import->buffer = buffer;
++   import->done = true;
++}
++
++static void
++kgsl_buffer_failed(void *data, struct zwp_linux_buffer_params_v1 *params)
++{
++   struct kgsl_import *import = data;
++   import->done = true;
++}
++
++static const struct zwp_linux_buffer_params_v1_listener kgsl_listener = {
++   .created = kgsl_buffer_created,
++   .failed = kgsl_buffer_failed,
++};
++
++/* A rejected layout must not disconnect the application. Only dispatch
++ * the reply on a private queue. On success install the normal buffer
++ * listener on the surface queue before the first attach.
++ */
++static struct wl_buffer *
++kgsl_import_buffer(struct wsi_wl_swapchain *chain,
++                   struct zwp_linux_buffer_params_v1 *params)
++{
++   struct wsi_wl_display *dpy = chain->wsi_wl_surface->display;
++   struct wl_event_queue *queue = wl_display_create_queue(dpy->wl_display);
++   if (!queue)
++      return NULL;
++   struct kgsl_import import = {0};
++   wl_proxy_set_queue((struct wl_proxy *)params, queue);
++   if (!zwp_linux_buffer_params_v1_add_listener(params, &kgsl_listener, &import)) {
++      zwp_linux_buffer_params_v1_create(params, chain->extent.width, chain->extent.height,
++                                       chain->drm_format, 0);
++      while (!import.done && wl_display_dispatch_queue(dpy->wl_display, queue) >= 0)
++         ;
++   }
++   if (import.buffer)
++      wl_proxy_set_queue((struct wl_proxy *)import.buffer, dpy->queue);
++   wl_proxy_set_queue((struct wl_proxy *)params, dpy->queue);
++   wl_event_queue_destroy(queue);
++   return import.buffer;
++}
++
+ static VkResult
+ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
+                   struct wsi_wl_image *image,
+@@ -3568,6 +3662,10 @@
+       wl_shm_pool_destroy(pool);
+       if (!buffer)
+          goto fail_image;
++      if (debug_get_bool_option("MOJITO_WSI_REPORT", false))
++         fprintf(stderr, "WSI shm %ux%u stride=%u shared=%d\n",
++                 chain->extent.width, chain->extent.height, image->base.row_pitches[0],
++                 shared);
+       loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+       break;
+    }
+@@ -3590,13 +3688,21 @@
+                                         image->base.drm_modifier & 0xffffffff);
+       }
+
+-      struct wl_buffer *buffer =
+-         zwp_linux_buffer_params_v1_create_immed(params,
+-                                                 chain->extent.width,
+-                                                 chain->extent.height,
+-                                                 chain->drm_format,
+-                                                 0);
++      struct wl_buffer *buffer = NULL;
++      if (display->sw) {
++         buffer = kgsl_import_buffer(chain, params);
++         if (debug_get_bool_option("MOJITO_WSI_REPORT", false))
++            fprintf(stderr, "WSI native %ux%u fmt=%x mod=%llx stride=%u fd=%d accepted=%d\n",
++                    chain->extent.width, chain->extent.height, chain->drm_format,
++                    (unsigned long long)image->base.drm_modifier, image->base.row_pitches[0],
++                    image->base.dma_buf_fd, buffer != NULL);
++      } else {
++         buffer = zwp_linux_buffer_params_v1_create_immed(params, chain->extent.width,
++                                                          chain->extent.height, chain->drm_format, 0);
++      }
+       zwp_linux_buffer_params_v1_destroy(params);
++      if (!buffer)
++         goto fail_image;
+       loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+
+       if (chain->base.image_info.explicit_sync) {
+@@ -3748,13 +3854,96 @@
+    }
+ }
+
++static bool
++kgsl_native_format(struct wsi_wl_display *display,
++                   struct wsi_device *wsi,
++                   const VkSwapchainCreateInfoKHR *create,
++                   uint64_t *modifier)
++{
++   if (!display->wl_dmabuf || !display->main_device || !wsi->GetMemoryFdKHR ||
++       !wsi->supports_modifiers || create->imageArrayLayers != 1 ||
++       (create->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
++      return false;
++
++   struct stat device;
++   if (stat("/dev/kgsl-3d0", &device) || !S_ISCHR(device.st_mode) ||
++       device.st_rdev != display->main_device)
++      return false;
++
++   const bool alpha = create->compositeAlpha ==
++                      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++   switch (create->imageFormat) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      break;
++   default:
++      return false;
++   }
++   unsigned bit = kgsl_format_bit(wl_drm_format_for_vk_format(wsi, create->imageFormat, alpha));
++   if (!bit)
++      return false;
++   bool tiled = debug_get_bool_option("MOJITO_WSI_UBWC", true);
++   if (!(bit & (tiled ? display->kgsl_ubwc : display->kgsl_linear)))
++      return false;
++   *modifier = tiled ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
++
++   VkPhysicalDeviceExternalImageFormatInfo ext = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++      .pNext = &ext,
++      .drmFormatModifier = *modifier,
++      .sharingMode = create->imageSharingMode,
++      .queueFamilyIndexCount = create->queueFamilyIndexCount,
++      .pQueueFamilyIndices = create->pQueueFamilyIndices,
++   };
++   VkPhysicalDeviceImageFormatInfo2 info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++      .pNext = &mod,
++      .format = create->imageFormat,
++      .type = VK_IMAGE_TYPE_2D,
++      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++      .usage = create->imageUsage,
++      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
++   };
++   VkImageFormatListCreateInfo formats;
++   if (create->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) {
++      info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++      const VkImageFormatListCreateInfo *list =
++         vk_find_struct_const(create->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++      if (!list)
++         return false;
++      formats = *list;
++      formats.pNext = NULL;
++      ext.pNext = &formats;
++   }
++   VkExternalImageFormatProperties external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++   };
++   VkImageFormatProperties2 props = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++      .pNext = &external,
++   };
++   VkResult result = wsi->GetPhysicalDeviceImageFormatProperties2(wsi->pdevice, &info, &props);
++   return result == VK_SUCCESS &&
++          (external.externalMemoryProperties.externalMemoryFeatures &
++           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++          props.imageFormatProperties.maxExtent.width >= create->imageExtent.width &&
++          props.imageFormatProperties.maxExtent.height >= create->imageExtent.height;
++}
++
+ static VkResult
+-wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+-                                VkDevice device,
+-                                struct wsi_device *wsi_device,
+-                                const VkSwapchainCreateInfoKHR* pCreateInfo,
+-                                const VkAllocationCallbacks* pAllocator,
+-                                struct wsi_swapchain **swapchain_out)
++wsi_wl_surface_try_swapchain(VkIcdSurfaceBase *icd_surface,
++                             VkDevice device,
++                             struct wsi_device *wsi_device,
++                             const VkSwapchainCreateInfoKHR* pCreateInfo,
++                             const VkAllocationCallbacks* pAllocator,
++                             struct wsi_swapchain **swapchain_out,
++                             bool *try_shm)
+ {
+    struct wsi_wl_surface *wsi_wl_surface =
+       wl_container_of((VkIcdSurfaceWayland *)icd_surface, wsi_wl_surface, base);
+@@ -3863,7 +4052,23 @@
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   uint64_t kgsl_modifier = DRM_FORMAT_MOD_INVALID;
++   if (try_shm && wsi_device->sw &&
++       kgsl_native_format(wsi_wl_surface->display, wsi_device, pCreateInfo, &kgsl_modifier)) {
++      *try_shm = true;
++      num_drm_modifiers = 1;
++      drm_modifiers = &kgsl_modifier;
++      drm_image_params = (struct wsi_drm_image_params) {
++         .base.image_type = WSI_IMAGE_TYPE_DRM,
++         .same_gpu = true,
++         .explicit_sync = false,
++         .num_modifier_lists = 1,
++         .num_modifiers = &num_drm_modifiers,
++         .modifiers = &drm_modifiers,
++      };
++      buffer_type = WSI_WL_BUFFER_NATIVE;
++      image_params = &drm_image_params.base;
++   } else if (wsi_device->sw) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+@@ -3927,8 +4132,11 @@
+
+    result = wsi_swapchain_init(wsi_device, &chain->base, device,
+                                pCreateInfo, image_params, pAllocator);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      if (chain->tearing_control)
++         wp_tearing_control_v1_destroy(chain->tearing_control);
+       goto fail;
++   }
+
+    bool alpha = pCreateInfo->compositeAlpha ==
+                       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+@@ -4053,6 +4261,29 @@
+    return result;
+ }
+
++static VkResult
++wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                                VkDevice device,
++                                struct wsi_device *wsi_device,
++                                const VkSwapchainCreateInfoKHR* pCreateInfo,
++                                const VkAllocationCallbacks* pAllocator,
++                                struct wsi_swapchain **swapchain_out)
++{
++   bool retry_shm = false;
++   VkResult result = wsi_wl_surface_try_swapchain(icd_surface, device, wsi_device,
++                                                 pCreateInfo, pAllocator,
++                                                 swapchain_out, &retry_shm);
++   if (retry_shm && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST &&
++       result != VK_ERROR_SURFACE_LOST_KHR) {
++      /* Drop all native images before switching layouts. A swapchain
++       * cannot mix a directly presented image with a transfer buffer. */
++      result = wsi_wl_surface_try_swapchain(icd_surface, device, wsi_device,
++                                           pCreateInfo, pAllocator,
++                                           swapchain_out, NULL);
++   }
++   return result;
++}
++
+ VkResult
+ wsi_wl_init_wsi(struct wsi_device *wsi_device,
+                 const VkAllocationCallbacks *alloc,

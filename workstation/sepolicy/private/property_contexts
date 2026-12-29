@@ -1,0 +1,16 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+ctl.start$mojito_linux_setup        u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.start$mojito_linux_tfcard       u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.start$mojito_linux_gui_start    u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.start$mojito_linux_gui_stop     u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.start$mojito_linux_gui_restart     u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.start$mojito_linux_plasma_restart  u:object_r:ctl_mojito_linux_gui_prop:s0
+ctl.restart$mojito_sysctrl          u:object_r:ctl_mojito_linux_gui_prop:s0
+
+persist.mojito.linux.               u:object_r:mojito_workstation_prop:s0
+persist.mojito.desktop.             u:object_r:mojito_workstation_prop:s0
+mojito.linux.binfmt.                u:object_r:mojito_linux_binfmt_prop:s0

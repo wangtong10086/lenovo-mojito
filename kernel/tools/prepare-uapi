@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Reproduce the exported Linux header set without unpacking a vendor image."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+BASE = ("https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8750-modules/"
+        "95464088e045bdbe2c81d2f8e27dcfc8698a0df1/qcom/opensource/audio-kernel/include/uapi/audio/sound/")
+
+
+def checked(data, sha, name):
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError("Different UAPI header " + name)
+    return data
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkout", type=Path)
+    p.add_argument("--cache", type=Path, required=True)
+    p.add_argument("--offline", action="store_true")
+    p.add_argument("--output", type=Path)
+    a = p.parse_args()
+    base = a.checkout / "bionic/libc/kernel/uapi"
+    target = a.output or a.checkout / "device/lenovo/mojito-kernel/kernel-uapi-headers.tar.gz"
+    meta = json.loads((HERE / "uapi.json").read_text())
+    a.cache.mkdir(exist_ok=True, parents=True)
+    for name, sha in meta["upstream"].items():
+        path = a.cache / name
+        if not path.exists() and not a.offline:
+            with urllib.request.urlopen(BASE + name, timeout=60) as src:
+                data = checked(src.read(1 << 20), sha, name)
+            with path.open("xb") as f:
+                f.write(data)
+        checked(path.read_bytes(), sha, name)
+    headers = {}
+    for name, (origin, src, sha) in meta["headers"].items():
+        if origin == "bionic":
+            data = (base / src).read_bytes()
+        elif origin == "uapi":
+            data = (HERE / "qcom-uapi" / src).read_bytes()
+        elif origin == "audio":
+            # Linux scripts/headers_install.sh drops the sparse __user annotations.
+            data = (a.cache / src).read_bytes().replace(b"__user ", b"")
+        else:
+            raise ValueError(origin)
+        headers["usr/include/" + name] = checked(data, sha, name)
+    if len(headers) != 1062:
+        raise ValueError("Wrong UAPI header count")
+    with target.open("xb") as out, gzip.GzipFile(fileobj=out, filename="", mode="wb", mtime=0) as gz:
+        with tarfile.open(mode="w|", fileobj=gz) as archive:
+            for name, data in sorted(headers.items()):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o644
+                archive.addfile(info, io.BytesIO(data))
+    print("Verified and packed", len(headers), "UAPI headers")
+
+
+if __name__ == "__main__":
+    main()

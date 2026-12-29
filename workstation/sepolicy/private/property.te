@@ -1,0 +1,15 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# System-internal properties for Lenovo mojito Linux Workstation & External Display.
+#
+
+# Scoped ctl.start$* properties for on-demand Linux GUI lifecycle services
+system_internal_prop(ctl_mojito_linux_gui_prop)
+
+# Workstation configuration properties (persist.mojito.linux.*, persist.mojito.desktop.*)
+system_internal_prop(mojito_workstation_prop)
+
+# Volatile trigger properties (mojito.linux.binfmt.*) for init-owned binfmt_misc registration
+system_internal_prop(mojito_linux_binfmt_prop)

@@ -1,0 +1,631 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -954,6 +954,12 @@
+             VkMemoryRequirements *reqs, struct zink_resource_object *obj,
+             struct mem_alloc_info *alloc_info)
+ {
++   if (alloc_info->whandle && alloc_info->whandle->type == WINSYS_HANDLE_TYPE_FD) {
++      struct stat st;
++      if (fstat(alloc_info->whandle->handle, &st) || st.st_size <= 0 ||
++          reqs->size > (VkDeviceSize)st.st_size)
++         return roc_fail_and_cleanup_object;
++   }
+    VkMemoryAllocateInfo mai;
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = NULL;
+@@ -1333,14 +1339,13 @@
+       .depthPitch = 0,
+    };
+
+-   /* Rusticl imports GL objects from this GPU only. Mesa GL interop
+-    * carries a row stride but no layer stride. Recreate the exporting
+-    * Zink/Turnip layout for single-plane linear arrays and volumes,
+-    * and validate it before binding any external memory.
++   /* GL interop supplies no layer stride. External-memory images
++    * can also leave the row pitch to the driver. Use Turnip's native
++    * single-plane linear layout and check the supplied parameters.
+     */
+    bool native_layers = alloc_info->whandle &&
+                         ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+-                        (ici.arrayLayers > 1 || ici.extent.depth > 1) &&
++                        (ici.arrayLayers > 1 || ici.extent.depth > 1 || !plane_layout.rowPitch) &&
+                         ici.mipLevels == 1 && ici.samples == VK_SAMPLE_COUNT_1_BIT &&
+                         modifiers_count == 1 && modifiers[0] == DRM_FORMAT_MOD_LINEAR &&
+                         !plane_layout.offset && num_planes == 1 && !obj->is_aux;
+@@ -1463,12 +1468,9 @@
+    if (native_layers) {
+       VkImageSubresource plane = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
+       VkSubresourceLayout layout;
+-      struct stat st;
+       VKSCR(GetImageSubresourceLayout)(screen->dev, obj->image, &plane, &layout);
+       if (obj->modifier != DRM_FORMAT_MOD_LINEAR || layout.offset ||
+-          layout.rowPitch != plane_layout.rowPitch ||
+-          fstat(alloc_info->whandle->handle, &st) || st.st_size <= 0 ||
+-          reqs.size > (VkDeviceSize)st.st_size)
++          (plane_layout.rowPitch && layout.rowPitch != plane_layout.rowPitch))
+          return roc_fail_and_cleanup_object;
+    }
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -17,7 +17,7 @@
+ use crate::rusticl_warn_once;
+
+ use mesa_rust_gen::pipe_fd_type;
+-use mesa_rust_util::properties::Properties;
++use mesa_rust_util::properties::{MultiValProperties, Properties};
+ use mesa_rust_util::ptr::*;
+ use mesa_rust_util::static_assert;
+ use rusticl_opencl_gen::*;
+@@ -324,7 +324,7 @@
+             } else {
+                 0
+             }),
+-            CL_MEM_PROPERTIES => v.write::<&Properties<cl_mem_properties>>(&mem.props),
++            CL_MEM_PROPERTIES => v.write::<&MultiValProperties<cl_mem_properties>>(&mem.props),
+             CL_MEM_REFERENCE_COUNT => v.write::<cl_uint>(if mem.is_buffer() {
+                 Buffer::refcnt(*self)?
+             } else {
+@@ -340,6 +340,76 @@
+     }
+ }
+
++/// Copied property storage also backs CL_MEM_PROPERTIES queries. The fd
++/// value in this list is not usable after a successful import.
++fn mem_properties(
++    context: &Context,
++    properties: *const cl_mem_properties,
++    flags: cl_mem_flags,
++    image: bool,
++) -> CLResult<MultiValProperties<cl_mem_properties>> {
++    let list = CL_MEM_DEVICE_HANDLE_LIST_KHR.into();
++    // SAFETY: Both the list of properties and any nested device list are
++    // terminated with zero by the caller.
++    let props = unsafe { MultiValProperties::new(properties, &[list]) }
++        .ok_or(CL_INVALID_PROPERTY)?;
++    for (key, vals) in props.iter() {
++        match u32::try_from(key).map_err(|_| CL_INVALID_PROPERTY)? {
++            CL_MEM_DEVICE_HANDLE_LIST_KHR => {}
++            CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR | CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR => {
++                if bit_check(flags, CL_MEM_USE_HOST_PTR | CL_MEM_ALLOC_HOST_PTR | CL_MEM_COPY_HOST_PTR) {
++                    return Err(CL_INVALID_VALUE);
++                }
++                let fd = i32::try_from(vals[0]).map_err(|_| CL_INVALID_VALUE)?;
++                // SAFETY: The helper accepts arbitrary integers and inspects
++                // only file metadata. Zink validates the required size.
++                if !unsafe { mesa_rust_gen::rusticl_valid_dma_buf(fd) } {
++                    return Err(CL_INVALID_PROPERTY);
++                }
++            }
++            CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT if !image => {
++                if context.devs.iter().all(|dev| !dev.bda_supported()) {
++                    return Err(CL_INVALID_OPERATION);
++                }
++            }
++            _ => return Err(CL_INVALID_PROPERTY),
++        }
++    }
++
++    if props.get(CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR.into()).is_some()
++        && props.get(CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR.into()).is_some()
++    {
++        return Err(CL_INVALID_PROPERTY);
++    }
++    if dma_buf(&props).is_some() {
++        // This ICD exposes a single hardware device. Match opaque IDs
++        // against the context without dereferencing application pointers.
++        let [device] = context.devs.as_slice() else {
++            return Err(CL_INVALID_DEVICE);
++        };
++        if !device.is_gl_sharing_supported() {
++            return Err(CL_INVALID_DEVICE);
++        }
++        if let Some(ids) = props.get(list) {
++            if ids != [cl_device_id::from_ptr(*device) as cl_mem_properties] {
++                return Err(CL_INVALID_DEVICE);
++            }
++        }
++    } else if props.get(list).is_some() {
++        return Err(CL_INVALID_PROPERTY);
++    }
++    Ok(props)
++}
++
++fn finish_import(fd: Option<i32>, mem: cl_mem) -> CLResult<cl_mem> {
++    // The memory object holds a separate kernel reference. Ownership
++    // transfers only on success. Failed imports leave the fd to the caller.
++    if let Some(fd) = fd {
++        unsafe { libc_rust_gen::close(fd) };
++    }
++    Ok(mem)
++}
++
+ #[cl_entrypoint(clCreateBufferWithProperties)]
+ fn create_buffer_with_properties(
+     context: cl_context,
+@@ -363,6 +433,7 @@
+         return Err(CL_INVALID_BUFFER_SIZE);
+     }
+
++    let props = mem_properties(&c, properties, flags, false)?;
+     validate_host_ptr(host_ptr, flags)?;
+
+     // or if CL_MEM_USE_HOST_PTR is set in flags and host_ptr is a pointer returned by clSVMAlloc
+@@ -378,27 +449,9 @@
+         }
+     }
+
+-    // CL_INVALID_PROPERTY [...] if the same property name is specified more than once.
+-    let props = unsafe { Properties::new(properties) }.ok_or(CL_INVALID_PROPERTY)?;
+-
+-    // CL_INVALID_PROPERTY if a property name in properties is not a supported property name, if
+-    // the value specified for a supported property name is not valid, or if the same property name
+-    // is specified more than once.
+-    for (&key, _) in props.iter() {
+-        match key as u32 {
+-            CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT => {
+-                // CL_INVALID_OPERATION If properties includes CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT and
+-                // there are no devices in the context that support the cl_ext_buffer_device_address
+-                // extension.
+-                if c.devs.iter().all(|dev| !dev.bda_supported()) {
+-                    return Err(CL_INVALID_OPERATION);
+-                }
+-            }
+-            _ => return Err(CL_INVALID_PROPERTY),
+-        }
+-    }
+-
+-    Ok(MemBase::new_buffer(c, flags, size, host_ptr, props)?.into_cl())
++    let fd = dma_buf(&props);
++    let buffer = MemBase::new_buffer(c, flags, size, host_ptr, props)?;
++    finish_import(fd, buffer.into_cl())
+ }
+
+ #[cl_entrypoint(clCreateBuffer)]
+@@ -515,6 +568,7 @@
+     elem_size: usize,
+     flags: cl_mem_flags,
+     devs: &[&Device],
++    external: bool,
+ ) -> CLResult<(cl_image_desc, Option<Mem>)> {
+     // CL_INVALID_IMAGE_DESCRIPTOR if values specified in image_desc are not valid
+     const err: cl_int = CL_INVALID_IMAGE_DESCRIPTOR;
+@@ -624,6 +678,30 @@
+     // host_ptr is not NULL and image_slice_pitch = 0, image_slice_pitch is calculated as
+     // image_row_pitch × image_height for a 2D image array or 3D image and image_row_pitch for a 1D
+     // image array. If image_slice_pitch is not 0, it must be a multiple of the image_row_pitch.
++    if external {
++        if parent.is_some() || desc.image_type == CL_MEM_OBJECT_IMAGE1D_BUFFER {
++            return Err(err);
++        }
++        // Zero selects Turnip's native linear pitches. Keep those zeros
++        // until the imported image is available for a layout query.
++        let pitch = desc.image_row_pitch;
++        if pitch != 0 && (pitch < desc.image_width * elem_size || pitch % elem_size != 0) {
++            return Err(err);
++        }
++        if !array && dims != 3 {
++            // Linear Vulkan subresources can also supply depthPitch for
++            // 1D / 2D images. A single slice has no inter-slice stride.
++            desc.image_slice_pitch = 0;
++        }
++        // A8xx TEX_LINE_OFFSET is 24 bits in units of one bit.
++        // The per-slice layout calculation uses a uint32_t size.
++        let rows = if dims < 2 { 1 } else { desc.image_height };
++        if pitch >= (1 << 21) || pitch * rows > u32::MAX as usize {
++            return Err(err);
++        }
++        return Ok((desc, None));
++    }
++
+     let has_buf_parent = parent.as_ref().is_some_and(|p| p.is_buffer());
+     if host_ptr.is_null() {
+         if (desc.image_row_pitch != 0 || desc.image_slice_pitch != 0) && !has_buf_parent {
+@@ -877,8 +955,11 @@
+         .ok_or(CL_INVALID_OPERATION)?;
+
+     let (format, elem_size) = validate_image_format(image_format)?;
+-    let (desc, parent) =
+-        validate_image_desc(image_desc, host_ptr, elem_size.into(), flags, &c.devs)?;
++    let props = mem_properties(&c, properties, flags, true)?;
++    let fd = dma_buf(&props);
++    let (desc, parent) = validate_image_desc(
++        image_desc, host_ptr, elem_size.into(), flags, &c.devs, fd.is_some(),
++    )?;
+
+     // validate host_ptr before merging flags
+     validate_host_ptr(host_ptr, flags)?;
+@@ -909,18 +990,8 @@
+         .find(|f| *f & filtered_flags == filtered_flags)
+         .ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
+
+-    // CL_INVALID_PROPERTY [...] if the same property name is specified more than once.
+-    let props = unsafe { Properties::new(properties) }.ok_or(CL_INVALID_PROPERTY)?;
+-
+-    // CL_INVALID_PROPERTY if a property name in properties is not a supported property name, if
+-    // the value specified for a supported property name is not valid, or if the same property name
+-    // is specified more than once.
+-    if !props.is_empty() {
+-        // we don't support any properties
+-        return Err(CL_INVALID_PROPERTY);
+-    }
+-
+-    Ok(MemBase::new_image(c, parent, flags, format, desc, elem_size, host_ptr, props)?.into_cl())
++    let image = MemBase::new_image(c, parent, flags, format, desc, elem_size, host_ptr, props)?;
++    finish_import(fd, image.into_cl())
+ }
+
+ #[cl_entrypoint(clCreateImage)]
+@@ -3387,26 +3458,89 @@
+     )
+ }
+
++fn enqueue_external(
++    command_queue: cl_command_queue,
++    num_mem_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++    cmd: cl_command_type,
++) -> CLResult<()> {
++    let q = Queue::arc_from_raw(command_queue)?;
++    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
++    if (num_mem_objects == 0) != mem_objects.is_null() {
++        return Err(CL_INVALID_VALUE);
++    }
++    let objs = MemBase::arcs_from_arr(mem_objects, num_mem_objects)?;
++    for obj in &objs {
++        if dma_buf(&obj.props).is_none() {
++            return Err(CL_INVALID_MEM_OBJECT);
++        }
++        if !obj.context.devs.contains(&q.device) {
++            return Err(CL_INVALID_COMMAND_QUEUE);
++        }
++    }
++
++    create_and_queue(
++        q,
++        cmd,
++        evs,
++        event,
++        false,
++        Box::new(move |_, ctx| {
++            if !objs.is_empty() {
++                // No copy. Synchronization with the producer/consumer is
++                // provided by its explicit wait and signal operations.
++                ctx.memory_barrier(mesa_rust_gen::PIPE_BARRIER_ALL);
++                if cmd == CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR {
++                    for obj in &objs {
++                        let res = obj.get_res_for_access(ctx, mesa_rust::pipe::context::RWFlags::RD)?;
++                        ctx.flush_external(res);
++                    }
++                }
++            }
++            Ok(())
++        }),
++    )
++}
++
+ #[cl_entrypoint(clEnqueueAcquireExternalMemObjectsKHR)]
+ fn enqueue_acquire_external_mem_objects(
+-    _command_queue: cl_command_queue,
+-    _num_mem_objects: cl_uint,
+-    _mem_objects: *const cl_mem,
+-    _num_events_in_wait_list: cl_uint,
+-    _event_wait_list: *const cl_event,
+-    _event: *mut cl_event,
+-) -> CLResult<()> {
+-    Err(CL_INVALID_OPERATION)
++    command_queue: cl_command_queue,
++    num_mem_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++) -> CLResult<()> {
++    enqueue_external(
++        command_queue,
++        num_mem_objects,
++        mem_objects,
++        num_events_in_wait_list,
++        event_wait_list,
++        event,
++        CL_COMMAND_ACQUIRE_EXTERNAL_MEM_OBJECTS_KHR,
++    )
+ }
+
+ #[cl_entrypoint(clEnqueueReleaseExternalMemObjectsKHR)]
+ fn enqueue_release_external_mem_objects(
+-    _command_queue: cl_command_queue,
+-    _num_mem_objects: cl_uint,
+-    _mem_objects: *const cl_mem,
+-    _num_events_in_wait_list: cl_uint,
+-    _event_wait_list: *const cl_event,
+-    _event: *mut cl_event,
+-) -> CLResult<()> {
+-    Err(CL_INVALID_OPERATION)
+-}
++    command_queue: cl_command_queue,
++    num_mem_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++) -> CLResult<()> {
++    enqueue_external(
++        command_queue,
++        num_mem_objects,
++        mem_objects,
++        num_events_in_wait_list,
++        event_wait_list,
++        event,
++        CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR,
++    )
++}
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -273,6 +273,15 @@
+                 (CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE).into(),
+             ),
+             CL_DEVICE_REFERENCE_COUNT => v.write::<cl_uint>(1),
++            CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR
++            | CL_DEVICE_EXTERNAL_MEMORY_IMPORT_ASSUME_LINEAR_IMAGES_HANDLE_TYPES_KHR
++                if dev.is_gl_sharing_supported() =>
++            {
++                v.write::<&[cl_external_memory_handle_type_khr]>(&[
++                    CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR,
++                    CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR,
++                ])
++            }
+             CL_DEVICE_SEMAPHORE_EXPORT_HANDLE_TYPES_KHR
+                 if dev.are_external_semaphores_supported() =>
+             {
+--- a/src/gallium/frontends/rusticl/api/platform.rs
++++ b/src/gallium/frontends/rusticl/api/platform.rs
+@@ -27,6 +27,15 @@
+             CL_PLATFORM_NAME => v.write::<&CStr>(c"rusticl"),
+             CL_PLATFORM_NUMERIC_VERSION => v.write::<cl_version>(CLVersion::Cl3_0.into()),
+             CL_PLATFORM_PROFILE => v.write::<&CStr>(c"FULL_PROFILE"),
++            CL_PLATFORM_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR => {
++                v.write::<&[cl_external_memory_handle_type_khr]>(
++                    if Platform::get().devs.iter().any(|dev| dev.is_gl_sharing_supported()) {
++                        &[CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR, CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR]
++                    } else {
++                        &[]
++                    },
++                )
++            }
+             CL_PLATFORM_SEMAPHORE_EXPORT_HANDLE_TYPES_KHR => {
+                 v.write::<&[cl_external_semaphore_handle_type_khr]>(
+                     if Platform::get().all_devs_have_external_semaphores() {
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -672,6 +672,9 @@
+
+         if self.is_gl_sharing_supported() {
+             add_ext(1, 0, 0, "cl_khr_gl_sharing");
++            add_ext(1, 0, 1, "cl_khr_external_memory");
++            add_ext(1, 0, 0, "cl_khr_external_memory_dma_buf");
++            add_ext(1, 0, 0, "cl_khr_external_memory_opaque_fd");
+         }
+
+         if self.int64_supported() {
+--- a/src/gallium/frontends/rusticl/core/memory.rs
++++ b/src/gallium/frontends/rusticl/core/memory.rs
+@@ -21,7 +21,7 @@
+ use mesa_rust::pipe::transfer::*;
+ use mesa_rust_gen::*;
+ use mesa_rust_util::conversion::*;
+-use mesa_rust_util::properties::Properties;
++use mesa_rust_util::properties::{MultiValProperties, Properties};
+ use mesa_rust_util::ptr::AllocSize;
+ use mesa_rust_util::ptr::TrackedPointers;
+ use rusticl_opencl_gen::*;
+@@ -628,7 +628,7 @@
+     pub mem_type: cl_mem_object_type,
+     pub flags: cl_mem_flags,
+     pub size: usize,
+-    pub props: Properties<cl_mem_properties>,
++    pub props: MultiValProperties<cl_mem_properties>,
+     pub cbs: Mutex<Vec<MemCB>>,
+     pub gl_obj: Option<GLObject>,
+     alloc: Allocation,
+@@ -809,18 +809,25 @@
+     }
+ }
+
++pub fn dma_buf(props: &MultiValProperties<cl_mem_properties>) -> Option<i32> {
++    // KGSL Turnip exports compatible DMA-BUFs for both fd handle types.
++    let values = props
++        .get(CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR.into())
++        .or_else(|| props.get(CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR.into()))?;
++    i32::try_from(values[0]).ok()
++}
++
+ impl MemBase {
+     pub fn new_buffer(
+         context: Arc<Context>,
+         flags: cl_mem_flags,
+         size: usize,
+         mut host_ptr: *mut c_void,
+-        props: Properties<cl_mem_properties>,
++        props: MultiValProperties<cl_mem_properties>,
+     ) -> CLResult<Arc<Buffer>> {
+         let bda = props
+-            .get(&CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into())
+-            .copied()
+-            == Some(CL_TRUE.into());
++            .get(CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into())
++            .is_some_and(|values| values[0] == CL_TRUE.into());
+
+         // if it's a SVM host ptr, we just use the already allocated resource if it exists, because
+         // this is actually mandated by the spec. The size requirement will be checked inside the
+@@ -837,7 +844,22 @@
+             .then(|| context.get_svm_alloc(host_ptr as usize))
+             .flatten();
+
+-        let alloc = if let Some((svm_ptr, ref svm_alloc)) = svm {
++        let alloc = if let Some(fd) = dma_buf(&props) {
++            let dev = context.devs[0];
++            let res = dev.screen().resource_import_dmabuf(
++                fd as u32,
++                0, // DRM_FORMAT_MOD_LINEAR
++                pipe_texture_target::PIPE_BUFFER,
++                pipe_format::PIPE_FORMAT_NONE,
++                0,
++                u32::try_from(size).map_err(|_| CL_INVALID_BUFFER_SIZE)?,
++                1,
++                1,
++                1,
++                false,
++            ).ok_or(CL_INVALID_PROPERTY)?;
++            Allocation::new(HashMap::from([(dev, res)]), 0, ptr::null_mut())
++        } else if let Some((svm_ptr, ref svm_alloc)) = svm {
+             // SAFETY: svm_ptr is the base of the allocation host_ptr points into.
+             let offset = unsafe { host_ptr.byte_offset_from(svm_ptr) } as usize;
+             Allocation::new_svm(Arc::clone(svm_alloc), offset)
+@@ -933,7 +955,7 @@
+                 mem_type: CL_MEM_OBJECT_BUFFER,
+                 flags: flags,
+                 size: size,
+-                props: Properties::default(),
++                props: MultiValProperties::default(),
+                 gl_obj: None,
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: Allocation::new_sub(Mem::Buffer(parent), offset),
+@@ -951,10 +973,10 @@
+         mut image_desc: cl_image_desc,
+         image_elem_size: u8,
+         mut host_ptr: *mut c_void,
+-        props: Properties<cl_mem_properties>,
++        props: MultiValProperties<cl_mem_properties>,
+     ) -> CLResult<Arc<Image>> {
+         // we have to sanitize the image_desc a little for internal use
+-        let api_image_desc = image_desc;
++        let mut api_image_desc = image_desc;
+         let dims = image_desc.dims();
+         let is_array = image_desc.is_array();
+         if dims < 3 {
+@@ -975,7 +997,43 @@
+             ResourceType::Normal
+         };
+
+-        let alloc = if let Some(parent) = parent {
++        let alloc = if let Some(fd) = dma_buf(&props) {
++            let dev = context.devs[0];
++            let format = image_format.to_pipe_format().ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
++            let target = cl_mem_type_to_texture_target(image_desc.image_type);
++            let writable = dev.formats[image_format][&image_desc.image_type] as u32
++                & CL_MEM_WRITE_ONLY != 0;
++            let res = dev.screen().resource_import_dmabuf(
++                fd as u32,
++                0, // DRM_FORMAT_MOD_LINEAR
++                target,
++                format,
++                image_desc.image_row_pitch as u32,
++                image_desc.image_width as u32,
++                image_desc.image_height as u32,
++                image_desc.image_depth as u16,
++                image_desc.image_array_size as u16,
++                writable,
++            ).ok_or(CL_INVALID_PROPERTY)?;
++            let (row, layer) = res.dma_buf_pitches().ok_or(CL_OUT_OF_RESOURCES)?;
++            let row = row as usize;
++            if row < image_desc.image_width * image_elem_size as usize
++                || (image_desc.image_row_pitch != 0 && row != image_desc.image_row_pitch)
++            {
++                return Err(CL_INVALID_IMAGE_DESCRIPTOR);
++            }
++            api_image_desc.image_row_pitch = row;
++            if image_desc.has_slice() {
++                let minimum = row.checked_mul(image_desc.image_height).ok_or(CL_INVALID_IMAGE_SIZE)?;
++                let pitch = if layer == 0 { minimum } else { layer as usize };
++                if pitch < minimum || (image_desc.image_slice_pitch != 0
++                    && image_desc.image_slice_pitch != pitch) {
++                    return Err(CL_INVALID_IMAGE_DESCRIPTOR);
++                }
++                api_image_desc.image_slice_pitch = pitch;
++            }
++            Allocation::new(HashMap::from([(dev, res)]), 0, ptr::null_mut())
++        } else if let Some(parent) = parent {
+             Allocation::new_sub(parent, 0)
+         } else {
+             let mut texture = context.create_texture(
+@@ -1114,7 +1172,7 @@
+             mem_type: mem_type,
+             flags: flags,
+             size: gl_mem_props.size(),
+-            props: Properties::default(),
++            props: MultiValProperties::default(),
+             gl_obj: Some(GLObject {
+                 props: export_in,
+                 shadow_map: shadow_map,
+--- a/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/resource.rs
+@@ -143,6 +143,15 @@
+
+     pub fn is_user(&self) -> bool {
+         self.as_ref().flags & PIPE_RESOURCE_FLAG_RUSTICL_IS_USER != 0
++    }
++
++    pub fn dma_buf_pitches(&self) -> Option<(u64, u64)> {
++        let (mut row, mut layer) = (0, 0);
++        // SAFETY: both output arguments are valid and we hold the image.
++        unsafe {
++            rusticl_dma_buf_pitches(self.pipe(), &mut row, &mut layer)
++                .then_some((row, layer))
++        }
+     }
+
+     pub fn resource_get_address(&self) -> Option<NonZeroU64> {
+--- a/src/gallium/frontends/rusticl/mesa/pipe/context.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/context.rs
+@@ -633,6 +633,15 @@
+     /// usual rules on raw mut pointers apply, specifically no concurrent access
+     pub(crate) unsafe fn destroy_query(&self, pq: *mut pipe_query) {
+         unsafe { self.pipe.as_ref().destroy_query.unwrap()(self.pipe.as_ptr(), pq) }
++    }
++
++    pub fn flush_external(&self, res: &PipeResourceOwned) {
++        // SAFETY: the resource and its device are held by the caller.
++        unsafe {
++            if let Some(flush) = self.pipe.as_ref().flush_resource {
++                flush(self.pipe.as_ptr(), res.pipe());
++            }
++        }
+     }
+
+     pub fn memory_barrier(&self, barriers: u32) {
+--- a/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
++++ b/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
+@@ -38,3 +38,29 @@
+ #include "util/vma.h"
+
+ #include "rusticl_nir.h"
++
++// On this kernel DMA-BUFs have anonymous inodes, a fixed size, and a
++// "/dmabuf:" link. Do not issue arbitrary ioctls on the application's fd.
++#include <sys/stat.h>
++#include <unistd.h>
++
++static inline bool
++rusticl_valid_dma_buf(int fd)
++{
++   struct stat st;
++   char path[64], target[8];
++   if (fd < 0 || fstat(fd, &st) || (st.st_mode & S_IFMT) || st.st_size <= 0)
++      return false;
++   snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++   return readlink(path, target, sizeof(target)) == sizeof(target) &&
++          !memcmp(target, "/dmabuf:", sizeof(target));
++}
++
++static inline bool
++rusticl_dma_buf_pitches(struct pipe_resource *res, uint64_t *row, uint64_t *layer)
++{
++   struct pipe_screen *s = res->screen;
++   return s->resource_get_param &&
++          s->resource_get_param(s, NULL, res, 0, 0, 0, PIPE_RESOURCE_PARAM_STRIDE, 0, row) &&
++          s->resource_get_param(s, NULL, res, 0, 0, 0, PIPE_RESOURCE_PARAM_LAYER_STRIDE, 0, layer);
++}

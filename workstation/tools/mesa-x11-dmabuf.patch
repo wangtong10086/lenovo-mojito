@@ -1,0 +1,256 @@
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -13,6 +13,44 @@
+ #include "drm-uapi/drm_fourcc.h"
+
+ #include "tu_device.h"
++
++#ifdef TU_HAS_KGSL
++#include "tu_knl.h"
++#include <fcntl.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++/* Use the device's existing heap reference. In particular, a sandboxed
++ * process cannot open a new device when resizing a window. */
++static int
++tu_alloc_x11_dma_buf(uint64_t size)
++{
++   if (!size || size > 40u * 1024u * 1024u)
++      return -1;
++
++   const int heap = tu_kgsl_acquire_node(true);
++   if (heap < 0)
++      return -1;
++   struct dma_heap_allocation_data alloc = {
++      .len = size,
++      .fd_flags = O_CLOEXEC | O_RDWR,
++   };
++   int rc = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   tu_kgsl_release_node(heap);
++   if (rc < 0)
++      return -1;
++
++   /* Only an unattached allocation can be named. The shared Wayland
++    * import path recognizes the tag and validates the layout. */
++   if (ioctl(alloc.fd, DMA_BUF_SET_NAME, "mojito-wsi") < 0) {
++      close(alloc.fd);
++      return -1;
++   }
++   return alloc.fd;
++}
++#endif
+
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ tu_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -48,6 +86,9 @@
+    if (result != VK_SUCCESS)
+       return result;
+
++#ifdef TU_HAS_KGSL
++   physical_device->wsi_device.alloc_x11_dma_buf = tu_alloc_x11_dma_buf;
++#endif
+    physical_device->wsi_device.supports_modifiers = true;
+    physical_device->wsi_device.can_present_on_device =
+       tu_wsi_can_present_on_device;
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,7 @@
+
+
+    bool sw;
++   int (*alloc_x11_dma_buf)(uint64_t size);
+
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2716,7 +2716,11 @@
+    const VkExternalMemoryBufferCreateInfo buffer_external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+       .pNext = NULL,
+-      .handleTypes = handle_types,
++      /* The blit destination owns the external memory. A failed DMA-BUF
++       * allocation can still use the host import for this one image. */
++      .handleTypes = !handle_types && info->alloc_shm && wsi->alloc_x11_dma_buf ?
++                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT :
++                     handle_types,
+    };
+    const VkBufferCreateInfo buffer_info = {
+       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+@@ -2757,7 +2761,7 @@
+    };
+
+    void *sw_host_ptr = NULL;
+-   if (info->alloc_shm)
++   if (info->alloc_shm && image->dma_buf_fd < 0)
+       sw_host_ptr = info->alloc_shm(image, info->linear_size);
+
+    VkExportMemoryAllocateInfo memory_export_info;
+@@ -3251,7 +3255,11 @@
+           chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT);
+
+    VkExternalMemoryHandleTypeFlags handle_types = 0;
+-   if (params->alloc_shm && chain->blit.type != WSI_SWAPCHAIN_NO_BLIT)
++   /* On KGSL the render target stays private. Only the extra buffer
++    * below is imported from the host or DMA heap. */
++   const bool shared_blit = chain->wsi->alloc_x11_dma_buf &&
++                            (params->alloc_shm || params->alloc_shm_fd);
++   if (!shared_blit && params->alloc_shm && chain->blit.type != WSI_SWAPCHAIN_NO_BLIT)
+       handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkResult result = wsi_configure_image(chain, pCreateInfo,
+@@ -3261,9 +3269,9 @@
+
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+       wsi_configure_buffer_image(chain, pCreateInfo,
+-                                 params->alloc_shm_fd ? 64 : 1, 1, info);
+-      if (params->alloc_shm_fd) {
+-         /* A8xx linear resolves can access the last four-row tile. */
++                                 shared_blit || params->alloc_shm_fd ? 64 : 1, 1, info);
++      if (shared_blit || params->alloc_shm_fd) {
++         /* Keep the final four-row tile mapped for memfd as well. */
+          info->linear_size = align64((uint64_t)info->linear_stride *
+                                      align(pCreateInfo->imageExtent.height, 4), 4096);
+          info->alloc_shm_fd = params->alloc_shm_fd;
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1098,6 +1098,7 @@
+    /* Local, coherent, sealed Xwayland transfer. The server must signal
+     * Present Idle before this storage may be given back to the GPU. */
+    bool                                      upload_copy;
++   bool                                      upload_attached;
+    int                                       upload_fd;
+    uint8_t *                                 upload_ptr;
+    size_t                                    upload_size;
+@@ -1505,7 +1506,7 @@
+    } else
+ #endif
+    {
+-      cookie = (image->upload_ptr ? xcb_present_pixmap_checked : xcb_present_pixmap)(
++      cookie = (image->upload_attached ? xcb_present_pixmap_checked : xcb_present_pixmap)(
+                                   chain->conn,
+                                   chain->window,
+                                   image->pixmap,
+@@ -1522,7 +1523,7 @@
+                                   divisor,
+                                   remainder, 0, NULL);
+    }
+-   if (image->upload_ptr) {
++   if (image->upload_attached) {
+       /* A failed request never produces Idle. Report the error instead of
+        * waiting for the release of a pixmap that was never submitted. */
+       xcb_generic_error_t *error = xcb_request_check(chain->conn, cookie);
+@@ -1760,7 +1761,7 @@
+
+    VkResult result;
+    if (chain->base.wsi->sw && !chain->has_mit_shm &&
+-       !chain->images[image_index].upload_ptr)
++       !chain->images[image_index].upload_attached)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+       result = x11_present_pixmap(chain, image_index, target_msc, present_mode);
+@@ -2178,6 +2179,14 @@
+ x11_attach_upload(struct x11_swapchain *chain, struct x11_image *image)
+ {
+    const uint32_t pitch = image->base.row_pitches[0];
++   if (image->base.dma_buf_fd >= 0) {
++      if (pitch != chain->extent.width * 4)
++         return false;
++      image->upload_size = chain->base.image_info.linear_size;
++      image->upload_fd = fcntl(image->base.dma_buf_fd, F_DUPFD_CLOEXEC, 0);
++      if (image->upload_fd < 0)
++         return false;
++   }
+    if (image->base.cpu_map != image->upload_ptr ||
+        pitch < chain->extent.width * 4 || pitch % 4 || pitch / 4 > UINT16_MAX ||
+        (uint64_t)pitch * chain->extent.height > image->upload_size)
+@@ -2212,6 +2221,10 @@
+       free(error);
+       return false;
+    }
++   image->upload_attached = true;
++   if (chain->log_present || debug_get_bool_option("MOJITO_WSI_REPORT", false))
++      fprintf(stderr, "x11-shared %ux%u %s\n", chain->extent.width, chain->extent.height,
++              image->base.dma_buf_fd >= 0 ? "dma-buf" : image->upload_copy ? "rows" : "memfd");
+    return true;
+ }
+
+@@ -2227,22 +2240,28 @@
+     * unmapping, including partial allocation and attachment failures. */
+    image->upload_fd = -1;
+    image->upload_ptr = NULL;
+-   result = wsi_create_image(&chain->base, &chain->base.image_info,
+-                             &image->base);
+-   if (chain->base.image_info.alloc_shm == x11_alloc_upload) {
+-      if (result == VK_SUCCESS && image->upload_ptr &&
+-          !x11_attach_upload(chain, image)) {
++   image->upload_attached = false;
++   struct wsi_image_info local = chain->base.image_info;
++   for (;;) {
++      result = wsi_create_image(&chain->base, &local, &image->base);
++      if (local.alloc_shm != x11_alloc_upload)
++         break;
++      if (result == VK_SUCCESS) {
++         if ((!image->upload_ptr && image->base.dma_buf_fd < 0) ||
++             x11_attach_upload(chain, image))
++            break;
+          wsi_destroy_image(&chain->base, &image->base);
+          result = VK_ERROR_INITIALIZATION_FAILED;
+       }
+-      if (result != VK_SUCCESS) {
+-         x11_drop_upload(image);
+-         if (result != VK_ERROR_DEVICE_LOST) {
+-            struct wsi_image_info local = chain->base.image_info;
+-            local.alloc_shm = NULL;
+-            result = wsi_create_image(&chain->base, &local, &image->base);
+-         }
+-      }
++      const bool used_memfd = image->upload_ptr != NULL;
++      x11_drop_upload(image);
++      if (result == VK_ERROR_DEVICE_LOST)
++         break;
++      /* Import or attachment failure can affect just one layout. Retry
++       * once with the sealed host mapping, then use ordinary WSI. */
++      if (!local.alloc_shm_fd || used_memfd)
++         local.alloc_shm = NULL;
++      local.alloc_shm_fd = NULL;
+    }
+    if (result != VK_SUCCESS)
+       return result;
+@@ -2423,7 +2442,7 @@
+ #endif
+    }
+
+-   if (image->upload_ptr) {
++   if (image->upload_attached) {
+       xcb_free_pixmap(chain->conn, image->pixmap);
+       xcb_shm_detach(chain->conn, image->shmseg);
+    }
+@@ -2850,6 +2869,16 @@
+              (shm->major_version > 1 || (shm->major_version == 1 && shm->minor_version >= 2)))
+             cpu_image_params.alloc_shm = x11_alloc_upload;
+          free(shm);
++         if (cpu_image_params.alloc_shm && wsi_device->alloc_x11_dma_buf &&
++             !(pCreateInfo->imageExtent.width % 16) &&
++             debug_get_bool_option("MOJITO_X11_DMABUF", false)) {
++            static const char name[] = "MOJITO-SHM-DMA-BUF-1";
++            xcb_query_extension_reply_t *ext = xcb_query_extension_reply(
++               conn, xcb_query_extension(conn, sizeof(name) - 1, name), NULL);
++            if (ext && ext->present)
++               cpu_image_params.alloc_shm_fd = wsi_device->alloc_x11_dma_buf;
++            free(ext);
++         }
+       }
+       image_params = &cpu_image_params.base;
+    } else {
+@@ -2970,6 +2999,7 @@
+             goto fail_register;
+          }
+          chain->base.image_info.alloc_shm = NULL;
++         chain->base.image_info.alloc_shm_fd = NULL;
+       }
+    }
+    /* Create the graphics context. */

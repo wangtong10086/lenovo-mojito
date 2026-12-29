@@ -1,0 +1,255 @@
+diff --git a/include/immediate_interpreter.h b/include/immediate_interpreter.h
+index 8a8c75bac99acd27558dac087b4a3e9b004d55af..d6b907b3795cac6c0d638b91d5e206f37a0f1258 100644
+--- a/include/immediate_interpreter.h
++++ b/include/immediate_interpreter.h
+@@ -345,6 +345,8 @@ class ImmediateInterpreter : public Interpreter, public PropertyDelegate {
+   FRIEND_TEST(ImmediateInterpreterBottomRightTest, BottomRightClickAreaTest);
+   FRIEND_TEST(ImmediateInterpreterTest, AmbiguousPalmCoScrollTest);
+   FRIEND_TEST(ImmediateInterpreterTest, ChangeTimeoutTest);
++  FRIEND_TEST(ImmediateInterpreterTest, PointerRestartTest);
++  FRIEND_TEST(ImmediateInterpreterTest, ScrollRestartTest);
+   FRIEND_TEST(ImmediateInterpreterTest, ClickTest);
+   FRIEND_TEST(ImmediateInterpreterTest, FlingDepthTest);
+   FRIEND_TEST(ImmediateInterpreterTest, GetGesturingFingersTest);
+@@ -669,6 +671,9 @@ class ImmediateInterpreter : public Interpreter, public PropertyDelegate {
+ 
+   // When fingers leave, we record the time
+   stime_t finger_leave_time_;
++  bool pointer_lift_ = false;
++  bool scroll_lift_ = false;
++  bool scroll_lift_pending_ = false;
+ 
+   // When fingers change, we keep track of where they started.
+   // Map: Finger ID -> (x, y) coordinate
+@@ -825,6 +830,10 @@ class ImmediateInterpreter : public Interpreter, public PropertyDelegate {
+   DoubleProperty move_report_distance_;
+   // Time [s] to block movement after number or identify of fingers change
+   DoubleProperty change_timeout_;
++  // Optional shorter guard for a fresh pointer stroke after a full lift.
++  DoubleProperty pointer_restart_timeout_;
++  // Optional shorter guard for a fresh two-finger scroll after a full lift.
++  DoubleProperty scroll_restart_timeout_;
+   // Time [s] to wait before locking on to a gesture
+   DoubleProperty evaluation_timeout_;
+   // Time [s] to wait before deciding if the pinch zoom is happening.
+diff --git a/src/immediate_interpreter.cc b/src/immediate_interpreter.cc
+index 16b14e6ccb983e5caad929ba25f3cf45ee7a61e2..d7e282d06881cbd1a3f7d24317f2d73f6604ff20 100644
+--- a/src/immediate_interpreter.cc
++++ b/src/immediate_interpreter.cc
+@@ -1050,6 +1050,8 @@ ImmediateInterpreter::ImmediateInterpreter(PropRegistry* prop_reg,
+       move_change_lock_ratio_(prop_reg, "Move Change Lock Ratio", 2.0),
+       move_report_distance_(prop_reg, "Move Report Distance", 0.35),
+       change_timeout_(prop_reg, "Change Timeout", 0.2),
++      pointer_restart_timeout_(prop_reg, "Pointer Restart Timeout", -1.0),
++      scroll_restart_timeout_(prop_reg, "Scroll Restart Timeout", -1.0),
+       evaluation_timeout_(prop_reg, "Evaluation Timeout", 0.15),
+       pinch_evaluation_timeout_(prop_reg, "Pinch Evaluation Timeout", 0.1),
+       thumb_pinch_evaluation_timeout_(prop_reg,
+@@ -1200,6 +1202,34 @@ void ImmediateInterpreter::SyncInterpretImpl(HardwareState& hwstate,
+   if (hwstate.finger_cnt < state_buffer_.Get(1).finger_cnt &&
+       AnyGesturingFingerLeft(hwstate, prev_active_gs_fingers_)) {
+     finger_leave_time_ = hwstate.timestamp;
++    const auto& prev = state_buffer_.Get(1);
++    const bool no_btn = !prev.buttons_down && !sent_button_down_;
++    const bool was_scroll = prev_gesture_type_ == kGestureTypeScroll ||
++        prev_gesture_type_ == kGestureTypeFling;
++    if (prev_gesture_type_ == kGestureTypeMove)
++      scroll_lift_pending_ = false;
++    pointer_lift_ = !hwstate.touch_cnt && prev.finger_cnt == 1 &&
++        prev.touch_cnt == 1 && no_btn &&
++        prev_gesture_type_ == kGestureTypeMove;
++    if (!hwstate.touch_cnt) {
++      scroll_lift_ = no_btn && (was_scroll || scroll_lift_pending_);
++      scroll_lift_pending_ = false;
++    } else if (was_scroll && no_btn && hwstate.touch_cnt == 1) {
++      scroll_lift_ = false;
++      scroll_lift_pending_ = true;
++    } else {
++      scroll_lift_ = false;
++      scroll_lift_pending_ = false;
++    }
++  } else if (!hwstate.touch_cnt && scroll_lift_pending_) {
++    scroll_lift_ = !state_buffer_.Get(1).buttons_down && !sent_button_down_;
++    scroll_lift_pending_ = false;
++  }
++  if (hwstate.touch_cnt > 1 || hwstate.finger_cnt > 1 || hwstate.buttons_down)
++    pointer_lift_ = false;
++  if (hwstate.touch_cnt > 2 || hwstate.finger_cnt > 2 || hwstate.buttons_down) {
++    scroll_lift_ = false;
++    scroll_lift_pending_ = false;
+   }
+ 
+   // Check if clock changed backwards
+@@ -1305,6 +1335,9 @@ void ImmediateInterpreter::ResetTime() {
+   started_moving_time_ = -1.0;
+   gs_changed_time_ = -1.0;
+   finger_leave_time_ = -1.0;
++  pointer_lift_ = false;
++  scroll_lift_ = false;
++  scroll_lift_pending_ = false;
+   tap_to_click_state_entered_ = -1.0;
+   last_movement_timestamp_ = -1.0;
+   pinch_guess_start_ = -1.0;
+@@ -1833,11 +1866,21 @@ void ImmediateInterpreter::UpdateCurrentGestureType(
+     case kGestureTypeFling:
+     case kGestureTypeMove:
+     case kGestureTypeNull:
+-      // When a finger leaves, we hold the gesture processing for
+-      // change_timeout_ time.
++      // A new stroke after completely lifting the pointer finger or both
++      // scroll fingers does not need the 200 ms guard against a remaining
++      // single finger after an asymmetric scroll release.
+       if (hwstate.timestamp < finger_leave_time_ + change_timeout_.val_) {
+-        current_gesture_type_ = kGestureTypeNull;
+-        return;
++        const bool allow_pointer_restart = pointer_lift_ &&
++            hwstate.touch_cnt == 1 && pointer_restart_timeout_.val_ >= 0 &&
++            hwstate.timestamp >= finger_leave_time_ + pointer_restart_timeout_.val_;
++        const bool allow_scroll_restart = scroll_lift_ &&
++            hwstate.touch_cnt == 2 && hwstate.finger_cnt == 2 &&
++            scroll_restart_timeout_.val_ >= 0 &&
++            hwstate.timestamp >= finger_leave_time_ + scroll_restart_timeout_.val_;
++        if (!allow_pointer_restart && !allow_scroll_restart) {
++          current_gesture_type_ = kGestureTypeNull;
++          return;
++        }
+       }
+ 
+       // Scrolling detection for T5R2 devices
+@@ -3186,6 +3229,9 @@ std::optional<Gesture> ImmediateInterpreter::UpdateButtons(
+     // finger_leave_time_ in order to defer any gesture generation
+     // right after it.
+     finger_leave_time_ = hwstate.timestamp;
++    pointer_lift_ = false;
++    scroll_lift_ = false;
++    scroll_lift_pending_ = false;
+   }
+   return result;
+ }
+diff --git a/src/immediate_interpreter_unittest.cc b/src/immediate_interpreter_unittest.cc
+index dd1308359338ce9c9dcbcd378f9a00b68abc4fa9..9cdd99945198c3b168d7653ecc8e0d6225e80a17 100644
+--- a/src/immediate_interpreter_unittest.cc
++++ b/src/immediate_interpreter_unittest.cc
+@@ -3613,6 +3613,122 @@ TEST(ImmediateInterpreterTest, ChangeTimeoutTest) {
+   EXPECT_EQ(nullptr, wrapper.SyncInterpret(hardware_states[8], nullptr));
+ }
+ 
++TEST(ImmediateInterpreterTest, PointerRestartTest) {
++  for (double restart : {-1.0, 0.025}) {
++    ImmediateInterpreter ii(nullptr, nullptr);
++    ii.pointer_restart_timeout_.val_ = restart;
++    HardwareProperties props = {
++        .right = 1000, .bottom = 1000, .res_x = 500, .res_y = 500,
++        .orientation_minimum = -1, .orientation_maximum = 2,
++        .max_finger_cnt = 2, .max_touch_cnt = 5, .is_button_pad = 1};
++    TestInterpreterWrapper wrapper(&ii, &props);
++    FingerState fingers[] = {
++        {0, 0, 0, 0, 21, 0, 30, 30, 2, 0},
++        {0, 0, 0, 0, 21, 0, 10, 10, 1, 0},
++        {0, 0, 0, 0, 21, 0, 20, 10, 1, 0},
++        {0, 0, 0, 0, 21, 0, 20, 20, 1, 0},
++    };
++    auto send = [&](double t, unsigned short count, FingerState* f) {
++      auto hw = make_hwstate(t, 0, count, count, f);
++      return wrapper.SyncInterpret(hw, nullptr);
++    };
++    EXPECT_EQ(nullptr, send(0.10, 1, fingers + 1));
++    ASSERT_NE(nullptr, send(0.12, 1, fingers + 2));
++    EXPECT_EQ(nullptr, send(0.13, 0, nullptr));
++    EXPECT_EQ(nullptr, send(0.18, 1, fingers + 2));
++    Gesture* result = send(0.19, 1, fingers + 1);
++    if (restart < 0) {
++      EXPECT_EQ(nullptr, result);
++    } else {
++      ASSERT_NE(nullptr, result);
++      EXPECT_EQ(kGestureTypeMove, result->type);
++      EXPECT_EQ(-10, result->details.move.dx);
++    }
++
++    // Two fingers becoming one must retain the full change timeout.
++    send(0.5, 0, nullptr);
++    send(1.0, 2, fingers);
++    send(1.1, 1, fingers + 1);
++    EXPECT_EQ(nullptr, send(1.17, 1, fingers + 2));
++    EXPECT_NE(nullptr, send(1.34, 1, fingers + 3));
++  }
++}
++
++TEST(ImmediateInterpreterTest, ScrollRestartTest) {
++  for (double restart : {-1.0, 0.025}) {
++    ImmediateInterpreter ii(nullptr, nullptr);
++    ii.scroll_restart_timeout_.val_ = restart;
++    HardwareProperties props = {
++        .right = 1000, .bottom = 1000, .res_x = 500, .res_y = 500,
++        .orientation_minimum = -1, .orientation_maximum = 2,
++        .max_finger_cnt = 2, .max_touch_cnt = 5, .is_button_pad = 1};
++    TestInterpreterWrapper wrapper(&ii, &props);
++    auto make_pair = [](float y1, float y2, short id1, short id2, FingerState out[2]) {
++      out[0] = {0, 0, 0, 0, 21, 0, 10, y1, id1, 0};
++      out[1] = {0, 0, 0, 0, 21, 0, 30, y2, id2, 0};
++    };
++    auto send = [&](double t, unsigned short count, FingerState* f) {
++      auto hw = make_hwstate(t, 0, count, count, f);
++      return wrapper.SyncInterpret(hw, nullptr);
++    };
++
++    FingerState f[2];
++    // First 2-finger scroll stroke.
++    make_pair(50, 50, 1, 2, f);
++    send(0.10, 2, f);
++    make_pair(40, 40, 1, 2, f);
++    send(0.11, 2, f);
++    make_pair(30, 30, 1, 2, f);
++    Gesture* g1 = send(0.12, 2, f);
++    ASSERT_NE(nullptr, g1);
++    EXPECT_EQ(kGestureTypeScroll, g1->type);
++
++    // Full lift (2 -> 0) followed by a second 2-finger stroke 60 ms later.
++    send(0.13, 0, nullptr);
++    make_pair(50, 50, 3, 4, f);
++    send(0.19, 2, f);
++    make_pair(40, 40, 3, 4, f);
++    send(0.20, 2, f);
++    make_pair(30, 30, 3, 4, f);
++    Gesture* g2 = send(0.21, 2, f);
++    if (restart < 0) {
++      EXPECT_EQ(nullptr, g2);
++    } else {
++      ASSERT_NE(nullptr, g2);
++      EXPECT_EQ(kGestureTypeScroll, g2->type);
++    }
++
++    // Staggered 2 -> 1 -> 0 lift: remaining 1 finger must STILL be blocked,
++    // while a fresh 2-finger stroke after full lift resumes within 60 ms.
++    send(0.60, 0, nullptr);
++    make_pair(50, 50, 5, 6, f);
++    send(1.00, 2, f);
++    make_pair(40, 40, 5, 6, f);
++    send(1.01, 2, f);
++    make_pair(30, 30, 5, 6, f);
++    ASSERT_NE(nullptr, send(1.02, 2, f));
++    // 2 -> 1: remaining finger must not generate a pointer move.
++    FingerState single = {0, 0, 0, 0, 21, 0, 10, 30, 5, 0};
++    send(1.03, 1, &single);
++    single.position_y = 20;
++    EXPECT_EQ(nullptr, send(1.04, 1, &single));
++    // 1 -> 0: full lift completes, then fresh 2-finger stroke 60 ms later.
++    send(1.05, 0, nullptr);
++    make_pair(50, 50, 7, 8, f);
++    send(1.11, 2, f);
++    make_pair(40, 40, 7, 8, f);
++    send(1.12, 2, f);
++    make_pair(30, 30, 7, 8, f);
++    Gesture* g3 = send(1.13, 2, f);
++    if (restart < 0) {
++      EXPECT_EQ(nullptr, g3);
++    } else {
++      ASSERT_NE(nullptr, g3);
++      EXPECT_EQ(kGestureTypeScroll, g3->type);
++    }
++  }
++}
++
+ // Tests that fingers that have been present a while, but are stationary,
+ // can be evaluated multiple times when they start moving.
+ 

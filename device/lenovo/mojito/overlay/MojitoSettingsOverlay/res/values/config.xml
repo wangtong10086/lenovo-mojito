@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Expose 144Hz smooth display toggle in Settings -->
+    <bool name="config_show_smooth_display">true</bool>
+
+    <!-- Local builds are serviced on the paired host. -->
+    <bool name="config_show_system_update_settings">false</bool>
+
+    <!-- ArcSoft Face Unlock AIDL v4 HAL directly opens the front camera via libcamera2ndk_vendor -->
+    <bool name="config_face_enroll_hal_owns_camera">true</bool>
+</resources>

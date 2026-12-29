@@ -1,0 +1,23 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# SM8750P (sun / mojito) Type-C DisplayPort sysfs & DRM DP connector labels.
+# Replaces legacy debugfs mounting with pure Enforcing-safe sysfs access.
+#
+
+genfscon sysfs /devices/platform/soc/af54000.qcom,dp_display u:object_r:sysfs_dp_display:s0
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DP-1 u:object_r:sysfs_drm_dp:s0
+
+# Use literal names in genfscon. ueventd also labels this subtree via file_contexts.
+genfscon sysfs /devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpu_busy_percentage u:object_r:sysfs_mojito_gpu_stats:s0
+genfscon sysfs /devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpu_clock_stats u:object_r:sysfs_mojito_gpu_stats:s0
+genfscon sysfs /kernel/mojito_video_busy u:object_r:sysfs_mojito_gpu_stats:s0
+genfscon sysfs /devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/clock_mhz u:object_r:sysfs_mojito_gpu_stats:s0
+genfscon sysfs /devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/temp u:object_r:sysfs_mojito_gpu_stats:s0
+
+# DRM enumeration in IOKit and native clients.
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/status u:object_r:vendor_mojito_connector_state:s0
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DP-1/enabled u:object_r:vendor_mojito_connector_state:s0
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/enabled u:object_r:vendor_mojito_panel_info:s0
+genfscon sysfs /devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/edid u:object_r:vendor_mojito_panel_info:s0

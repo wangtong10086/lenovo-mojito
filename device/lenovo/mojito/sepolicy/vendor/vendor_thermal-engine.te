@@ -1,0 +1,5 @@
+# thermal-engine-v2 probes read-only OF trip_point_*_hyst nodes O_RDWR
+dontaudit vendor_thermal-engine self:capability dac_override;
+
+# thermal-engine-v2 reads/writes /sys/devices/system/cpu/cpu0/thermal/control
+allow vendor_thermal-engine sysfs_thermal_control:file rw_file_perms;

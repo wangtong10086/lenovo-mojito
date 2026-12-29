@@ -1,0 +1,164 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Vendor domains for all 11 Lenovo custom AIDL HALs verified against
+# TB522FU 2.5.10.076 stock vendor_sepolicy.cil (strictly least-privilege,
+# no broad sysfs write rules; SELinux Enforcing & neverallow clean).
+#
+
+# 1. lenovo.hardware.ai (binary at /vendor/bin/lenovo.hardware.ai-service)
+type hal_lenovoai_default, domain;
+type hal_lenovoai_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovoai_default)
+hal_server_domain(hal_lenovoai_default, hal_lenovoai)
+binder_call(hal_lenovoai_client, hal_lenovoai_server)
+binder_call(hal_lenovoai_server, hal_lenovoai_client)
+hal_attribute_service(hal_lenovoai, hal_lenovoai_service)
+binder_call(hal_lenovoai_server, servicemanager)
+set_prop(hal_lenovoai_default, vendor_hw_ai_prop)
+get_prop(hal_lenovoai_default, vendor_lenovotb_init_prop)
+get_prop(hal_lenovoai_default, vendor_adsprpc_prop)
+allow hal_lenovoai_default self:capability ipc_lock;
+allow hal_lenovoai_default dmabuf_system_heap_device:chr_file { ioctl open read };
+# Note: vendor_xdsp_device is restricted by QCOM sm8750 domain.te neverallow;
+# keep QCOM neverallow intact and use non-secure vendor_dsp_device if needed.
+allow hal_lenovoai_default vendor_dsp_device:chr_file r_file_perms;
+allow hal_lenovoai_default proc_pressure_mem:file rw_file_perms;
+allow hal_lenovoai_default proc_pressure_cpu:file r_file_perms;
+allow hal_lenovoai_default proc_pressure_io:file r_file_perms;
+allow hal_lenovoai_default proc_loadavg:file r_file_perms;
+
+# 2. vendor.lenovo.hardware.battery (v5 — bypass charging & stylus TX telemetry)
+type hal_lenovobattery_default, domain;
+type hal_lenovobattery_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovobattery_default)
+hal_server_domain(hal_lenovobattery_default, hal_lenovobattery)
+binder_call(hal_lenovobattery_client, hal_lenovobattery_server)
+binder_call(hal_lenovobattery_server, hal_lenovobattery_client)
+hal_attribute_service(hal_lenovobattery, hal_lenovobattery_service)
+binder_call(hal_lenovobattery_server, servicemanager)
+get_prop(hal_lenovobattery_default, vendor_battery_debug_prop)
+set_prop(hal_lenovobattery_default, vendor_lgsi_battery_prop)
+allow hal_lenovobattery_default sysfs_pen_battery:dir r_dir_perms;
+allow hal_lenovobattery_default sysfs_pen_battery:file rw_file_perms;
+allow hal_lenovobattery_default sysfs_battery_maintenance:file rw_file_perms;
+allow hal_lenovobattery_default vendor_sysfs_battery_supply:dir r_dir_perms;
+allow hal_lenovobattery_default vendor_sysfs_battery_supply:file rw_file_perms;
+allow hal_lenovobattery_default vendor_sysfs_usb_supply:dir r_dir_perms;
+allow hal_lenovobattery_default vendor_sysfs_usb_supply:file rw_file_perms;
+allow hal_lenovobattery_default sysfs_batteryinfo:dir r_dir_perms;
+allow hal_lenovobattery_default sysfs_batteryinfo:file r_file_perms;
+allow hal_lenovobattery_default sysfs_power:dir r_dir_perms;
+allow hal_lenovobattery_default sysfs_power:file r_file_perms;
+
+# 3. vendor.lenovo.hardware.display
+type hal_lenovodisplay_default, domain;
+type hal_lenovodisplay_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovodisplay_default)
+hal_server_domain(hal_lenovodisplay_default, hal_lenovodisplay)
+binder_call(hal_lenovodisplay_client, hal_lenovodisplay_server)
+binder_call(hal_lenovodisplay_server, hal_lenovodisplay_client)
+hal_attribute_service(hal_lenovodisplay, hal_lenovodisplay_service)
+binder_call(hal_lenovodisplay_server, servicemanager)
+
+# 4. vendor.lenovo.hardware.factory (v3)
+type hal_lenovofactory_default, domain;
+type hal_lenovofactory_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovofactory_default)
+hal_server_domain(hal_lenovofactory_default, hal_lenovofactory)
+binder_call(hal_lenovofactory_client, hal_lenovofactory_server)
+binder_call(hal_lenovofactory_server, hal_lenovofactory_client)
+hal_attribute_service(hal_lenovofactory, hal_lenovofactory_service)
+binder_call(hal_lenovofactory_server, servicemanager)
+set_prop(hal_lenovofactory_default, vendor_lenovotb_init_prop)
+
+# 5. vendor.lenovo.hardware.hyperschedule (v2)
+type hal_lenovohyperschedule_default, domain;
+type hal_lenovohyperschedule_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovohyperschedule_default)
+hal_server_domain(hal_lenovohyperschedule_default, hal_lenovohyperschedule)
+binder_call(hal_lenovohyperschedule_client, hal_lenovohyperschedule_server)
+binder_call(hal_lenovohyperschedule_server, hal_lenovohyperschedule_client)
+hal_attribute_service(hal_lenovohyperschedule, hal_lenovohyperschedule_service)
+binder_call(hal_lenovohyperschedule_server, servicemanager)
+
+# 6. vendor.lenovo.hardware.keyboard (v2 — Pogo Keyboard Pack 17EF:62DA on /dev/ttyHS1)
+type hal_lenovokeyboard_default, domain;
+type hal_lenovokeyboard_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovokeyboard_default)
+hal_server_domain(hal_lenovokeyboard_default, hal_lenovokeyboard)
+binder_call(hal_lenovokeyboard_client, hal_lenovokeyboard_server)
+binder_call(hal_lenovokeyboard_server, hal_lenovokeyboard_client)
+hal_attribute_service(hal_lenovokeyboard, hal_lenovokeyboard_service)
+binder_call(hal_lenovokeyboard_server, servicemanager)
+allow hal_lenovokeyboard_default lenovo_keyboard_device:chr_file rw_file_perms;
+allow hal_lenovokeyboard_default vendor_sysfs_kb:dir r_dir_perms;
+allow hal_lenovokeyboard_default vendor_sysfs_kb:file rw_file_perms;
+
+# 7. vendor.lenovo.hardware.led (v2 — Rear AW22xxx RGB lightring)
+type hal_lenovoled_default, domain;
+type hal_lenovoled_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovoled_default)
+hal_server_domain(hal_lenovoled_default, hal_lenovoled)
+binder_call(hal_lenovoled_client, hal_lenovoled_server)
+binder_call(hal_lenovoled_server, hal_lenovoled_client)
+hal_attribute_service(hal_lenovoled, hal_lenovoled_service)
+binder_call(hal_lenovoled_server, servicemanager)
+allow hal_lenovoled_default sysfs_aw22xxx:dir search;
+allow hal_lenovoled_default sysfs_aw22xxx:file rw_file_perms;
+allow hal_lenovoled_default sysfs_leds:dir search;
+allow hal_lenovoled_default sysfs_leds:file rw_file_perms;
+get_prop(hal_lenovoled_default, lenovo_lgsi_common_prop)
+
+# 8. vendor.lenovo.hardware.performance
+type hal_lenovoperformance_default, domain;
+type hal_lenovoperformance_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovoperformance_default)
+hal_server_domain(hal_lenovoperformance_default, hal_lenovoperformance)
+binder_call(hal_lenovoperformance_client, hal_lenovoperformance_server)
+binder_call(hal_lenovoperformance_server, hal_lenovoperformance_client)
+hal_attribute_service(hal_lenovoperformance, hal_lenovoperformance_service)
+binder_call(hal_lenovoperformance_server, servicemanager)
+allow hal_lenovoperformance_default sysfs_devices_system_cpu:file rw_file_perms;
+allow hal_lenovoperformance_default sysfs_thermal_control:file rw_file_perms;
+allow hal_lenovoperformance_default vendor_sysfs_kgsl:file rw_file_perms;
+
+# 9. vendor.lenovo.hardware.touchscreen (v7 — Novatek NT36536E + Tab Pen Pro 2)
+type hal_lenovotouchscreen_default, domain;
+type hal_lenovotouchscreen_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovotouchscreen_default)
+hal_server_domain(hal_lenovotouchscreen_default, hal_lenovotouchscreen)
+binder_call(hal_lenovotouchscreen_client, hal_lenovotouchscreen_server)
+binder_call(hal_lenovotouchscreen_server, hal_lenovotouchscreen_client)
+hal_attribute_service(hal_lenovotouchscreen, hal_lenovotouchscreen_service)
+binder_call(hal_lenovotouchscreen_server, servicemanager)
+get_prop(hal_lenovotouchscreen_default, lenovo_pen_high_touch_polling_prop)
+allow hal_lenovotouchscreen_default proc_pen:file rw_file_perms;
+allow hal_lenovotouchscreen_default vendor_proc_tp:file rw_file_perms;
+allow hal_lenovotouchscreen_default lenovo_device:chr_file r_file_perms;
+
+# 10. vendor.lenovo.hardware.ufs
+type hal_lenovoufs_default, domain;
+type hal_lenovoufs_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovoufs_default)
+hal_server_domain(hal_lenovoufs_default, hal_lenovoufs)
+binder_call(hal_lenovoufs_client, hal_lenovoufs_server)
+binder_call(hal_lenovoufs_server, hal_lenovoufs_client)
+hal_attribute_service(hal_lenovoufs, hal_lenovoufs_service)
+binder_call(hal_lenovoufs_server, servicemanager)
+allow hal_lenovoufs_default sysfs_devices_system_cpu:file rw_file_perms;
+allow hal_lenovoufs_default vendor_sysfs_devfreq:dir search;
+allow hal_lenovoufs_default vendor_sysfs_scsi_host:file rw_file_perms;
+allow hal_lenovoufs_default sysfs_fs_f2fs:dir search;
+allow hal_lenovoufs_default sysfs_fs_f2fs:file rw_file_perms;
+
+# 11. vendor.lenovo.hardware.usb
+type hal_lenovousb_default, domain;
+type hal_lenovousb_default_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_lenovousb_default)
+hal_server_domain(hal_lenovousb_default, hal_lenovousb)
+binder_call(hal_lenovousb_client, hal_lenovousb_server)
+binder_call(hal_lenovousb_server, hal_lenovousb_client)
+hal_attribute_service(hal_lenovousb, hal_lenovousb_service)
+binder_call(hal_lenovousb_server, servicemanager)

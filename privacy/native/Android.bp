@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_headers {
+    name: "mojito-privacy-native-headers",
+    export_include_dirs: ["."],
+    visibility: [
+        "//vendor/mojito/privacy:__subpackages__",
+        "//frameworks/av:__subpackages__",
+        "//frameworks/native:__subpackages__",
+    ],
+}

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Public, read-only feature-presence property readable by system/vendor/app processes.
+# Also registered in private/compat/{202404,202504}/*.ignore.cil for GRF compatibility.
+system_public_prop(mojito_environment_enabled_prop)
+get_prop(domain, mojito_environment_enabled_prop)

@@ -1,0 +1,886 @@
+diff --git a/CFAttributedString.c b/CFAttributedString.c
+index 3482833..efc3462 100644
+--- a/CFAttributedString.c
++++ b/CFAttributedString.c
+@@ -237,6 +237,10 @@ static void _CFRunArrayInsert(__CFAttributedString *attrStr, CFDictionaryRef dic
+             {
+                 indexArray[i] = indexArray[rangeLimit];
+             }
++            // A split still owns the prefix. Otherwise the next run has
++            // replaced every reference to the old item and its attributes.
++            if (!split)
++                _CFRunArrayItemDestroy(ptr);
+             break; // CLEANUP
+         }
+         else
+diff --git a/CFRunLoop.c b/CFRunLoop.c
+index 3fcdf19..7eef2d0 100644
+--- a/CFRunLoop.c
++++ b/CFRunLoop.c
+@@ -546,6 +546,9 @@ struct __CFRunLoopMode {
+     CFMutableArrayRef _timers;
+     CFMutableDictionaryRef _portToV1SourceMap;
+     __CFPortSet _portSet;
++#if defined(DARLING) && !DARLING_NO_LIBDISPATCH
++    mach_port_name_t _dispatchMember;
++#endif
+     CFIndex _observerMask;
+ #if USE_DISPATCH_SOURCE_FOR_TIMERS
+     dispatch_source_t _timerSource;
+@@ -800,6 +803,9 @@ static CFRunLoopModeRef __CFRunLoopFindMode(CFRunLoopRef rl, CFStringRef modeNam
+     rlm->_timers = NULL;
+     rlm->_observerMask = 0;
+     rlm->_portSet = __CFPortSetAllocate();
++#if defined(DARLING) && !DARLING_NO_LIBDISPATCH
++    rlm->_dispatchMember = MACH_PORT_NULL;
++#endif
+     rlm->_timerSoftDeadline = UINT64_MAX;
+     rlm->_timerHardDeadline = UINT64_MAX;
+     
+@@ -2501,11 +2507,24 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+ 	__CFRunLoopSetSleeping(rl);
+ 	// do not do any user callouts after this point (after notifying of sleeping)
+ 
+-        // Must push the local-to-this-activation ports in on every loop
+-        // iteration, as this mode could be run re-entrantly and we don't
+-        // want these ports to get serviced.
+-
++#if defined(DARLING) && !DARLING_NO_LIBDISPATCH
++        // Each insert/extract is a synchronous RPC to darlingserver. The
++        // wait set belongs to the mode and has a single waiting thread.
++        // Reconcile *after* before-wait observers, even in a nested run:
++        // a dispatch callback reentering this mode must first remove the
++        // main queue port. The next eligible wait will put it back.
++        // Direct nonblocking polls above retain their original priority.
++        if (rlm->_dispatchMember != dispatchPort) {
++            if (rlm->_dispatchMember != MACH_PORT_NULL) {
++                __CFPortSetRemove(rlm->_dispatchMember, waitSet);
++                rlm->_dispatchMember = MACH_PORT_NULL;
++            }
++            if (dispatchPort != MACH_PORT_NULL && __CFPortSetInsert(dispatchPort, waitSet) == KERN_SUCCESS)
++                rlm->_dispatchMember = dispatchPort;
++        }
++#else
+         __CFPortSetInsert(dispatchPort, waitSet);
++#endif
+ #if DARLING_NO_LIBDISPATCH
+         if (MACH_PORT_NULL != timeoutPort) __CFPortSetInsert(timeoutPort, waitSet);
+ #endif
+@@ -2563,12 +2582,9 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+ 
+         rl->_sleepTime += (poll ? 0.0 : (CFAbsoluteTimeGetCurrent() - sleepStart));
+ 
+-        // Must remove the local-to-this-activation ports in on every loop
+-        // iteration, as this mode could be run re-entrantly and we don't
+-        // want these ports to get serviced. Also, we don't want them left
+-        // in there if this function returns.
+-
++#if !defined(DARLING) || DARLING_NO_LIBDISPATCH
+         __CFPortSetRemove(dispatchPort, waitSet);
++#endif
+ #if DARLING_NO_LIBDISPATCH
+         if (MACH_PORT_NULL != timeoutPort) __CFPortSetRemove(timeoutPort, waitSet);
+ #endif
+diff --git a/NSArray.m b/NSArray.m
+index d404519..f443fb2 100644
+--- a/NSArray.m
++++ b/NSArray.m
+@@ -390,9 +390,20 @@ static NSArray *__NSArraySortedFromRange(NSArray *array, NSRange range, NSUInteg
+ 
+ - (void)addObjectsFromArray:(NSArray *)other
+ {
+-    for (id obj in other)
++    // Appending to self, or reentering through a subclass's insertion
++    // primitive, may invalidate the source's fast-enumeration buffer.
++    // Keep a shallow snapshot alive across all insertions and exceptions.
++    NSArray *snapshot = [other copy];
++    @try
+     {
+-        [self addObject:obj];
++        for (id obj in snapshot)
++        {
++            [self addObject:obj];
++        }
++    }
++    @finally
++    {
++        [snapshot release];
+     }
+ }
+ 
+diff --git a/NSAttributedString.m b/NSAttributedString.m
+index a31ab24..53c8a70 100644
+--- a/NSAttributedString.m
++++ b/NSAttributedString.m
+@@ -58,11 +58,16 @@ static BOOL _rangeCheckIndex(__NSCFAttributedString *self, NSUInteger index)
+ - (void)removeAttribute:(NSString *)name range:(NSRange)range
+ {
+     RANGE_CHECK_RANGE();
++    if (range.length == 0 || name == nil)
++        return;
+     CFAttributedStringRemoveAttribute((CFMutableAttributedStringRef)self, CFRangeMake(range.location, range.length), (CFStringRef) name);
+ }
+ 
+ - (void)addAttribute:(NSString *)name value:(id)value range:(NSRange)range
+ {
++    RANGE_CHECK_RANGE();
++    if (range.length == 0 || name == nil || value == nil)
++        return;
+     NSDictionary *d = [NSDictionary dictionaryWithObject:value forKey:name];
+     [self addAttributes:d range:range];
+ }
+@@ -70,6 +75,8 @@ static BOOL _rangeCheckIndex(__NSCFAttributedString *self, NSUInteger index)
+ - (void)addAttributes:(NSDictionary *)attrs range:(NSRange)range
+ {
+     RANGE_CHECK_RANGE();
++    if (range.length == 0 || attrs == nil)
++        return;
+     CFAttributedStringSetAttributes((CFMutableAttributedStringRef)self, CFRangeMake(range.location, range.length), (CFDictionaryRef)attrs, false);
+ }
+ 
+@@ -101,6 +108,8 @@ static BOOL _rangeCheckIndex(__NSCFAttributedString *self, NSUInteger index)
+ - (void)setAttributes:(NSDictionary *)attributes range:(NSRange)range
+ {
+     RANGE_CHECK_RANGE();
++    if (range.length == 0)
++        return;
+     CFAttributedStringSetAttributes((CFMutableAttributedStringRef)self, CFRangeMake(range.location, range.length), (CFDictionaryRef)attributes, true);
+ }
+ 
+diff --git a/NSCache.m b/NSCache.m
+index 1515775..c7d2ffc 100644
+--- a/NSCache.m
++++ b/NSCache.m
+@@ -7,6 +7,7 @@
+ 
+ #import <CoreFoundation/CoreFoundation.h>
+ #include "CFOnce.h"
++#include "CFBasicHash.h"
+ #import <CoreFoundation/CFNotificationCenter.h>
+ #import <Foundation/Foundation.h>
+ #import <libkern/OSAtomic.h>
+@@ -74,7 +75,9 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+ static pthread_mutex_t sLiveCachesLock = PTHREAD_MUTEX_INITIALIZER;
+ static CFMutableDictionaryRef sLiveCaches = NULL;
+
+-@interface NSCache ()
++@interface NSCache () {
++    CFIndex _evictionCursor;
++}
+ - (BOOL)evictsObjectsWhenApplicationEntersBackground;
+ - (void)setEvictsObjectsWhenApplicationEntersBackground:(BOOL)evicts;
+ - (void)_didEnterBackgroundNotification:(NSNotification *)note;
+@@ -290,8 +293,6 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+     // and is evicted by the lookup (black-box observation; test: tests/nscache-evicts-discarded-content.m).
+ 
+     CFIndex count = 0;
+-    id *keys;
+-    _NSCacheObject **caches;
+     OSSpinLockLock(&_accessLock);
+     if (_costLimit == 0 && _countLimit == 0)
+     {
+@@ -300,8 +301,7 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+     }
+     
+     count = CFDictionaryGetCount(_objects);
+-    CFIndex storedCount = count;
+-    if (count == 0)
++    if (count == 0 || (_costLimit == 0 && count < _countLimit))
+     {
+         OSSpinLockUnlock(&_accessLock);
+         return;
+@@ -324,59 +324,51 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+         return;
+     }
+     
+-    NSMutableArray *keysToRemove = [[NSMutableArray alloc] initWithCapacity:count];
+-    
+-    keys = malloc(sizeof(id) * count);
+-    caches = malloc(sizeof(_NSCacheObject *) * count);
+-    CFDictionaryGetKeysAndValues(_objects, (const void **)keys, (const void **)caches);
+-    
+-    NSInteger countToRemove = 0;
+-
+-    if (_countLimit != 0 &&  count > _countLimit)
+-    {
++    __block NSInteger countToRemove = 0;
++    if (_countLimit && count > _countLimit)
+         countToRemove = count - _countLimit;
+-    }
+-    
+-    NSInteger costToRemove = 0;
+-
+-    if (_costLimit != 0 &&  projectedCost > _costLimit)
+-    {
++    __block NSInteger costToRemove = 0;
++    if (_costLimit && projectedCost > _costLimit)
+         costToRemove = projectedCost - _costLimit;
+-    }
+-    
+-    // the incoming object is counted in count but is not in the dictionary yet, so only storedCount slots are filled
+-    for(CFIndex i = 0; i < storedCount; i++)
+-    {
+-        _NSCacheObject *cacheObject = caches[i];
+
+-        if (cacheObject == replaced)
+-        {
+-            // already left out of projectedCost and count: the incoming object takes its place
++    // Evicting from bucket zero on every insert pins the upper buckets and
++    // creates long linear probe chains. Rotate under the dictionary lock.
++    // For a single victim, give a recently read entry one second chance.
++    // A batch visits each bucket at most once and cannot select duplicates.
++    NSMutableArray *keysToRemove = [[NSMutableArray alloc] initWithCapacity:countToRemove];
++    CFConstBasicHashRef table = (CFConstBasicHashRef)_objects;
++    CFIndex capacity = CFBasicHashGetNumBuckets(table);
++    BOOL secondChance = countToRemove == 1 && costToRemove == 0;
++    CFIndex remaining = capacity;
++    if (_evictionCursor >= capacity)
++        _evictionCursor = 0;
++    while (countToRemove > 0 || costToRemove > 0) {
++        if (remaining == 0) {
++            if (!secondChance)
++                break;
++            remaining = capacity;
++            secondChance = NO;
++        }
++        --remaining;
++        CFBasicHashBucket bucket = CFBasicHashGetBucket(table, _evictionCursor);
++        if (++_evictionCursor == capacity)
++            _evictionCursor = 0;
++        if (!bucket.count)
++            continue;
++        _NSCacheObject *entry = (_NSCacheObject *)bucket.weak_value;
++        if (entry == replaced)
++            continue;
++        if (secondChance && entry->_accessCount) {
++            entry->_accessCount = 0;
+             continue;
+         }
+-
++        [keysToRemove addObject:entry.key];
+         if (countToRemove > 0)
+-        {
+-            countToRemove--;
+-            costToRemove -= cacheObject->_cost;
+-            [keysToRemove addObject:cacheObject.key];
+-        }
+-        else if (costToRemove > 0)
+-        {
+-            costToRemove -= cacheObject->_cost;
+-            [keysToRemove addObject:cacheObject.key];
+-        }
+-        else
+-        {
+-            break;
+-        }
++            --countToRemove;
++        costToRemove -= entry->_cost;
+     }
+-    
+-    free(keys);
+-    free(caches);
+-    
+     OSSpinLockUnlock(&_accessLock);
+-    
++
+     for (id key in keysToRemove)
+     {
+         [self removeObjectForKey:key];
+@@ -502,6 +494,7 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+
+     if (CFDictionaryGetValueIfPresent(_objects,key,(const void **)&cacheObject))
+     {
++        cacheObject->_accessCount = 1;
+         [cacheObject retain];
+         returnValue = [cacheObject.object retain];
+     }
+diff --git a/NSCharacterSet.m b/NSCharacterSet.m
+index 0a9f510..b27f877 100644
+--- a/NSCharacterSet.m
++++ b/NSCharacterSet.m
+@@ -9,6 +9,8 @@
+ #import <dispatch/dispatch.h>
+ #endif
+ #import <Foundation/NSCharacterSet.h>
++#import <objc/runtime.h>
++#include <pthread.h>
+ #import "NSCFType.h"
+ #import "CFInternal.h"
+ #import "NSObjectInternal.h"
+@@ -174,9 +176,47 @@ CF_PRIVATE
+     return [(NSCharacterSet *)CFCharacterSetCreateWithCharactersInRange(kCFAllocatorDefault, CFRangeMake(range.location, range.length)) autorelease];
+ }
+ 
++// Restrict reuse to short ASCII literals. Encode the full value including
++// length and embedded zeroes, without keeping a pointer into a loaded image.
++static uint64_t literalSetKey(NSString *string) {
++    if (object_getClass(string) != object_getClass(@"a"))
++        return 0;
++    NSUInteger length = [string length];
++    if (!length || length > 8 || CFAllocatorGetDefault() != kCFAllocatorSystemDefault)
++        return 0;
++    UniChar text[8];
++    CFStringGetCharacters((CFStringRef)string, CFRangeMake(0, length), text);
++    uint64_t key = 1;
++    for (NSUInteger i = 0; i < length; ++i) {
++        if (text[i] > 127)
++            return 0;
++        key = (key << 7) | text[i];
++    }
++    return key;
++}
++
+ + (NSCharacterSet *)characterSetWithCharactersInString:(NSString *)string
+ {
+-    return [(NSCharacterSet *)CFCharacterSetCreateWithCharactersInString(kCFAllocatorDefault, (CFStringRef)string) autorelease];
++    // Each returned object must survive further calls in the same pool
++    // even if the slot is reused. Mutable factories still make their copy.
++    static struct { uint64_t key; NSCharacterSet *set; } literals[16];
++    static unsigned next;
++    uint64_t key = pthread_main_np() ? literalSetKey(string) : 0;
++    if (key) {
++        for (unsigned i = 0; i < 16; ++i)
++            if (literals[i].key == key)
++                return [[literals[i].set retain] autorelease];
++    }
++    NSCharacterSet *set = (NSCharacterSet *)CFCharacterSetCreateWithCharactersInString(
++        kCFAllocatorDefault, (CFStringRef)string);
++    if (key && set) {
++        unsigned i = next++ % 16;
++        NSCharacterSet *old = literals[i].set;
++        literals[i].set = [set retain];
++        literals[i].key = key;
++        [old release];
++    }
++    return [set autorelease];
+ }
+ 
+ + (NSCharacterSet *)characterSetWithBitmapRepresentation:(NSData *)data
+@@ -297,6 +337,11 @@ static CFCharacterSetRef CreateCharacterSetFromArchive(NSCoder *coder)
+     else if ([coder containsValueForKey:@"NSString"])
+     {
+         NSString *string = [coder decodeObjectOfClass:objc_lookUpClass("NSString") forKey:@"NSString"];
++        // A non-strict keyed decoder can return a scalar for a string field.
++        if (string != nil && ![string isKindOfClass:objc_lookUpClass("NSString")])
++        {
++            return NULL;
++        }
+         // QUIRK: the empty set is archived with a nil string under NSString, so a nil value
+         // is an empty set unless decoding failed (a coder that records failures says so).
+         // Not documented. Evidence: black-box observation on macOS 26.7.3 (tier 2), MC26.13.
+diff --git a/NSDictionary.m b/NSDictionary.m
+index 8d99663..3c85e7d 100644
+--- a/NSDictionary.m
++++ b/NSDictionary.m
+@@ -1333,6 +1333,35 @@ static NSString *_getDescription(id obj, id locale, int level)
+ 
+ @implementation __NSCFDictionary
+ 
++// CFBasicHash enumerates buckets in the same order for both outputs. For
++// small concrete dictionaries, form a single immutable snapshot directly.
++// Subclasses can override enumeration or lookup, so use the generic path.
++static NSArray *smallDictionarySnapshot(__NSCFDictionary *dict, BOOL keys)
++{
++    if (object_getClass(dict) != [__NSCFDictionary class])
++        return nil;
++    id items[64];
++    CFDictionaryRef cf = (CFDictionaryRef)dict;
++    CFIndex count = CFDictionaryGetCount(cf);
++    if ((NSUInteger)count > sizeof(items) / sizeof(*items))
++        return nil;
++    if (!count)
++        return [NSArray array];
++    CFDictionaryGetKeysAndValues(cf, keys ? (const void **)items : NULL,
++                                keys ? NULL : (const void **)items);
++    return [NSArray arrayWithObjects:items count:count];
++}
++
++- (NSArray *)allKeys
++{
++    return smallDictionarySnapshot(self, YES) ?: [super allKeys];
++}
++
++- (NSArray *)allValues
++{
++    return smallDictionarySnapshot(self, NO) ?: [super allValues];
++}
++
+ + (BOOL)automaticallyNotifiesObserversForKey:(NSString *)key
+ {
+     return NO;
+diff --git a/NSError.m b/NSError.m
+index f207c5b..3618653 100644
+--- a/NSError.m
++++ b/NSError.m
+@@ -132,6 +132,13 @@ static id userInfoValue(NSError *error, NSString *key)
+     return self;
+ }
+ 
++- (void)dealloc
++{
++    [_domain release];
++    [_userInfo release];
++    [super dealloc];
++}
++
+ - (NSString *)domain
+ {
+     return _domain;
+diff --git a/NSString.m b/NSString.m
+index 793db53..f1fde04 100644
+--- a/NSString.m
++++ b/NSString.m
+@@ -307,6 +307,27 @@ static inline void __NSCFStringGetBounds(__NSCFString *self, SEL _cmd, NSUIntege
+ 
+ - (id)substringWithRange:(NSRange)range
+ {
++    // Parsers take many one-character substrings, including from mutable
++    // strings. Intern only the immutable ASCII value, never the source.
++    if (range.length == 1 && range.location < (NSUInteger)CFStringGetLength((CFStringRef)self) &&
++        CFAllocatorGetDefault() == kCFAllocatorSystemDefault) {
++        UniChar ch = CFStringGetCharacterAtIndex((CFStringRef)self, range.location);
++        if (ch < 128) {
++            static CFStringRef values[128];
++            CFStringRef old = __atomic_load_n(&values[ch], __ATOMIC_ACQUIRE);
++            if (!old) {
++                CFStringRef created = CFStringCreateWithCharacters(kCFAllocatorSystemDefault, &ch, 1);
++                if (!created)
++                    return nil;
++                if (__atomic_compare_exchange_n(&values[ch], &old, created, false,
++                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++                    old = created;
++                else
++                    CFRelease(created);
++            }
++            return (id)old;
++        }
++    }
+     return [(__NSCFString *)CFStringCreateWithSubstring(kCFAllocatorDefault, (CFStringRef)self, CFRangeMake(range.location, range.length)) autorelease];
+ }
+ 
+diff --git a/tests/array-append-snapshot.m b/tests/array-append-snapshot.m
+new file mode 100644
+index 0000000..edb3d4d
+--- /dev/null
++++ b/tests/array-append-snapshot.m
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: MIT
++#import <Foundation/Foundation.h>
++#include <stdio.h>
++
++static int failures, live;
++#define CHECK(x) do { if (!(x)) { failures++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); } } while (0)
++
++@interface AppendToken : NSObject
++@end
++@implementation AppendToken
++- (id)init {
++    if ((self = [super init])) live++;
++    return self;
++}
++- (void)dealloc {
++    live--;
++    [super dealloc];
++}
++@end
++
++// A destination's primitive can reenter user code and mutate the source.
++@interface AppendTarget : NSMutableArray {
++    NSMutableArray *_items;
++@public
++    NSMutableArray *source;
++    BOOL reject;
++}
++@end
++@implementation AppendTarget
++- (id)init {
++    if ((self = [super init])) _items = [NSMutableArray new];
++    return self;
++}
++- (NSUInteger)count { return [_items count]; }
++- (id)objectAtIndex:(NSUInteger)i { return [_items objectAtIndex:i]; }
++- (void)insertObject:(id)obj atIndex:(NSUInteger)i {
++    [source removeAllObjects];
++    if (reject) [NSException raise:@"AppendRejected" format:@"test"];
++    [_items insertObject:obj atIndex:i];
++}
++- (void)dealloc {
++    [_items release];
++    [super dealloc];
++}
++@end
++
++static void alias(NSUInteger count) {
++    NSMutableArray *array = [NSMutableArray new];
++    for (NSUInteger i = 0; i < count; ++i)
++        [array addObject:[NSNumber numberWithUnsignedInteger:i]];
++    @try {
++        [array addObjectsFromArray:array];
++        CHECK([array count] == 2 * count);
++        for (NSUInteger i = 0; i < count; ++i)
++            CHECK([array objectAtIndex:i] == [array objectAtIndex:count + i]);
++    } @catch (NSException *e) {
++        fprintf(stderr, "self append %lu raised %s\n", (unsigned long)count, [[e name] UTF8String]);
++        failures++;
++    }
++    [array release];
++}
++
++static void reenter(BOOL reject) {
++    NSMutableArray *from = [NSMutableArray new];
++    AppendTarget *to = [AppendTarget new];
++    to->source = from;
++    to->reject = reject;
++    id a = [AppendToken new], b = [AppendToken new];
++    [from addObject:a];
++    [from addObject:b];
++    [from addObject:a];
++    [a release];
++    [b release];
++    BOOL caught = NO;
++    @try {
++        [to addObjectsFromArray:from];
++        CHECK([to count] == 3 && [to objectAtIndex:0] == a &&
++              [to objectAtIndex:1] == b && [to objectAtIndex:2] == a);
++    } @catch (NSException *e) {
++        caught = YES;
++        CHECK([[e name] isEqual:@"AppendRejected"]);
++    }
++    CHECK(reject == caught);
++    CHECK([from count] == 0);
++    [to release];
++    [from release];
++    CHECK(live == 0);
++}
++
++int main(void) {
++    @autoreleasepool {
++        for (NSUInteger i = 0; i < 4; ++i) alias(i);
++        alias(256);
++        alias(257);
++        alias(8193);
++        reenter(NO);
++        reenter(YES);
++        NSMutableArray *a = [NSMutableArray arrayWithObject:@1];
++        [a addObjectsFromArray:nil];
++        [a addObjectsFromArray:@[]];
++        [a addObjectsFromArray:@[@2, @3]];
++        CHECK(([a isEqual:@[@1, @2, @3]]));
++        BOOL caught = NO;
++        @try {
++            for (id obj in a) [a addObject:obj];
++        } @catch (NSException *e) {
++            CHECK([[e name] isEqual:NSGenericException]);
++            caught = YES;
++        }
++        CHECK(caught);
++        printf("%s array append (%d failures)\n", failures ? "FAIL" : "PASS", failures);
++        return failures != 0;
++    }
++}
+diff --git a/tests/cf-merge-release.m b/tests/cf-merge-release.m
+new file mode 100644
+index 0000000..a4690db
+--- /dev/null
++++ b/tests/cf-merge-release.m
+@@ -0,0 +1,42 @@
++// Verify both merging an entire run into its successor and merging only a suffix.
++#import <Foundation/Foundation.h>
++#import <CoreFoundation/CoreFoundation.h>
++#include <stdio.h>
++
++static int freed;
++@interface RunMarker : NSObject
++@end
++@implementation RunMarker
++- (void)dealloc {
++    ++freed;
++    [super dealloc];
++}
++@end
++
++static int checkMerge(BOOL split) {
++    freed = 0;
++    int valid, retained;
++    @autoreleasepool {
++        NSMutableAttributedString *s = [[NSMutableAttributedString alloc] initWithString:@"abcd"];
++        RunMarker *marker = [RunMarker new];
++        [s addAttribute:@"v" value:marker range:NSMakeRange(0, 2)];
++        [marker release];
++        [s addAttribute:@"v" value:@42 range:NSMakeRange(2, 2)];
++        [s addAttribute:@"v" value:@42 range:NSMakeRange(split, 2 - split)];
++        NSRange run;
++        valid = [[s attribute:@"v" atIndex:1 effectiveRange:&run] isEqual:@42] &&
++                NSEqualRanges(run, NSMakeRange(split, 4 - split));
++        retained = !split || ([s attribute:@"v" atIndex:0 effectiveRange:NULL] == marker && freed == 0);
++        [s release];
++    }
++    printf("%s split=%d valid=%d retained=%d freed=%d\n",
++           valid && retained && freed == 1 ? "PASS" : "FAIL", split, valid, retained, freed);
++    return !(valid && retained && freed == 1);
++}
++int main(void) {
++    @autoreleasepool {
++        int failures = checkMerge(NO);
++        failures += checkMerge(YES);
++        return failures;
++    }
++}
+diff --git a/tests/cfrunloop_main_queue.c b/tests/cfrunloop_main_queue.c
+index d79af2b..9b29965 100644
+--- a/tests/cfrunloop_main_queue.c
++++ b/tests/cfrunloop_main_queue.c
+@@ -112,6 +112,17 @@ int main(void)
+ 	CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+ 	CHECK(order_n == 3 && order[0] == 1 && order[1] == 2 && order[2] == 3, "4: nested run serviced the main queue");
+ 
++	// The nested wait above detached the main port. Alternate two common
++	// modes, with one delayed block per sleep. Both cached wait sets must
++	// continue waking, and neither may run the same work twice.
++	for (int i = 0; i < 8; ++i) {
++		ran = 0;
++		submit_later(20000);
++		t0 = now();
++		CFRunLoopRunInMode(i % 2 ? custom : kCFRunLoopDefaultMode, 1, true);
++		CHECK(ran == 1 && now() - t0 < .8, "5: lost wake after changing common modes");
++	}
++
+ 	CFRelease(keep);
+ 	if (!failures)
+ 		puts("PASS");
+diff --git a/tests/dictionary-snapshots.m b/tests/dictionary-snapshots.m
+new file mode 100644
+index 0000000..c88818e
+--- /dev/null
++++ b/tests/dictionary-snapshots.m
+@@ -0,0 +1,75 @@
++// Verify the order and ownership of concrete dictionary snapshots, including
++// collisions, deleted buckets, repeated values, and the small-buffer boundary.
++#import <Foundation/Foundation.h>
++#import <objc/runtime.h>
++#include <stdio.h>
++
++static unsigned failures;
++#define EXPECT(x) do { if (!(x)) { ++failures; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); } } while (0)
++
++@interface BucketKey : NSObject <NSCopying>
++@end
++@implementation BucketKey
++- (NSUInteger)hash { return 7; }
++- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
++@end
++
++static void checkContents(NSDictionary *d) {
++    NSArray *keys = [d allKeys];
++    NSArray *values = [d allValues];
++    EXPECT([keys count] == [d count]);
++    EXPECT([values count] == [d count]);
++    NSUInteger i = 0;
++    for (id key in d) {
++        EXPECT([keys objectAtIndex:i] == key);
++        EXPECT([values objectAtIndex:i] == [d objectForKey:key]);
++        ++i;
++    }
++    EXPECT(i == [d count]);
++}
++
++static void checkOwnership(void) {
++    id weakKey = nil, weakValue = nil;
++    NSArray *keys, *values;
++    @autoreleasepool {
++        NSMutableDictionary *d = [NSMutableDictionary dictionary];
++        BucketKey *key = [[BucketKey new] autorelease];
++        NSObject *value = [[NSObject new] autorelease];
++        [d setObject:value forKey:key];
++        objc_initWeak(&weakKey, key);
++        objc_initWeak(&weakValue, value);
++        keys = [[d allKeys] retain];
++        values = [[d allValues] retain];
++        [d removeAllObjects];
++    }
++    EXPECT(weakKey && [keys objectAtIndex:0] == weakKey);
++    EXPECT(weakValue && [values objectAtIndex:0] == weakValue);
++    [keys release];
++    [values release];
++    EXPECT(!weakKey && !weakValue);
++    objc_destroyWeak(&weakValue);
++    objc_destroyWeak(&weakKey);
++}
++
++int main(void) {
++    @autoreleasepool {
++        const unsigned counts[] = {0, 1, 2, 13, 31, 32, 63, 64, 65, 127, 257};
++        for (unsigned i = 0; i < sizeof(counts)/sizeof(*counts); ++i) {
++            @autoreleasepool {
++                NSMutableDictionary *d = [NSMutableDictionary dictionary];
++                for (unsigned j = 0; j < counts[i] + 3; ++j) {
++                    BucketKey *key = [[BucketKey new] autorelease];
++                    [d setObject:@(j % 5) forKey:key];
++                }
++                NSArray *all = [d allKeys];
++                for (unsigned j = 0; j < 3; ++j)
++                    [d removeObjectForKey:[all objectAtIndex:j]];
++                checkContents(d);
++                checkContents([[d copy] autorelease]);
++            }
++        }
++        checkOwnership();
++        printf("%s dictionary snapshots (%u failures)\n", failures ? "FAIL" : "PASS", failures);
++        return failures != 0;
++    }
++}
+diff --git a/tests/error-owned-fields.m b/tests/error-owned-fields.m
+new file mode 100644
+index 0000000..99ee994
+--- /dev/null
++++ b/tests/error-owned-fields.m
+@@ -0,0 +1,50 @@
++// Manual retain/release. A copied error can outlive its caller's dictionary.
++#import <Foundation/Foundation.h>
++#import <CoreFoundation/CoreFoundation.h>
++#import <objc/runtime.h>
++#include <stdio.h>
++
++@interface ErrorPayload : NSObject
++@end
++@implementation ErrorPayload
++@end
++
++static int checkError(BOOL useCF) {
++    id weakPayload = nil;
++    NSError *copy;
++    @autoreleasepool {
++        ErrorPayload *payload = [[ErrorPayload new] autorelease];
++        objc_initWeak(&weakPayload, payload);
++        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:payload forKey:@"payload"];
++        NSMutableString *domain = [NSMutableString stringWithString:@"test.domain"];
++        NSError *e;
++        if (useCF) {
++            e = (NSError *)CFErrorCreate(NULL, (CFStringRef)domain, 73, (CFDictionaryRef)info);
++        } else {
++            e = [[NSError alloc] initWithDomain:domain code:73 userInfo:info];
++        }
++        [domain appendString:@".changed"];
++        [info removeAllObjects];
++        copy = [e copy];
++        [e release];
++    }
++    int ok;
++    @autoreleasepool {
++        ok = weakPayload && [[copy userInfo] objectForKey:@"payload"] == weakPayload &&
++             [[copy domain] isEqual:@"test.domain"] && [copy code] == 73;
++        [copy release];
++    }
++    printf("%s %s contents=%d released=%d\n", ok && !weakPayload ? "PASS" : "FAIL",
++           useCF ? "CFError" : "NSError", ok, !weakPayload);
++    int failed = !ok || weakPayload;
++    objc_destroyWeak(&weakPayload);
++    return failed;
++}
++
++int main(void) {
++    @autoreleasepool {
++        int failures = checkError(NO);
++        failures += checkError(YES);
++        return failures;
++    }
++}
+diff --git a/tests/small-strings.m b/tests/small-strings.m
+new file mode 100644
+index 0000000..c191caf
+--- /dev/null
++++ b/tests/small-strings.m
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: MIT
++#import <Foundation/Foundation.h>
++#include <pthread.h>
++#include <stdio.h>
++
++static int verifyValues(int index) {
++    unichar text[3] = {0x410, 0, 0x430};
++    for (int i = 0; i < 132; ++i) {
++        text[1] = (i + index) % 132;
++        NSMutableString *s = [[NSMutableString alloc] initWithCharacters:text length:3];
++        NSString *piece = [[s substringWithRange:NSMakeRange(1,1)] retain];
++        [s setString:@"replaced"];
++        [s release];
++        NSMutableString *changed = [piece mutableCopy];
++        [changed appendString:@"!"];
++        [changed release];
++        BOOL correct = [piece length] == 1 && [piece characterAtIndex:0] == text[1];
++        [piece release];
++        if (!correct)
++            return 1;
++    }
++    NSString *emoji = @"x\U0001F483y";
++    if (![[emoji substringWithRange:NSMakeRange(1,2)] isEqualToString:@"\U0001F483"] ||
++        [[emoji substringWithRange:NSMakeRange(1,1)] characterAtIndex:0] != 0xd83d ||
++        [[emoji substringWithRange:NSMakeRange(3,0)] length] != 0)
++        return 2;
++    NSString *groups[] = {@" ",@"\t",@" \r\n",@"\0 \t",@",. ",@"0-9",@"0123456789",
++                         @"q", @"aQ", @"abc", @"abcabc", @"zzzzz", @"\u4e2d\u6587"};
++    NSCharacterSet *first = [NSCharacterSet characterSetWithCharactersInString:@" ,"];
++    for (int i = 0; i < 13; ++i) {
++        NSString *literal = groups[(i+index)%13];
++        NSCharacterSet *set = [NSCharacterSet characterSetWithCharactersInString:literal];
++        NSMutableCharacterSet *m = [NSMutableCharacterSet characterSetWithCharactersInString:literal];
++        [m addCharactersInString:@"!"];
++        if (![m characterIsMember:'!'] || [set characterIsMember:'!'])
++            return 3;
++        for (unichar c = 0; c < 128; ++c) {
++            BOOL yes = NO;
++            for (NSUInteger j = 0; j < [literal length]; ++j)
++                if ([literal characterAtIndex:j] == c)
++                    yes = YES;
++            if ([set characterIsMember:c] != yes)
++                return 4;
++        }
++    }
++    // Keep an unretained result until this pool drains, through more calls
++    // than the number of slots in the literal cache.
++    NSArray *more = @[@"b1", @"b2", @"b3", @"b4", @"b5", @"b6", @"b7", @"b8",
++                      @"b9", @"c0", @"c1", @"c2", @"c3", @"c4", @"c5", @"c6", @"c7"];
++    for (NSString *literal in more)
++        if (![[NSCharacterSet characterSetWithCharactersInString:literal] characterIsMember:[literal characterAtIndex:1]])
++            return 8;
++    if (![first characterIsMember:','] || [first characterIsMember:'a'])
++        return 5;
++    NSMutableString *src = [NSMutableString stringWithString:@"a"];
++    NSCharacterSet *a = [NSCharacterSet characterSetWithCharactersInString:src];
++    [src setString:@"b"];
++    NSCharacterSet *b = [NSCharacterSet characterSetWithCharactersInString:src];
++    return [a characterIsMember:'a'] && ![b characterIsMember:'a'] && [b characterIsMember:'b'] ? 0 : 6;
++}
++
++static void *runChecks(void *context) {
++    int *slot = context;
++    int index = *slot;
++    for (int i = 0; i < 16; ++i) @autoreleasepool {
++        *slot = verifyValues(index+i);
++        if (*slot) break;
++    }
++    return NULL;
++}
++
++int main(void) {
++    @autoreleasepool {
++        enum { count = 6 };
++        pthread_t workers[count];
++        int slots[count+1];
++        for (int i = 0; i <= count; ++i) {
++            slots[i] = i;
++            if (i < count && pthread_create(&workers[i], NULL, runChecks, &slots[i]))
++                return 7;
++        }
++        runChecks(&slots[count]);
++        for (int i = 0; i < count; ++i)
++            pthread_join(workers[i], NULL);
++        for (int i = 0; i <= count; ++i)
++            if (slots[i]) {
++                printf("FAIL case %d\n",slots[i]);
++                return slots[i];
++            }
++        printf("PASS 7 threads, ASCII, Unicode, character sets and mutable copies\n");
++        return 0;
++    }
++}

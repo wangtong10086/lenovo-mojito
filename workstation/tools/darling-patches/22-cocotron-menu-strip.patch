@@ -1,0 +1,24 @@
+diff --git a/AppKit/NSMenu.subproj/NSMainMenuView.m b/AppKit/NSMenu.subproj/NSMainMenuView.m
+index 942ae32..46447d3 100644
+--- a/AppKit/NSMenu.subproj/NSMainMenuView.m
++++ b/AppKit/NSMenu.subproj/NSMainMenuView.m
+@@ -335,14 +335,15 @@ static void drawSunkenBorder(NSRect rect) {
+     return NSNotFound;
+ }
+
+-// A press on the strip where no menu title is drags a window that is movable by
+-// its background. Anything else tracks the menu as usual.
++// A press between titles may drag the background. Starting a menu tracking
++// loop there would consume the next shortcut with no menu visible.
+ - (void) mouseDown: (NSEvent *) event {
+     NSWindow *window = [self window];
+     NSPoint point = [self convertPoint: [event locationInWindow] fromView: nil];
+
+-    if (window != nil && [window isMovableByWindowBackground] && [self itemIndexAtPoint: point] == NSNotFound) {
+-        [window performWindowDragWithEvent: event];
++    if ([self itemIndexAtPoint: point] == NSNotFound) {
++        if ([window isMovableByWindowBackground])
++            [window performWindowDragWithEvent: event];
+         return;
+     }
+     [super mouseDown: event];

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shared MIME definitions for macOS Mach-O binaries, .app bundles, and .dmg disk images on mojito.
+     Universal Fat Mach-O masks bytes 4..7 with 0xffffffe0 (nfat_arch < 32), mathematically disjoint
+     from Java .class files whose major version is >= 45 (0x2d). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-mach-binary">
+    <comment>Mach-O executable</comment>
+    <magic priority="80">
+      <match type="string" value="\xcf\xfa\xed\xfe" offset="0"/>
+      <match type="string" value="\xce\xfa\xed\xfe" offset="0"/>
+      <match type="string" value="\xfe\xed\xfa\xce" offset="0"/>
+      <match type="string" value="\xfe\xed\xfa\xcf" offset="0"/>
+      <match type="big32" value="0xcafebabe" offset="0">
+        <match type="big32" value="0" mask="0xffffffe0" offset="4"/>
+      </match>
+      <match type="big32" value="0xcafebabf" offset="0">
+        <match type="big32" value="0" mask="0xffffffe0" offset="4"/>
+      </match>
+    </magic>
+    <glob pattern="*.dylib"/>
+  </mime-type>
+  <mime-type type="application/x-apple-app-bundle">
+    <comment>macOS application bundle</comment>
+    <sub-class-of type="inode/directory"/>
+    <glob pattern="*.app" weight="50"/>
+  </mime-type>
+  <mime-type type="application/x-apple-diskimage">
+    <comment>macOS disk image</comment>
+    <glob pattern="*.dmg"/>
+  </mime-type>
+</mime-info>

@@ -1,0 +1,12 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+java_library {
+    name: "mojito_sysctrl_helper",
+    installable: true,
+    platform_apis: true,
+    system_ext_specific: true,
+    srcs: ["src/**/*.java"],
+}

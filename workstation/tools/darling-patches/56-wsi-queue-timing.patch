@@ -1,0 +1,55 @@
+diff --git a/src/indium-kit/layer.cpp b/src/indium-kit/layer.cpp
+index 13a1fbb..6f3e480 100644
+--- a/src/indium-kit/layer.cpp
++++ b/src/indium-kit/layer.cpp
+@@ -1,5 +1,9 @@
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <indium-kit/layer.private.hpp>
+ #include <indium/dynamic-vk.hpp>
+ #include <stdexcept>
+@@ -351,11 +355,35 @@ void IndiumKit::PrivateDrawable::present() {
+ 		info.pResults = nullptr;
+ 		info.pNext = waitForDisplay ? &idInfo : nullptr;
+ 
+-		std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
+-		// Render completion can retire the command buffer while presentation still waits on its
+-		// semaphore. Reacquiring this image and waiting for its acquire fence completes the previous wait.
+-		_state->presentWaitSemaphores[_swapchainImageIndex] = sema;
+-		result = DynamicVK::vkQueuePresentKHR(privateDevice->graphicsQueue(), &info);
++		// Some FIFO implementations wait inside vkQueuePresentKHR. Distinguish
++		// this wait from contention with another submission on the same queue.
++		static const bool trace = [] {
++			const char* value = std::getenv("INDIUM_PRESENT_TRACE");
++			return value && !std::strcmp(value, "1");
++		}();
++		using Clock = std::chrono::steady_clock;
++		Clock::time_point enter, start, end;
++		if (trace) enter = Clock::now();
++		{
++			std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
++			// Render completion can retire the command buffer while presentation still waits on its
++			// semaphore. Reacquiring this image and waiting for its acquire fence completes the previous wait.
++			_state->presentWaitSemaphores[_swapchainImageIndex] = sema;
++			if (trace) start = Clock::now();
++			result = DynamicVK::vkQueuePresentKHR(privateDevice->graphicsQueue(), &info);
++			if (trace) end = Clock::now();
++		}
++		if (trace) {
++			static std::atomic<uint64_t> samples {};
++			auto n = samples.fetch_add(1, std::memory_order_relaxed);
++			if (n < 4096) {
++				using Us = std::chrono::microseconds;
++				std::fprintf(stderr, "INDIUM_WSI sample=%llu lock_us=%lld present_us=%lld result=%d\n",
++					static_cast<unsigned long long>(n),
++					static_cast<long long>(std::chrono::duration_cast<Us>(start - enter).count()),
++					static_cast<long long>(std::chrono::duration_cast<Us>(end - start).count()), int(result));
++			}
++		}
+ 	} else if (sema) {
+ 		// The swapchain this image came from has been replaced (the window changed size, or a setting
+ 		// changed) since the image was acquired, so the frame is out of date and is dropped: presenting

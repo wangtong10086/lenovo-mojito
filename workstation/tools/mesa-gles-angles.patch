@@ -1,0 +1,116 @@
+Bound the ratio before evaluating half-precision atan2 (MIT).
+
+The reciprocal in a direct half division can overflow even when the
+angle is well within range. Fold the input into the first octant and
+widen only the division. Reuse the reduced atan polynomial and combine
+it with a quadrant-dependent bias in the final multiply-add. Other
+precisions retain the same arithmetic.
+
+--- a/src/compiler/nir/nir_builtin_builder.c
++++ b/src/compiler/nir/nir_builtin_builder.c
+@@ -159,25 +159,10 @@
+    return nir_vec(b, res, lo->num_components);
+ }
+
+-nir_def *
+-nir_atan(nir_builder *b, nir_def *y_over_x)
++static nir_def *
++atan_polynomial(nir_builder *b, nir_def *u)
+ {
+-   const uint32_t bit_size = y_over_x->bit_size;
+-
+-   nir_def *abs_y_over_x = nir_fabs(b, y_over_x);
+-
+-   /*
+-    * range-reduction, first step:
+-    *
+-    *      / y_over_x         if |y_over_x| <= 1.0;
+-    * u = <
+-    *      \ 1.0 / y_over_x   otherwise
+-    *
+-    * x = |u| for the corrected sign.
+-    */
+-   nir_def *le_1 = nir_fle_imm(b, abs_y_over_x, 1.0);
+-   nir_def *u = nir_bcsel(b, le_1, y_over_x, nir_frcp(b, y_over_x));
+-
++   const uint32_t bit_size = u->bit_size;
+    /*
+     * approximate atan by evaluating polynomial using Horner's method:
+     *
+@@ -198,12 +183,34 @@
+       res = nir_ffma_imm2(b, res, x_2, coeffs[i]);
+    }
+
++   return res;
++}
++
++nir_def *
++nir_atan(nir_builder *b, nir_def *y_over_x)
++{
++   const uint32_t bit_size = y_over_x->bit_size;
++
++   nir_def *abs_y_over_x = nir_fabs(b, y_over_x);
++
++   /*
++    * range-reduction, first step:
++    *
++    *      / y_over_x         if |y_over_x| <= 1.0;
++    * u = <
++    *      \ 1.0 / y_over_x   otherwise
++    *
++    * x = |u| for the corrected sign.
++    */
++   nir_def *le_1 = nir_fle_imm(b, abs_y_over_x, 1.0);
++   nir_def *u = nir_bcsel(b, le_1, y_over_x, nir_frcp(b, y_over_x));
++
+    /* range-reduction fixup value */
+    nir_def *bias = nir_bcsel(b, le_1, nir_imm_floatN_t(b, 0, bit_size),
+                              nir_imm_floatN_t(b, -M_PI_2, bit_size));
+
+    /* multiply through by x while fixing up the range reduction */
+-   nir_def *tmp = nir_ffma(b, nir_fabs(b, u), res, bias);
++   nir_def *tmp = nir_ffma(b, nir_fabs(b, u), atan_polynomial(b, u), bias);
+
+    /* sign fixup */
+    return nir_copysign(b, tmp, y_over_x);
+@@ -218,6 +225,31 @@
+    nir_def *zero = nir_imm_floatN_t(b, 0, bit_size);
+    nir_def *one = nir_imm_floatN_t(b, 1, bit_size);
+
++   if (bit_size == 16) {
++      /* Fold into [0, pi/4] first. Both the ratio and polynomial then
++       * fit in fp16, even when the unbounded y/x would overflow. Widen
++       * the division to handle reciprocals of small denominators.
++       */
++      nir_def *ax = nir_fabs(b, x);
++      nir_def *ay = nir_fabs(b, y);
++      nir_def *swap = nir_flt(b, ax, ay);
++      nir_def *lo = nir_bcsel(b, swap, ax, ay);
++      nir_def *hi = nir_bcsel(b, swap, ay, ax);
++      nir_def *quot = nir_fdiv(b, nir_f2f32(b, lo), nir_f2f32(b, hi));
++      nir_def *u = nir_bcsel(b, nir_feq(b, ax, ay), one, nir_f2f16(b, quot));
++
++      /* For |y| > |x| use pi/2 - a or pi/2 + a. Otherwise use a or
++       * pi - a. copysign takes the magnitude and restores the sign of y.
++       */
++      nir_def *neg = nir_flt(b, x, zero);
++      nir_def *pi2 = nir_imm_floatN_t(b, M_PI_2, bit_size);
++      nir_def *neg_pi = nir_imm_floatN_t(b, -M_PI, bit_size);
++      nir_def *bias = nir_bcsel(b, swap,
++                                nir_bcsel(b, neg, pi2, nir_fneg(b, pi2)),
++                                nir_bcsel(b, neg, neg_pi, zero));
++      return nir_copysign(b, nir_ffma(b, u, atan_polynomial(b, u), bias), y);
++   }
++
+    /* If we're on the left half-plane rotate the coordinates π/2 clock-wise
+     * for the y=0 discontinuity to end up aligned with the vertical
+     * discontinuity of atan(s/t) along t=0.  This also makes sure that we
+@@ -246,7 +278,7 @@
+     * floating point representations with at least the dynamic range of ATI's
+     * 24-bit representation.
+     */
+-   const double huge_val = bit_size >= 32 ? 1e18 : 16384;
++   const double huge_val = 1e18;
+    nir_def *scale = nir_bcsel(b, nir_fge_imm(b, nir_fabs(b, t), huge_val),
+                               nir_imm_floatN_t(b, 0.25, bit_size), one);
+    nir_def *rcp_scaled_t = nir_frcp(b, nir_fmul(b, t, scale));

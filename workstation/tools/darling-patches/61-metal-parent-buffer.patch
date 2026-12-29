@@ -1,0 +1,99 @@
+diff --git a/AppKit/Wayland.backend/WaylandSubWindow.m b/AppKit/Wayland.backend/WaylandSubWindow.m
+index c318a99..cc1c602 100644
+--- a/AppKit/Wayland.backend/WaylandSubWindow.m
++++ b/AppKit/Wayland.backend/WaylandSubWindow.m
+@@ -538,6 +538,10 @@ static CGColorSpaceRef ExtendedSpaceForEDR(CGColorSpaceRef space, BOOL wantsEDR)
+     return CGSizeMake(width, height);
+ }
+ 
++- (BOOL) metalSurfaceReady {
++    return _visible && !_clipped && [_parent canPresentMetalSubsurface];
++}
++
+ - (BOOL) canScaleMetalSurfaceForLayer: (CAMetalLayer *) layer
+                          drawableSize: (CGSize) size
+                                 frame: (CGRect) frame {
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index cf5dd35..246d324 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -177,6 +177,7 @@ typedef enum {
+ - (void) commitParentSurface: (struct wl_proxy *) parentSurface;
+ - (BOOL) isInvalidated;
+ - (BOOL) isMapped;
++- (BOOL) canPresentMetalSubsurface;
+ - (BOOL) isFullyTransparent;
+ // Tells the window system window whether the window is ordered in without being mapped (see -isOrderedIn).
+ - (void) syncHeldBack;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 8ab6047..06094bb 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -552,6 +552,15 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
+     return _mapped;
+ }
+ 
++- (BOOL) canPresentMetalSubsurface {
++    // Creating the role and committing its empty state precede the first
++    // buffer. A child surface cannot get a frame callback in that interval.
++    if (!_mapped || _invalidated || [self isOccluded] || [self isMiniaturized])
++        return NO;
++    CGSize size = [_cgsWindow presentedBackingLogicalSize];
++    return size.width > 0 && size.height > 0;
++}
++
+ // A window with alphaValue 0 is ordered in and can be the key window, but nothing of it may be
+ // seen or hit. The protocol has no per-surface opacity, and a toplevel without a visible buffer
+ // would still get a tile, a tab or a title bar from the compositor, so such a window is not given
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index c05d72b..765d6fa 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -517,6 +517,10 @@ static BOOL forcesOpenGLPresentation(void) {
+ 	return value;
+ }
+ 
++static bool surfaceReady(id provider) {
++	return ![provider respondsToSelector:@selector(metalSurfaceReady)] || [provider metalSurfaceReady];
++}
++
+ static bool permitsViewport(id<CAMetalLayerSurfaceProvider> provider, CAMetalLayer* layer,
+ 		CGSize size, CGRect frame) {
+ 	static const bool enabled = [] {
+@@ -978,7 +982,8 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	id subwindow = [context subwindow];
+ 	BOOL possible = !forcesOpenGLPresentation() && _planeAllowed && _device != nil && context != nil &&
+ 	                _drawableSize.width >= 1 && _drawableSize.height >= 1 &&
+-	                [subwindow conformsToProtocol: @protocol(CAMetalLayerSurfaceProvider)];
++	                [subwindow conformsToProtocol: @protocol(CAMetalLayerSurfaceProvider)] &&
++	                surfaceReady(subwindow);
+ 	Indium::PixelFormat pixelFormat = indiumPixelFormat(_pixelFormat);
+ 	IndiumKit::HdrMetadata hdrMetadata;
+ 	if (_wantsExtendedDynamicRangeContent) {
+@@ -1433,7 +1438,10 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	// while that looks the same as compositing it: nothing drawn over it, no transform, opacity or clip
+ 	// that a plane cannot show. Decided again every pass, as views move, hide and stack differently.
+ 	CALayerContext* context = NS_EXTRA(CALayer, self)->_context;
+-	_planeAllowed = !forcesOpenGLPresentation() && CALayerCanPresentOnOwnPlane(self, [context layer]);
++	// Re-evaluate transient surface state even after a successful direct
++	// presentation. Do not record an unready window as a refused device.
++	_planeAllowed = !forcesOpenGLPresentation() && CALayerCanPresentOnOwnPlane(self, [context layer]) &&
++	                surfaceReady([context subwindow]);
+ 
+ 	if ([self presentsThroughSwapchain]) {
+ 		if (_planeAllowed) {
+diff --git a/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h b/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
+index dbb7921..571e8fe 100644
+--- a/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
++++ b/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
+@@ -77,6 +77,10 @@ typedef struct CANativeSurface {
+ - (void) destroyMetalSurfaceForLayer: (CAMetalLayer *) layer;
+ 
+ @optional
++// A temporary lack of compositor callbacks is retriable. Creating a
++// FIFO swapchain then can block a synchronous second draw indefinitely.
++- (BOOL) metalSurfaceReady;
++
+ // Only a provider able to set an independent destination size can take
+ // a swapchain at the layer's requested resolution. Check before and
+ // after creating the surface, as viewport creation can fail.

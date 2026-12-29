@@ -1,0 +1,850 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3ab6ddc..e0ae127 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -80,6 +80,7 @@ set(indium_sources
+ 	src/indium/sampler.cpp
+ 	src/indium/spirv-scan.cpp
+ 	src/indium/extended-range-kernel.cpp
++	src/indium/multisample-readback-kernel.cpp
+ 	src/indium/sha256.cpp
+ 	src/indium/texture.cpp
+ 	src/indium/visibility-results.cpp
+diff --git a/private-include/indium/multisample-readback-kernel.private.hpp b/private-include/indium/multisample-readback-kernel.private.hpp
+new file mode 100644
+index 0000000..74aab1d
+--- /dev/null
++++ b/private-include/indium/multisample-readback-kernel.private.hpp
+@@ -0,0 +1,44 @@
++// Copyright (C) 2026 Lubos Dolezel
++#pragma once
++
++#include <indium/base.hpp>
++#include <indium/dynamic-vk.hpp>
++
++#include <vulkan/vulkan.h>
++
++namespace Indium {
++	class PrivateDevice;
++
++	/**
++	 * The compute pass behind getBytes on a multisample depth texture. A multisample image can be neither mapped
++	 * nor copied to a buffer, so the pass fetches every sample of a region into a storage buffer, as floats: the
++	 * samples of a pixel adjacent, pixel after pixel, row after row, with no padding (what Metal's getBytes gives,
++	 * see the QUIRK in ConcreteTexture::downloadRegion). It is plain Vulkan, with a descriptor set per use that the
++	 * caller allocates, so that it can run inside any command buffer.
++	 */
++	class MultisampleReadbackKernel {
++		INDIUM_PREVENT_COPY(MultisampleReadbackKernel);
++
++	private:
++		VkDevice _device;
++		VkDescriptorSetLayout _setLayout = VK_NULL_HANDLE;
++		VkPipelineLayout _pipelineLayout = VK_NULL_HANDLE;
++		VkShaderModule _module = VK_NULL_HANDLE;
++		VkPipeline _pipeline = VK_NULL_HANDLE;
++
++	public:
++		explicit MultisampleReadbackKernel(PrivateDevice& device);
++		~MultisampleReadbackKernel();
++
++		VkDescriptorSetLayout setLayout() const { return _setLayout; }
++
++		/**
++		 * Records the pass over the `width` by `height` pixels of `view` (a depth-only view of a multisample
++		 * image in the general layout) from (`x`, `y`) on, into `buffer` from `bufferOffset` on, which holds
++		 * width * height * sampleCount floats. `set` is a descriptor set of setLayout(), which is written here.
++		 * The caller orders the pass against the work before and after it.
++		 */
++		void record(VkCommandBuffer commandBuffer, VkDescriptorSet set, VkImageView view, VkBuffer buffer, VkDeviceSize bufferOffset,
++			uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t sampleCount);
++	};
++};
+diff --git a/private-include/indium/texture.private.hpp b/private-include/indium/texture.private.hpp
+index dfdb883..34cceea 100644
+--- a/private-include/indium/texture.private.hpp
++++ b/private-include/indium/texture.private.hpp
+@@ -516,6 +516,8 @@ namespace Indium {
+ 		 */
+ 		void uploadRegion(Indium::Region region, size_t mipmapLevel, size_t slice, PixelFormat accessFormat, const void* bytes, size_t bytesPerRow, size_t bytesPerImage);
+ 		void uploadExtendedRange(Indium::Region region, size_t mipmapLevel, size_t slice, const void* bytes, size_t bytesPerRow, size_t bytesPerImage);
++		/** getBytes of a shared or managed multisample depth texture: every sample, adjacent for a pixel (see the QUIRK in texture.cpp). */
++		void downloadMultisample(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow);
+ 		void downloadRegion(Indium::Region region, size_t mipmapLevel, size_t slice, PixelFormat accessFormat, void* bytes, size_t bytesPerRow, size_t bytesPerImage);
+ 	};
+ };
+diff --git a/src/indium/multisample-readback-kernel.cpp b/src/indium/multisample-readback-kernel.cpp
+new file mode 100644
+index 0000000..fd3be1c
+--- /dev/null
++++ b/src/indium/multisample-readback-kernel.cpp
+@@ -0,0 +1,113 @@
++// Copyright (C) 2026 Lubos Dolezel
++#include <indium/multisample-readback-kernel.private.hpp>
++#include <indium/device.private.hpp>
++
++#include "multisample-readback-spv.hpp"
++
++#include <stdexcept>
++
++Indium::MultisampleReadbackKernel::MultisampleReadbackKernel(PrivateDevice& device):
++	_device(device.device())
++{
++	try {
++		VkDescriptorSetLayoutBinding bindings[2] {};
++		bindings[0].binding = 0;
++		bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++		bindings[0].descriptorCount = 1;
++		bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++		bindings[1].binding = 1;
++		bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++		bindings[1].descriptorCount = 1;
++		bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++
++		VkDescriptorSetLayoutCreateInfo setLayoutInfo {};
++		setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++		setLayoutInfo.bindingCount = 2;
++		setLayoutInfo.pBindings = bindings;
++		if (DynamicVK::vkCreateDescriptorSetLayout(_device, &setLayoutInfo, nullptr, &_setLayout) != VK_SUCCESS) {
++			throw std::runtime_error("Cannot create the descriptor set layout of the multisample readback kernel");
++		}
++
++		VkPushConstantRange pushRange {};
++		pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++		pushRange.offset = 0;
++		pushRange.size = 5 * sizeof(uint32_t);
++
++		VkPipelineLayoutCreateInfo layoutInfo {};
++		layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++		layoutInfo.setLayoutCount = 1;
++		layoutInfo.pSetLayouts = &_setLayout;
++		layoutInfo.pushConstantRangeCount = 1;
++		layoutInfo.pPushConstantRanges = &pushRange;
++		if (DynamicVK::vkCreatePipelineLayout(_device, &layoutInfo, nullptr, &_pipelineLayout) != VK_SUCCESS) {
++			throw std::runtime_error("Cannot create the pipeline layout of the multisample readback kernel");
++		}
++
++		VkShaderModuleCreateInfo moduleInfo {};
++		moduleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++		moduleInfo.codeSize = sizeof(multisampleReadbackSpirv);
++		moduleInfo.pCode = multisampleReadbackSpirv;
++		if (DynamicVK::vkCreateShaderModule(_device, &moduleInfo, nullptr, &_module) != VK_SUCCESS) {
++			throw std::runtime_error("Cannot create the shader module of the multisample readback kernel");
++		}
++
++		VkComputePipelineCreateInfo pipelineInfo {};
++		pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++		pipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++		pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++		pipelineInfo.stage.module = _module;
++		pipelineInfo.stage.pName = "main";
++		pipelineInfo.layout = _pipelineLayout;
++		if (device.createComputePipeline(pipelineInfo, &_pipeline) != VK_SUCCESS) {
++			throw std::runtime_error("Cannot create the pipeline of the multisample readback kernel");
++		}
++	} catch (...) {
++		// the destructor does not run for a constructor that throws
++		DynamicVK::vkDestroyPipeline(_device, _pipeline, nullptr);
++		DynamicVK::vkDestroyShaderModule(_device, _module, nullptr);
++		DynamicVK::vkDestroyPipelineLayout(_device, _pipelineLayout, nullptr);
++		DynamicVK::vkDestroyDescriptorSetLayout(_device, _setLayout, nullptr);
++		throw;
++	}
++};
++
++Indium::MultisampleReadbackKernel::~MultisampleReadbackKernel() {
++	DynamicVK::vkDestroyPipeline(_device, _pipeline, nullptr);
++	DynamicVK::vkDestroyShaderModule(_device, _module, nullptr);
++	DynamicVK::vkDestroyPipelineLayout(_device, _pipelineLayout, nullptr);
++	DynamicVK::vkDestroyDescriptorSetLayout(_device, _setLayout, nullptr);
++};
++
++void Indium::MultisampleReadbackKernel::record(VkCommandBuffer commandBuffer, VkDescriptorSet set, VkImageView view, VkBuffer buffer, VkDeviceSize bufferOffset,
++	uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t sampleCount)
++{
++	VkDescriptorImageInfo imageInfo {};
++	imageInfo.imageView = view;
++	imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++
++	VkDescriptorBufferInfo bufferInfo {};
++	bufferInfo.buffer = buffer;
++	bufferInfo.offset = bufferOffset;
++	bufferInfo.range = static_cast<VkDeviceSize>(width) * height * sampleCount * sizeof(float);
++
++	VkWriteDescriptorSet writes[2] {};
++	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++	writes[0].dstSet = set;
++	writes[0].dstBinding = 0;
++	writes[0].descriptorCount = 1;
++	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++	writes[0].pImageInfo = &imageInfo;
++	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++	writes[1].dstSet = set;
++	writes[1].dstBinding = 1;
++	writes[1].descriptorCount = 1;
++	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++	writes[1].pBufferInfo = &bufferInfo;
++	DynamicVK::vkUpdateDescriptorSets(_device, 2, writes, 0, nullptr);
++
++	const uint32_t params[5] = { x, y, width, height, sampleCount };
++	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline);
++	DynamicVK::vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &set, 0, nullptr);
++	DynamicVK::vkCmdPushConstants(commandBuffer, _pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
++	DynamicVK::vkCmdDispatch(commandBuffer, (width + 7) / 8, (height + 7) / 8, 1);
++};
+diff --git a/src/indium/multisample-readback-spv.hpp b/src/indium/multisample-readback-spv.hpp
+new file mode 100644
+index 0000000..bf4e505
+--- /dev/null
++++ b/src/indium/multisample-readback-spv.hpp
+@@ -0,0 +1,102 @@
++// Copyright (C) 2026 Lubos Dolezel
++//
++// glslangValidator's SPIR-V for multisample-readback.comp next to this file, regenerated with
++//
++//     glslangValidator -V --target-env vulkan1.3 -o multisample-readback.spv multisample-readback.comp
++//
++// and written out as 32-bit words. The module's one entry point, main, is a compute shader with a sampled
++// multisample image (set 0, binding 0), a storage buffer (set 0, binding 1) and five uints of push constants
++// (see MultisampleReadbackKernel).
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace Indium {
++	static const uint32_t multisampleReadbackSpirv[] = {
++		0x07230203, 0x00010600, 0x0008000b, 0x00000069, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++		0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++		0x0009000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x00000016, 0x00000046,
++		0x0000004d, 0x00060010, 0x00000004, 0x00000011, 0x00000008, 0x00000008, 0x00000001, 0x00030003,
++		0x00000002, 0x000001c2, 0x000b0004, 0x455f4c47, 0x735f5458, 0x6c706d61, 0x656c7265, 0x745f7373,
++		0x75747865, 0x665f6572, 0x74636e75, 0x736e6f69, 0x00000000, 0x00040005, 0x00000004, 0x6e69616d,
++		0x00000000, 0x00040005, 0x00000009, 0x65786970, 0x0000006c, 0x00080005, 0x0000000c, 0x475f6c67,
++		0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00040005, 0x00000014, 0x61726150,
++		0x0000736d, 0x00050006, 0x00000014, 0x00000000, 0x6769726f, 0x00586e69, 0x00050006, 0x00000014,
++		0x00000001, 0x6769726f, 0x00596e69, 0x00050006, 0x00000014, 0x00000002, 0x74646977, 0x00000068,
++		0x00050006, 0x00000014, 0x00000003, 0x67696568, 0x00007468, 0x00060006, 0x00000014, 0x00000004,
++		0x706d6173, 0x6f43656c, 0x00746e75, 0x00040005, 0x00000016, 0x61726170, 0x0000736d, 0x00040005,
++		0x0000002b, 0x73726966, 0x00000074, 0x00050005, 0x00000038, 0x706d6173, 0x6e49656c, 0x00786564,
++		0x00040005, 0x00000044, 0x706d6153, 0x0073656c, 0x00050006, 0x00000044, 0x00000000, 0x756c6176,
++		0x00007365, 0x00040005, 0x00000046, 0x706d6173, 0x0073656c, 0x00050005, 0x0000004d, 0x74706564,
++		0x616d4968, 0x00006567, 0x00040047, 0x0000000c, 0x0000000b, 0x0000001c, 0x00030047, 0x00000014,
++		0x00000002, 0x00050048, 0x00000014, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000014,
++		0x00000001, 0x00000023, 0x00000004, 0x00050048, 0x00000014, 0x00000002, 0x00000023, 0x00000008,
++		0x00050048, 0x00000014, 0x00000003, 0x00000023, 0x0000000c, 0x00050048, 0x00000014, 0x00000004,
++		0x00000023, 0x00000010, 0x00040047, 0x00000043, 0x00000006, 0x00000004, 0x00030047, 0x00000044,
++		0x00000002, 0x00040048, 0x00000044, 0x00000000, 0x00000019, 0x00050048, 0x00000044, 0x00000000,
++		0x00000023, 0x00000000, 0x00030047, 0x00000046, 0x00000019, 0x00040047, 0x00000046, 0x00000021,
++		0x00000001, 0x00040047, 0x00000046, 0x00000022, 0x00000000, 0x00040047, 0x0000004d, 0x00000021,
++		0x00000000, 0x00040047, 0x0000004d, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021,
++		0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000007,
++		0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040017, 0x0000000a,
++		0x00000006, 0x00000003, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b,
++		0x0000000c, 0x00000001, 0x00020014, 0x0000000f, 0x0004002b, 0x00000006, 0x00000010, 0x00000000,
++		0x00040020, 0x00000011, 0x00000007, 0x00000006, 0x0007001e, 0x00000014, 0x00000006, 0x00000006,
++		0x00000006, 0x00000006, 0x00000006, 0x00040020, 0x00000015, 0x00000009, 0x00000014, 0x0004003b,
++		0x00000015, 0x00000016, 0x00000009, 0x00040015, 0x00000017, 0x00000020, 0x00000001, 0x0004002b,
++		0x00000017, 0x00000018, 0x00000002, 0x00040020, 0x00000019, 0x00000009, 0x00000006, 0x0004002b,
++		0x00000006, 0x00000020, 0x00000001, 0x0004002b, 0x00000017, 0x00000023, 0x00000003, 0x0004002b,
++		0x00000017, 0x00000034, 0x00000004, 0x00030016, 0x00000042, 0x00000020, 0x0003001d, 0x00000043,
++		0x00000042, 0x0003001e, 0x00000044, 0x00000043, 0x00040020, 0x00000045, 0x0000000c, 0x00000044,
++		0x0004003b, 0x00000045, 0x00000046, 0x0000000c, 0x0004002b, 0x00000017, 0x00000047, 0x00000000,
++		0x00090019, 0x0000004b, 0x00000042, 0x00000001, 0x00000000, 0x00000000, 0x00000001, 0x00000001,
++		0x00000000, 0x00040020, 0x0000004c, 0x00000000, 0x0000004b, 0x0004003b, 0x0000004c, 0x0000004d,
++		0x00000000, 0x0004002b, 0x00000017, 0x00000055, 0x00000001, 0x00040017, 0x0000005c, 0x00000017,
++		0x00000002, 0x00040017, 0x00000060, 0x00000042, 0x00000004, 0x00040020, 0x00000063, 0x0000000c,
++		0x00000042, 0x0004002b, 0x00000006, 0x00000067, 0x00000008, 0x0006002c, 0x0000000a, 0x00000068,
++		0x00000067, 0x00000067, 0x00000020, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
++		0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009, 0x00000007, 0x0004003b, 0x00000011,
++		0x0000002b, 0x00000007, 0x0004003b, 0x00000011, 0x00000038, 0x00000007, 0x0004003d, 0x0000000a,
++		0x0000000d, 0x0000000c, 0x0007004f, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000d, 0x00000000,
++		0x00000001, 0x0003003e, 0x00000009, 0x0000000e, 0x00050041, 0x00000011, 0x00000012, 0x00000009,
++		0x00000010, 0x0004003d, 0x00000006, 0x00000013, 0x00000012, 0x00050041, 0x00000019, 0x0000001a,
++		0x00000016, 0x00000018, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x000500ae, 0x0000000f,
++		0x0000001c, 0x00000013, 0x0000001b, 0x000400a8, 0x0000000f, 0x0000001d, 0x0000001c, 0x000300f7,
++		0x0000001f, 0x00000000, 0x000400fa, 0x0000001d, 0x0000001e, 0x0000001f, 0x000200f8, 0x0000001e,
++		0x00050041, 0x00000011, 0x00000021, 0x00000009, 0x00000020, 0x0004003d, 0x00000006, 0x00000022,
++		0x00000021, 0x00050041, 0x00000019, 0x00000024, 0x00000016, 0x00000023, 0x0004003d, 0x00000006,
++		0x00000025, 0x00000024, 0x000500ae, 0x0000000f, 0x00000026, 0x00000022, 0x00000025, 0x000200f9,
++		0x0000001f, 0x000200f8, 0x0000001f, 0x000700f5, 0x0000000f, 0x00000027, 0x0000001c, 0x00000005,
++		0x00000026, 0x0000001e, 0x000300f7, 0x00000029, 0x00000000, 0x000400fa, 0x00000027, 0x00000028,
++		0x00000029, 0x000200f8, 0x00000028, 0x000100fd, 0x000200f8, 0x00000029, 0x00050041, 0x00000011,
++		0x0000002c, 0x00000009, 0x00000020, 0x0004003d, 0x00000006, 0x0000002d, 0x0000002c, 0x00050041,
++		0x00000019, 0x0000002e, 0x00000016, 0x00000018, 0x0004003d, 0x00000006, 0x0000002f, 0x0000002e,
++		0x00050084, 0x00000006, 0x00000030, 0x0000002d, 0x0000002f, 0x00050041, 0x00000011, 0x00000031,
++		0x00000009, 0x00000010, 0x0004003d, 0x00000006, 0x00000032, 0x00000031, 0x00050080, 0x00000006,
++		0x00000033, 0x00000030, 0x00000032, 0x00050041, 0x00000019, 0x00000035, 0x00000016, 0x00000034,
++		0x0004003d, 0x00000006, 0x00000036, 0x00000035, 0x00050084, 0x00000006, 0x00000037, 0x00000033,
++		0x00000036, 0x0003003e, 0x0000002b, 0x00000037, 0x0003003e, 0x00000038, 0x00000010, 0x000200f9,
++		0x00000039, 0x000200f8, 0x00000039, 0x000400f6, 0x0000003b, 0x0000003c, 0x00000000, 0x000200f9,
++		0x0000003d, 0x000200f8, 0x0000003d, 0x0004003d, 0x00000006, 0x0000003e, 0x00000038, 0x00050041,
++		0x00000019, 0x0000003f, 0x00000016, 0x00000034, 0x0004003d, 0x00000006, 0x00000040, 0x0000003f,
++		0x000500b0, 0x0000000f, 0x00000041, 0x0000003e, 0x00000040, 0x000400fa, 0x00000041, 0x0000003a,
++		0x0000003b, 0x000200f8, 0x0000003a, 0x0004003d, 0x00000006, 0x00000048, 0x0000002b, 0x0004003d,
++		0x00000006, 0x00000049, 0x00000038, 0x00050080, 0x00000006, 0x0000004a, 0x00000048, 0x00000049,
++		0x0004003d, 0x0000004b, 0x0000004e, 0x0000004d, 0x00050041, 0x00000019, 0x0000004f, 0x00000016,
++		0x00000047, 0x0004003d, 0x00000006, 0x00000050, 0x0000004f, 0x00050041, 0x00000011, 0x00000051,
++		0x00000009, 0x00000010, 0x0004003d, 0x00000006, 0x00000052, 0x00000051, 0x00050080, 0x00000006,
++		0x00000053, 0x00000050, 0x00000052, 0x0004007c, 0x00000017, 0x00000054, 0x00000053, 0x00050041,
++		0x00000019, 0x00000056, 0x00000016, 0x00000055, 0x0004003d, 0x00000006, 0x00000057, 0x00000056,
++		0x00050041, 0x00000011, 0x00000058, 0x00000009, 0x00000020, 0x0004003d, 0x00000006, 0x00000059,
++		0x00000058, 0x00050080, 0x00000006, 0x0000005a, 0x00000057, 0x00000059, 0x0004007c, 0x00000017,
++		0x0000005b, 0x0000005a, 0x00050050, 0x0000005c, 0x0000005d, 0x00000054, 0x0000005b, 0x0004003d,
++		0x00000006, 0x0000005e, 0x00000038, 0x0004007c, 0x00000017, 0x0000005f, 0x0000005e, 0x0007005f,
++		0x00000060, 0x00000061, 0x0000004e, 0x0000005d, 0x00000040, 0x0000005f, 0x00050051, 0x00000042,
++		0x00000062, 0x00000061, 0x00000000, 0x00060041, 0x00000063, 0x00000064, 0x00000046, 0x00000047,
++		0x0000004a, 0x0003003e, 0x00000064, 0x00000062, 0x000200f9, 0x0000003c, 0x000200f8, 0x0000003c,
++		0x0004003d, 0x00000006, 0x00000065, 0x00000038, 0x00050080, 0x00000006, 0x00000066, 0x00000065,
++		0x00000055, 0x0003003e, 0x00000038, 0x00000066, 0x000200f9, 0x00000039, 0x000200f8, 0x0000003b,
++		0x000100fd, 0x00010038,
++	};
++};
+diff --git a/src/indium/multisample-readback.comp b/src/indium/multisample-readback.comp
+new file mode 100644
+index 0000000..4d66ae4
+--- /dev/null
++++ b/src/indium/multisample-readback.comp
+@@ -0,0 +1,33 @@
++// Copyright (C) 2026 Lubos Dolezel
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++// The host read of a multisample depth texture (see MultisampleReadbackKernel). A Vulkan multisample image can be
++// neither mapped nor copied to a buffer, so each sample of a region is fetched and written to a buffer in the layout
++// Metal's getBytes gives: the samples of a pixel adjacent, pixel after pixel, row after row, without padding.
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform texture2DMS depthImage;
++layout(set = 0, binding = 1, std430) writeonly buffer Samples {
++	float values[];
++} samples;
++
++layout(push_constant) uniform Params {
++	uint originX;
++	uint originY;
++	uint width;
++	uint height;
++	uint sampleCount;
++} params;
++
++void main() {
++	uvec2 pixel = gl_GlobalInvocationID.xy;
++	if (pixel.x >= params.width || pixel.y >= params.height) {
++		return;
++	}
++	uint first = (pixel.y * params.width + pixel.x) * params.sampleCount;
++	for (uint sampleIndex = 0; sampleIndex < params.sampleCount; ++sampleIndex) {
++		samples.values[first + sampleIndex] = texelFetch(depthImage, ivec2(params.originX + pixel.x, params.originY + pixel.y), int(sampleIndex)).r;
++	}
++}
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 8d035d0..f052bba 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -5,6 +5,7 @@
+ #include <indium/view-formats.private.hpp>
+ #include <indium/dynamic-vk.hpp>
+ #include <indium/dmabuf-export.private.hpp>
++#include <indium/multisample-readback-kernel.private.hpp>
+
+ #include <stdexcept>
+ #include <cstring>
+@@ -593,8 +594,18 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device,
+ 	bool isColor = (imageAspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+ 	bool isDepthStencil = (imageAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+
+-	if (_descriptor.sampleCount > 1 && (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || _storageMode != StorageMode::Private)) {
+-		throw std::runtime_error("Multisample textures require private 2D storage with one mip level");
++	// QUIRK: a Depth32Float or Depth32Float_Stencil8 multisample texture can have shared or managed storage. A Vulkan multisample image cannot be
++	// mapped, so the image stays in device memory and getBytes reads its samples with a compute pass
++	// (MultisampleReadbackKernel). Evidence (tier 2, black-box probes P7 and P8 on macOS 26.1, Apple M1 Pro): Shared
++	// 2DMultisample Depth32Float and Depth32Float_Stencil8 textures of four samples are made, an MTKView's
++	// depthStencilStorageMode set to Shared gives one, and getBytes on it returns the raw samples (see downloadRegion).
++	// Probe P11 shows getBytes on the combined format writes the depth only, as it does for Depth32Float. Other formats
++	// are not probed and stay private.
++	// Test: depth-get-bytes in indium's tests
++	const bool multisampleDepthReadback = _descriptor.sampleCount > 1 && _storageMode != StorageMode::Private
++		&& (_descriptor.pixelFormat == PixelFormat::Depth32Float || _descriptor.pixelFormat == PixelFormat::Depth32Float_Stencil8);
++	if (_descriptor.sampleCount > 1 && (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || (_storageMode != StorageMode::Private && !multisampleDepthReadback))) {
++		throw std::runtime_error("Multisample textures require private 2D storage with one mip level (shared or managed storage only for Depth32Float and Depth32Float_Stencil8)");
+ 	}
+
+ 	bool canBeLinear = true;
+@@ -780,6 +791,13 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device,
+ 	// that it fails. Not observed on a Mac (no Metal device was available).
+ 	// Test: depth-shader-write in indium's tests
+ 	const bool multisample = _descriptor.sampleCount > 1;
++	if (multisampleDepthReadback) {
++		// the readback pass fetches the samples through a sampled view
++		if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
++			throw std::runtime_error("The device cannot sample a multisample depth texture, which getBytes needs");
++		}
++		info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
++	}
+ 	if ((descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown && !compressedFormat && !multisample && !isDepthStencil) {
+ 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+ 	} else if (unknownUsage && _descriptor.sampleCount == 1 && (_descriptor.pixelFormat != PixelFormat::A8Unorm || _device->nativeA8UnormEnabled()) && (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+@@ -1484,6 +1502,9 @@ void Indium::ConcreteTexture::uploadRegion(Indium::Region region, size_t mipmapL
+ 	if (_storageMode != StorageMode::Managed && _storageMode != StorageMode::Shared) {
+ 		throw std::runtime_error("Invalid usage of replaceRegion on non-managed and non-shared texture");
+ 	}
++	if (_descriptor.sampleCount > 1) {
++		throw std::runtime_error("Invalid usage of replaceRegion on a multisample texture");
++	}
+
+ 	if (_backingBuffer) {
+ 		// the rows of the texture are the buffer's, so this is a host write to the buffer (a shadow image is
+@@ -1627,6 +1648,14 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
+ 	if (_storageMode != StorageMode::Managed && _storageMode != StorageMode::Shared) {
+ 		throw std::runtime_error("Invalid usage of getBytes on non-managed and non-shared texture");
+ 	}
++	if (_descriptor.sampleCount > 1) {
++		// the samples are read as depth floats; a stencil view of the texture would need its own pass
++		if (accessFormat != PixelFormat::Depth32Float && accessFormat != PixelFormat::Depth32Float_Stencil8) {
++			throw std::runtime_error("Invalid usage of getBytes on a view of a multisample texture in a format with no known texel size");
++		}
++		downloadMultisample(region, mipmapLevel, slice, bytes, bytesPerRow);
++		return;
++	}
+
+ 	// The unit of a buffer row: one texel, or for a block-compressed format one block, whose rows are
+ 	// bytesPerRow apart (a "row" of a compressed format is a row of blocks, as in replaceRegion).
+@@ -1636,9 +1665,13 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
+ 	// read only by their storage mode, and does not say that a depth texture is refused. Evidence (tier 5, inference):
+ 	// Apple's Chess sample (the Metal renderer of Chess 3.18) reads the depth under the mouse with getBytes on the
+ 	// depth texture of its MTKView, which is shared, to find the square that was clicked, and works on macOS. Not
+-	// observed on a Mac (no Metal device was available). The combined depth/stencil formats stay refused.
++	// observed on a Mac (no Metal device was available).
++	// QUIRK: getBytes on a Depth32Float_Stencil8 texture writes the depth floats only, 4 bytes a pixel, with no stencil
++	// byte, instead of failing. Evidence (tier 2, black-box probe P11 on macOS 26.1, Apple M1 Pro): a 2x1 read of a
++	// single-sample texture cleared to 0.25 writes two floats of 0.25 at bytesPerRow 8 and 16. The stencil is read on a
++	// Mac through an X32_Stencil8 view, which is not handled here.
+ 	// Test: depth-get-bytes in indium's tests
+-	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
++	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float || accessFormat == PixelFormat::Depth32Float_Stencil8 ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
+ 	if (block.bytes == 0 && depthTexelBytes != 0) {
+ 		block = { 1, 1, depthTexelBytes };
+ 	}
+@@ -1741,7 +1774,8 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
+ 	}
+ 	copyInfo.bufferRowLength = pitch.rowLength;
+ 	copyInfo.bufferImageHeight = pitch.imageHeight;
+-	copyInfo.imageSubresource.aspectMask = aspect;
++	// a copy names one aspect: the depth of a combined format (the layout change above names both)
++	copyInfo.imageSubresource.aspectMask = accessFormat == PixelFormat::Depth32Float_Stencil8 ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
+ 	copyInfo.imageSubresource.mipLevel = mipmapLevel;
+ 	copyInfo.imageSubresource.baseArrayLayer = slice;
+ 	copyInfo.imageSubresource.layerCount = 1;
+@@ -1827,6 +1861,140 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
+ 	}
+ };
+
++// QUIRK: getBytes on a shared or managed multisample Depth32Float or Depth32Float_Stencil8 texture writes every sample of every pixel of the region, the
++// samples of a pixel adjacent (pixel 0 sample 0..n-1, pixel 1 sample 0..n-1, ...), and moves to the next row of the caller's
++// bytes by bytesPerRow. A bytesPerRow of width * 4 * sampleCount gives the samples with no gap; a smaller one makes the rows
++// overlap, so the next row overwrites the end of the last one. The samples are not resolved: the pixels a primitive covers in
++// part have mixed values. Evidence (tier 2, black-box probe P8 on macOS 26.1, Apple M1 Pro, Depth32Float, four samples, 4x4):
++// a full-screen triangle at depth 0.25 over a clear of 1.0 reads back 0.25 in all 64 floats with bytesPerRow 64, and a diagonal
++// triangle reads "1 1 0.25 0.25 | 1 1 1 1 ..." in the first row; with bytesPerRow 16 every row holds the four samples of the
++// first pixel of its row. Neither raises. Probe P11 (same Mac) on Depth32Float_Stencil8, 4 samples, region 2x1: 8 floats of
++// depth, 4 bytes a sample and no stencil byte, the same as Depth32Float. Stencil is not read: a Mac reads it through an
++// X32_Stencil8 view (one byte a sample), which is not handled here.
++// Test: depth-get-bytes in indium's tests
++void Indium::ConcreteTexture::downloadMultisample(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow) {
++	if (mipmapLevel != 0 || slice != 0 || region.origin.z != 0 || region.size.depth > 1
++		|| region.origin.x > _descriptor.width || region.size.width > _descriptor.width - region.origin.x
++		|| region.origin.y > _descriptor.height || region.size.height > _descriptor.height - region.origin.y) {
++		throw std::runtime_error("Invalid region for getBytes on a multisample texture");
++	}
++	const size_t width = region.size.width;
++	const size_t height = region.size.height;
++	if (width == 0 || height == 0 || region.size.depth == 0) {
++		return;
++	}
++	const size_t samples = _descriptor.sampleCount;
++	const size_t rowBytes = width * samples * sizeof(float);
++	if (!bytes || (height > 1 && bytesPerRow > (SIZE_MAX - rowBytes) / (height - 1))) {
++		throw std::runtime_error("Invalid destination for getBytes on a multisample texture");
++	}
++	auto tmpBuf = std::dynamic_pointer_cast<PrivateBuffer>(_device->newBuffer(rowBytes * height, ResourceOptions::StorageModeShared));
++	if (!tmpBuf) {
++		throw std::runtime_error("Cannot allocate the staging buffer to read a multisample texture");
++	}
++
++	_device->textureUploader().flush();
++
++	// made for each read: getBytes on a multisample texture is rare (the depth under the mouse), and the device's
++	// pipeline cache makes the pipeline cheap to make again
++	MultisampleReadbackKernel kernel(*_device);
++	VkDevice device = _device->device();
++
++	VkDescriptorPoolSize poolSizes[2] {};
++	poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++	poolSizes[0].descriptorCount = 1;
++	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++	poolSizes[1].descriptorCount = 1;
++	VkDescriptorPoolCreateInfo poolInfo {};
++	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++	poolInfo.maxSets = 1;
++	poolInfo.poolSizeCount = 2;
++	poolInfo.pPoolSizes = poolSizes;
++	VkDescriptorPool pool = VK_NULL_HANDLE;
++	if (DynamicVK::vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS) {
++		throw std::runtime_error("Cannot create a descriptor pool to read a multisample texture");
++	}
++	VkDescriptorSetLayout setLayout = kernel.setLayout();
++	VkDescriptorSetAllocateInfo setInfo {};
++	setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++	setInfo.descriptorPool = pool;
++	setInfo.descriptorSetCount = 1;
++	setInfo.pSetLayouts = &setLayout;
++	VkDescriptorSet set = VK_NULL_HANDLE;
++	if (DynamicVK::vkAllocateDescriptorSets(device, &setInfo, &set) != VK_SUCCESS) {
++		DynamicVK::vkDestroyDescriptorPool(device, pool, nullptr);
++		throw std::runtime_error("Cannot allocate a descriptor set to read a multisample texture");
++	}
++
++	// the one-shot command pool is shared by every thread that uploads or reads back
++	std::unique_lock oneshotLock(_device->oneshotCommandPoolMutex());
++	VkCommandBufferAllocateInfo cmdBufAllocInfo {};
++	cmdBufAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++	cmdBufAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++	cmdBufAllocInfo.commandPool = _device->oneshotCommandPool();
++	cmdBufAllocInfo.commandBufferCount = 1;
++	VkCommandBuffer cmdBuf;
++	if (DynamicVK::vkAllocateCommandBuffers(device, &cmdBufAllocInfo, &cmdBuf) != VK_SUCCESS) {
++		abort();
++	}
++
++	VkCommandBufferBeginInfo cmdBufBeginInfo {};
++	cmdBufBeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++	cmdBufBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++	DynamicVK::vkBeginCommandBuffer(cmdBuf, &cmdBufBeginInfo);
++
++	// what the GPU wrote to the image earlier is visible to the pass; the image stays in the general layout
++	VkMemoryBarrier toShader {};
++	toShader.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++	toShader.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++	toShader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toShader, 0, nullptr, 0, nullptr);
++
++	kernel.record(cmdBuf, set, sampledImageView(), tmpBuf->buffer(), tmpBuf->bufferOffset(),
++		static_cast<uint32_t>(region.origin.x), static_cast<uint32_t>(region.origin.y), static_cast<uint32_t>(width), static_cast<uint32_t>(height),
++		static_cast<uint32_t>(samples));
++
++	VkMemoryBarrier toHost {};
++	toHost.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++	toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++	toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
++	DynamicVK::vkEndCommandBuffer(cmdBuf);
++
++	VkFenceCreateInfo fenceCreateInfo {};
++	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++	VkFence theFence = VK_NULL_HANDLE;
++	if (DynamicVK::vkCreateFence(device, &fenceCreateInfo, nullptr, &theFence) != VK_SUCCESS) {
++		abort();
++	}
++
++	VkSubmitInfo submitInfo {};
++	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++	submitInfo.commandBufferCount = 1;
++	submitInfo.pCommandBuffers = &cmdBuf;
++	VkResult submitted;
++	{
++		std::lock_guard queueLock(_device->graphicsQueueMutex());
++		submitted = DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
++	}
++	// the pass comes after the work already submitted on the queue, which may take longer than a second
++	if (submitted == VK_SUCCESS && DynamicVK::vkWaitForFences(device, 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
++		abort();
++	}
++	DynamicVK::vkDestroyFence(device, theFence, nullptr);
++	DynamicVK::vkFreeCommandBuffers(device, _device->oneshotCommandPool(), 1, &cmdBuf);
++	oneshotLock.unlock();
++	DynamicVK::vkDestroyDescriptorPool(device, pool, nullptr);
++	if (submitted != VK_SUCCESS) {
++		throw std::runtime_error("Cannot submit the pass that reads a multisample texture");
++	}
++
++	const auto* tmpBytes = static_cast<const uint8_t*>(tmpBuf->contents());
++	for (size_t row = 0; row < height; ++row) {
++		std::memcpy(static_cast<uint8_t*>(bytes) + row * bytesPerRow, tmpBytes + row * rowBytes, rowBytes);
++	}
++};
++
+ std::shared_ptr<Indium::Heap> Indium::ConcreteTexture::heap() {
+ 	return _heapAllocation ? _heapAllocation->heap() : nullptr;
+ };
+diff --git a/test/depth-get-bytes/CMakeLists.txt b/test/depth-get-bytes/CMakeLists.txt
+index 5c9983e..bb67c3a 100644
+--- a/test/depth-get-bytes/CMakeLists.txt
++++ b/test/depth-get-bytes/CMakeLists.txt
+@@ -2,3 +2,10 @@ add_executable(indium-test-depth-get-bytes depth-get-bytes.cpp)
+ target_link_libraries(indium-test-depth-get-bytes PRIVATE indium indium_private)
+ set_target_properties(indium-test-depth-get-bytes PROPERTIES
+     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
++find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
++add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cover-shader.h"
++    COMMAND "${GLSLANG_VALIDATOR}" -V "${CMAKE_CURRENT_SOURCE_DIR}/cover.vert" -o "${CMAKE_CURRENT_BINARY_DIR}/cover.spv"
++    COMMAND xxd -i -n "cover_shader" "${CMAKE_CURRENT_BINARY_DIR}/cover.spv" "${CMAKE_CURRENT_BINARY_DIR}/cover-shader.h"
++    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cover.vert")
++target_sources(indium-test-depth-get-bytes PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/cover-shader.h")
++target_include_directories(indium-test-depth-get-bytes PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+diff --git a/test/depth-get-bytes/cover.vert b/test/depth-get-bytes/cover.vert
+new file mode 100644
+index 0000000..8b94586
+--- /dev/null
++++ b/test/depth-get-bytes/cover.vert
+@@ -0,0 +1,10 @@
++#version 450
++// depth 0.25 over: vertices 0..2 the whole target, 3..8 its left half (an edge on a pixel boundary), 9..11 the lower
++// left half cut by a diagonal (an edge through pixels)
++void main() {
++    const vec2 vertices[12] = vec2[](
++        vec2(-1, -1), vec2(3, -1), vec2(-1, 3),
++        vec2(-1, -1), vec2(0, -1), vec2(-1, 1), vec2(0, -1), vec2(0, 1), vec2(-1, 1),
++        vec2(-1, -1), vec2(1, -1), vec2(-1, 1));
++    gl_Position = vec4(vertices[gl_VertexIndex], 0.25, 1);
++}
+diff --git a/test/depth-get-bytes/depth-get-bytes.cpp b/test/depth-get-bytes/depth-get-bytes.cpp
+index 54e9b91..68ee109 100644
+--- a/test/depth-get-bytes/depth-get-bytes.cpp
++++ b/test/depth-get-bytes/depth-get-bytes.cpp
+@@ -1,12 +1,19 @@
+ // Copyright (C) 2026 Lubos Dolezel
+ //
+ // QUIRK test (see the QUIRK comment in ConcreteTexture::downloadRegion): getBytes on a shared Depth32Float texture
+-// that a render pass cleared reads the depth values. A combined depth/stencil texture is still refused. Needs a
+-// Vulkan device; no shaders.
++// that a render pass cleared reads the depth values, and so does a combined depth/stencil texture (probe P11).
++//
++// Also the QUIRK in ConcreteTexture::downloadMultisample: getBytes on a shared multisample depth texture returns the raw
++// samples, the samples of a pixel adjacent, with the layout the Mac probe P8 measured. Needs a Vulkan device.
+ #include <indium/indium.hpp>
+ #include <atomic>
+ #include <cstdio>
++#include <algorithm>
++#include <stdexcept>
+ #include <thread>
++#include <tuple>
++#include <vector>
++#include "cover-shader.h"
+
+ int main() {
+     Indium::init(nullptr, 0, false);
+@@ -47,21 +54,207 @@ int main() {
+         for (float value : row) all = all && value == 0.5f;
+         check(all, "a row reads the cleared depth");
+
+-        // negative control: a combined depth/stencil texture has no single texel size
++        // P11: getBytes of a combined depth/stencil texture writes the depth floats only, 4 bytes a pixel
++        auto clearDepth025 = [&](const std::shared_ptr<Indium::Texture>& texture) {
++            Indium::RenderPassDescriptor combinedPass {};
++            Indium::RenderPassDepthAttachmentDescriptor depthPart {};
++            depthPart.texture = texture;
++            depthPart.loadAction = Indium::LoadAction::Clear;
++            depthPart.storeAction = Indium::StoreAction::Store;
++            depthPart.clearDepth = 0.25;
++            combinedPass.depthAttachment = depthPart;
++            Indium::RenderPassStencilAttachmentDescriptor stencilPart {};
++            stencilPart.texture = texture;
++            stencilPart.loadAction = Indium::LoadAction::Clear;
++            stencilPart.storeAction = Indium::StoreAction::Store;
++            stencilPart.clearStencil = 0x5A;
++            combinedPass.stencilAttachment = stencilPart;
++            auto clearCommand = queue->commandBuffer();
++            clearCommand->renderCommandEncoder(combinedPass)->endEncoding();
++            clearCommand->commit();
++            clearCommand->waitUntilCompleted();
++        };
++        // the floats that a 2x1 read wrote into 16 floats filled with -7, and whether the rest is untouched
++        auto writtenFloats = [](const std::vector<float>& floats) {
++            size_t written = 0;
++            while (written < floats.size() && floats[written] != -7.0f) ++written;
++            bool restUntouched = true;
++            for (size_t i = written; i < floats.size(); ++i) restUntouched = restUntouched && floats[i] == -7.0f;
++            return restUntouched ? written : floats.size() + 1;
++        };
+         auto combined = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float_Stencil8, 4, 4, false);
+         combined.resourceOptions = Indium::ResourceOptions::StorageModeShared;
+         combined.usage = Indium::TextureUsage::RenderTarget;
+         auto both = device->newTexture(combined);
+-        bool refused = false;
++        check(both != nullptr, "the shared depth/stencil texture is made");
+         if (both) {
++            clearDepth025(both);
++            for (size_t bytesPerRow : { 8, 16 }) {
++                std::vector<float> floats(16, -7.0f);
++                both->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, floats.data(), bytesPerRow);
++                bool depths = floats[0] == 0.25f && floats[1] == 0.25f;
++                check(depths && writtenFloats(floats) == 2, "a depth/stencil read writes two floats of depth for 2x1 (P11)");
++            }
++        }
++
++        // a shared multisample depth texture: draw depth 0.25 over a clear of 1.0 and read the samples back
++        for (auto format : { Indium::PixelFormat::Depth32Float, Indium::PixelFormat::Depth32Float_Stencil8 }) {
++            const char* name = format == Indium::PixelFormat::Depth32Float ? "Depth32Float" : "Depth32Float_Stencil8";
++            constexpr size_t size = 4, samples = 4, rowFloats = size * samples;
++            auto msDescriptor = Indium::TextureDescriptor::texture2DDescriptor(format, size, size, false);
++            msDescriptor.textureType = Indium::TextureType::e2DMultisample;
++            msDescriptor.sampleCount = samples;
++            msDescriptor.resourceOptions = Indium::ResourceOptions::StorageModeShared;
++            msDescriptor.usage = Indium::TextureUsage::RenderTarget;
++            auto msaa = device->newTexture(msDescriptor);
++            check(msaa != nullptr, "a shared multisample depth texture is made");
++            if (!msaa) throw std::runtime_error("no shared multisample depth texture");
++            const bool combinedFormat = format == Indium::PixelFormat::Depth32Float_Stencil8;
++
++            Indium::LibraryReflection reflection;
++            reflection.functions["main"].functionType = Indium::FunctionType::Vertex;
++            auto library = device->newLibrary(cover_shader, cover_shader_len, reflection);
++            Indium::RenderPipelineDescriptor pipelineDescriptor {};
++            pipelineDescriptor.vertexFunction = library->newFunction("main");
++            pipelineDescriptor.rasterSampleCount = samples;
++            pipelineDescriptor.depthAttachmentPixelFormat = format;
++            if (combinedFormat) pipelineDescriptor.stencilAttachmentPixelFormat = format;
++            auto pipeline = device->newRenderPipelineState(pipelineDescriptor);
++            Indium::DepthStencilDescriptor depthDescriptor {};
++            depthDescriptor.depthCompareFunction = Indium::CompareFunction::Always;
++            depthDescriptor.depthWriteEnabled = true;
++            auto writeDepth = device->newDepthStencilState(depthDescriptor);
++
++            // the first vertex of the triangles that cover the whole target, its left half, and half of it diagonally
++            for (auto [firstVertex, vertexCount, label] : { std::tuple<unsigned, unsigned, const char*> { 0, 3, "full" }, { 3, 6, "left half" }, { 9, 3, "diagonal" } }) {
++                Indium::RenderPassDescriptor msPass {};
++                Indium::RenderPassDepthAttachmentDescriptor msAttachment {};
++                msAttachment.texture = msaa;
++                msAttachment.loadAction = Indium::LoadAction::Clear;
++                msAttachment.storeAction = Indium::StoreAction::Store;
++                msAttachment.clearDepth = 1.0;
++                msPass.depthAttachment = msAttachment;
++                if (combinedFormat) {
++                    Indium::RenderPassStencilAttachmentDescriptor stencil {};
++                    stencil.texture = msaa;
++                    stencil.loadAction = Indium::LoadAction::Clear;
++                    stencil.storeAction = Indium::StoreAction::Store;
++                    stencil.clearStencil = 0x5A;
++                    msPass.stencilAttachment = stencil;
++                }
++                auto msCommand = queue->commandBuffer();
++                auto encoder = msCommand->renderCommandEncoder(msPass);
++                encoder->setRenderPipelineState(pipeline);
++                encoder->setDepthStencilState(writeDepth);
++                encoder->drawPrimitives(Indium::PrimitiveType::Triangle, firstVertex, vertexCount);
++                encoder->endEncoding();
++                msCommand->commit();
++                msCommand->waitUntilCompleted();
++
++                std::vector<float> dense(size * rowFloats, -7.0f);
++                msaa->getBytes(Indium::Region::make2D(0, 0, size, size), 0, dense.data(), rowFloats * sizeof(float));
++                char what[128];
++                bool onlyDepths = true;
++                size_t covered = 0, mixed = 0;
++                for (size_t pixel = 0; pixel < size * size; ++pixel) {
++                    size_t quarter = 0;
++                    for (size_t sample = 0; sample < samples; ++sample) {
++                        float value = dense[pixel * samples + sample];
++                        onlyDepths = onlyDepths && (value == 0.25f || value == 1.0f);
++                        quarter += value == 0.25f;
++                    }
++                    covered += quarter == samples;
++                    mixed += quarter != 0 && quarter != samples;
++                }
++                std::snprintf(what, sizeof(what), "%s %s: every sample is the clear or the drawn depth", name, label);
++                check(onlyDepths, what);
++                std::snprintf(what, sizeof(what), "%s %s: the covered pixels (%zu of 16) and mixed ones (%zu) are as drawn", name, label, covered, mixed);
++                if (firstVertex == 0) {
++                    check(covered == 16 && mixed == 0, what);
++
++                    // P11: a 2x1 read of four samples writes eight floats, whatever the format
++                    std::vector<float> two(16, -7.0f);
++                    msaa->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, two.data(), 2 * samples * sizeof(float));
++                    bool eight = writtenFloats(two) == 8;
++                    for (size_t i = 0; i < 8; ++i) eight = eight && two[i] == 0.25f;
++                    std::snprintf(what, sizeof(what), "%s: a 2x1 read of four samples writes eight floats of depth (P11)", name);
++                    check(eight, what);
++
++                    if (combinedFormat) {
++                        // negative control: a stencil view is refused (a Mac writes stencil bytes, which are not read here)
++                        auto stencilView = msaa->newTextureView(Indium::PixelFormat::X32_Stencil8);
++                        bool refusedView = stencilView == nullptr;
++                        std::vector<unsigned char> untouched(64, 0xEE);
++                        if (stencilView) {
++                            try {
++                                stencilView->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, untouched.data(), 8);
++                            } catch (const std::exception&) {
++                                refusedView = true;
++                            }
++                        }
++                        bool unchanged = true;
++                        for (unsigned char byte : untouched) unchanged = unchanged && byte == 0xEE;
++                        check(refusedView && unchanged, "negative control: getBytes on a stencil view of the multisample texture throws and writes nothing");
++                    }
++                } else if (firstVertex == 3) {
++                    // pixel-major: pixels 0 and 1 of each row are all 0.25, pixels 2 and 3 all 1.0
++                    bool layout = covered == 8 && mixed == 0;
++                    for (size_t y = 0; y < size; ++y) {
++                        for (size_t sample = 0; sample < samples; ++sample) {
++                            layout = layout && dense[y * rowFloats + 1 * samples + sample] == 0.25f && dense[y * rowFloats + 2 * samples + sample] == 1.0f;
++                        }
++                    }
++                    check(layout, what);
++                } else {
++                    // a diagonal edge cuts pixels, whose samples keep their own values
++                    check(covered > 0 && mixed > 0 && covered + mixed < 16, what);
++
++                    // the rows of the Mac probe P8, case 3b (a diagonal triangle), verbatim: the samples of a pixel adjacent
++                    static const float probe[size * rowFloats] = {
++                        1, 1, 0.25f, 0.25f, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++                        0.25f, 0.25f, 0.25f, 0.25f, 1, 1, 0.25f, 0.25f, 1, 1, 1, 1, 1, 1, 1, 1,
++                        0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 1, 1, 0.25f, 0.25f, 1, 1, 1, 1,
++                        0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 1, 1, 0.25f, 0.25f };
++                    check(std::equal(dense.begin(), dense.end(), probe), "the diagonal samples are P8's, in P8's order");
++
++                    // bytesPerRow of a pixel's samples: each row of the region is the first pixel's samples of its row
++                    // the last row is written whole, after the stride of the rows before it
++                    std::vector<float> overlap((size - 1) * samples + rowFloats, -7.0f);
++                    msaa->getBytes(Indium::Region::make2D(0, 0, size, size), 0, overlap.data(), samples * sizeof(float));
++                    bool rows = true;
++                    for (size_t y = 0; y < size; ++y) {
++                        for (size_t sample = 0; sample < samples; ++sample) {
++                            rows = rows && overlap[y * samples + sample] == dense[y * rowFloats + sample];
++                        }
++                    }
++                    check(rows, "a small bytesPerRow overlaps the rows and still advances by it");
++
++                    // a region with an origin and a padded row
++                    std::vector<float> part(2 * (rowFloats + 3), -7.0f);
++                    msaa->getBytes(Indium::Region::make2D(1, 2, 2, 2), 0, part.data(), (2 * samples + 3) * sizeof(float));
++                    bool region = true;
++                    for (size_t y = 0; y < 2; ++y) {
++                        for (size_t i = 0; i < 2 * samples; ++i) {
++                            region = region && part[y * (2 * samples + 3) + i] == dense[(2 + y) * rowFloats + 1 * samples + i];
++                        }
++                        for (size_t i = 2 * samples; i < 2 * samples + 3 && y == 0; ++i) {
++                            region = region && part[i] == -7.0f;
++                        }
++                    }
++                    check(region, "a region with an origin and a padded row");
++                }
++            }
++
++            // replaceRegion is refused, as it is on a private multisample texture
++            bool refused = false;
+             try {
+-                float bytes[4];
+-                both->getBytes(Indium::Region { 0, 0, 0, 1, 1, 1 }, 0, bytes, 16);
++                float one = 0.5f;
++                msaa->replaceRegion(Indium::Region::make2D(0, 0, 1, 1), 0, &one, sizeof(one));
+             } catch (const std::exception&) {
+                 refused = true;
+             }
++            check(refused, "negative control: replaceRegion on a multisample texture is refused");
+         }
+-        check(both == nullptr || refused, "negative control: a depth/stencil texture is still refused");
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "FAIL exception: %s\n", error.what());
+         ++failures;

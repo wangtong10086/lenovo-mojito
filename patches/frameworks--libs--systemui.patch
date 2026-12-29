@@ -1,0 +1,249 @@
+diff --git a/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt b/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
+index 6af97b788bed017e05fc115496515d59ebd00a4f..5c99650bca02e718d7f505ebd0b02d5f56ffa564 100644
+--- a/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
++++ b/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
+@@ -15,6 +15,7 @@
+  */
+ package com.android.launcher3.icons
+ 
++import android.animation.ValueAnimator
+ import android.content.Context
+ import android.content.pm.PackageManager.GET_META_DATA
+ import android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES
+@@ -31,13 +32,17 @@ import android.graphics.drawable.Drawable
+ import android.graphics.drawable.LayerDrawable
+ import android.os.SystemClock
+ import android.util.Log
++import android.view.View
+ import com.android.launcher3.icons.BitmapInfo.Extender
+ import com.android.launcher3.icons.FastBitmapDrawableDelegate.Companion.drawShaderInBounds
+ import com.android.launcher3.icons.FastBitmapDrawableDelegate.DelegateFactory
+ import com.android.launcher3.icons.GraphicsUtils.getColorMultipliedFilter
+ import com.android.launcher3.icons.GraphicsUtils.resizeToContentSize
++import java.lang.ref.WeakReference
+ import java.util.Calendar
+ import java.util.concurrent.TimeUnit.MINUTES
++import java.util.concurrent.TimeUnit.SECONDS
++import kotlin.math.abs
+ 
+ /**
+  * Wrapper over [AdaptiveIconDrawable] to intercept icon flattening logic for dynamic clock icons
+@@ -136,6 +141,15 @@ private constructor(base: AdaptiveIconDrawable, private val animationInfo: Clock
+ 
+         private val time = Calendar.getInstance()
+         private val themedFgColor = animInfo.themeFgColor
++        private val tickMs =
++            when {
++                animInfo.secondLayerIndex != INVALID_VALUE -> TICK_MS
++                animInfo.minuteLayerIndex != INVALID_VALUE || animInfo.hourLayerIndex != INVALID_VALUE ->
++                    MINUTES.toMillis(1)
++                else -> 0L
++            }
++        private var scheduledFor = 0L
++        private var owner: WeakReference<Drawable.Callback>? = null
+ 
+         private val foreground =
+             ((animInfo.baseDrawableState.newDrawable().mutate() as AdaptiveIconDrawable).foreground
+@@ -170,7 +184,7 @@ private constructor(base: AdaptiveIconDrawable, private val animationInfo: Clock
+                 clipPath(iconShape.path)
+                 foreground.draw(this)
+             }
+-            reschedule()
++            reschedule(time.timeInMillis)
+         }
+ 
+         override fun isThemed(): Boolean {
+@@ -186,29 +200,56 @@ private constructor(base: AdaptiveIconDrawable, private val animationInfo: Clock
+         }
+ 
+         override fun run() {
++            scheduledFor = 0L
++            if (!host.isVisible || host.callback == null) return
+             if (animInfo.applyTime(time, foreground)) {
+                 host.invalidateSelf()
+             } else {
+-                reschedule()
++                reschedule(time.timeInMillis)
+             }
+         }
+ 
+         override fun onVisibilityChanged(isVisible: Boolean) {
+             if (isVisible) {
+-                reschedule()
++                reschedule(System.currentTimeMillis())
+             } else {
+-                host.unscheduleSelf(this)
++                cancelTick()
+             }
+         }
+ 
+-        fun reschedule() {
+-            if (!host.isVisible) {
++        private fun cancelTick() {
++            if (scheduledFor != 0L) owner?.get()?.unscheduleDrawable(host, this)
++            scheduledFor = 0L
++        }
++
++        private fun reschedule(sample: Long) {
++            if (!host.isVisible || tickMs == 0L) return
++            val callback = host.callback ?: return
++            // Align to the next change of the hand we just drew. Crossing a
++            // boundary during draw must trigger an immediate catch-up.
++            val now = SystemClock.uptimeMillis()
++            val target = now + nextTickDelay(sample, System.currentTimeMillis(), tickMs)
++            if (owner?.get() !== callback) {
++                cancelTick()
++                owner = WeakReference(callback)
++            } else if (scheduledFor > now && abs(scheduledFor - target) <= 1L) {
++                // Wall time and uptime are sampled separately. Re-recording the
++                // icon during a transition must not enqueue another wakeup.
+                 return
++            } else {
++                cancelTick()
+             }
+-            host.unscheduleSelf(this)
+-            val upTime = SystemClock.uptimeMillis()
+-            val step = TICK_MS /* tick every 200 ms */
+-            host.scheduleSelf(this, upTime - ((upTime % step)) + step)
++
++            // View.scheduleDrawable subtracts the frame delay. An early call
++            // would see the old second and immediately request another frame.
++            val advance =
++                if (callback is View && callback.handler?.looper?.isCurrentThread == true) {
++                    ValueAnimator.getFrameDelay()
++                } else {
++                    0L
++                }
++            scheduledFor = target
++            host.scheduleSelf(this, target + advance)
+         }
+     }
+ 
+@@ -220,9 +261,12 @@ private constructor(base: AdaptiveIconDrawable, private val animationInfo: Clock
+         private const val DISABLE_SECONDS = false
+         private const val NO_COLOR = Color.TRANSPARENT
+ 
+-        // Time after which the clock icon should check for an update. The actual invalidate
+-        // will only happen in case of any change.
+-        val TICK_MS: Long = if (DISABLE_SECONDS) MINUTES.toMillis(1) else 200L
++        val TICK_MS: Long = if (DISABLE_SECONDS) MINUTES.toMillis(1) else SECONDS.toMillis(1)
++
++        internal fun nextTickDelay(sample: Long, now: Long, step: Long): Long {
++            if (now < sample) return 0L
++            return (step - Math.floorMod(sample, step) - (now - sample)).coerceAtLeast(0L)
++        }
+ 
+         private const val LAUNCHER_PACKAGE = "com.android.launcher3"
+         private const val ROUND_ICON_METADATA_KEY = "$LAUNCHER_PACKAGE.LEVEL_PER_TICK_ICON_ROUND"
+diff --git a/iconloaderlib/tests/src/com/android/launcher3/icons/ClockDrawableWrapperTest.kt b/iconloaderlib/tests/src/com/android/launcher3/icons/ClockDrawableWrapperTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..84191e82bcd6b6622412b939a541c33870a4801c
+--- /dev/null
++++ b/iconloaderlib/tests/src/com/android/launcher3/icons/ClockDrawableWrapperTest.kt
+@@ -0,0 +1,106 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.launcher3.icons
++
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.drawable.AdaptiveIconDrawable
++import android.graphics.drawable.ColorDrawable
++import android.graphics.drawable.Drawable
++import android.graphics.drawable.LayerDrawable
++import com.android.launcher3.icons.ClockDrawableWrapper.Companion.INVALID_VALUE
++import com.android.launcher3.icons.ClockDrawableWrapper.Companion.nextTickDelay
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ClockDrawableWrapperTest {
++    @Test
++    fun deadlineFollowsTheDisplayedWallTime() {
++        assertEquals(1000L, ClockDrawableWrapper.TICK_MS)
++        assertEquals(1000L, nextTickDelay(12000, 12000, 1000))
++        assertEquals(695L, nextTickDelay(12300, 12305, 1000))
++        assertEquals(47695L, nextTickDelay(12300, 12305, 60000))
++        assertEquals(1L, nextTickDelay(-2, -1, 1000))
++    }
++
++    @Test
++    fun clockChangedOrHandAdvancedDuringDraw() {
++        assertEquals(0L, nextTickDelay(999, 1000, 1000))
++        assertEquals(0L, nextTickDelay(0, 63000, 60000))
++        assertEquals(0L, nextTickDelay(20000, 14000, 60000))
++    }
++
++    @Test
++    fun redrawingReusesThePendingCallbackAndChangingOwnerReplacesIt() {
++        val canvas = Canvas(Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888))
++        val host = Host()
++        val icon = makeIcon(0, 1, INVALID_VALUE)
++        icon.callback = host
++        repeat(16) { icon.draw(canvas) }
++        assertNotNull(host.pending)
++        // A minute boundary can pass while recording the drawing commands.
++        assertTrue(host.scheduled in 1..2)
++
++        val other = Host()
++        icon.callback = other
++        icon.draw(canvas)
++        assertNull(host.pending)
++        assertNotNull(other.pending)
++        icon.setVisible(false, false)
++        assertNull(other.pending)
++        icon.setVisible(true, true)
++        assertNotNull(other.pending)
++    }
++
++    @Test
++    fun staticLayersNeedNoTimer() {
++        val host = Host()
++        val icon = makeIcon(INVALID_VALUE, INVALID_VALUE, INVALID_VALUE)
++        icon.callback = host
++        icon.setVisible(true, true)
++        assertEquals(0, host.scheduled)
++    }
++
++    private fun makeIcon(hour: Int, minute: Int, second: Int): FastBitmapDrawable {
++        val layers = LayerDrawable(Array<Drawable>(3) { ColorDrawable(0xff009932.toInt()) })
++        val base = AdaptiveIconDrawable(ColorDrawable(-1), layers)
++        val info =
++            ClockDrawableWrapper.ClockAnimationInfo(
++                hour, minute, second, 0, 0, 0, base.constantState!!
++            )
++        return FastBitmapDrawable(null, IconShape.EMPTY, info).apply { setBounds(0, 0, 64, 64) }
++    }
++
++    private class Host : Drawable.Callback {
++        var scheduled = 0
++        var pending: Runnable? = null
++
++        override fun scheduleDrawable(who: Drawable, what: Runnable, time: Long) {
++            scheduled++
++            pending = what
++        }
++
++        override fun unscheduleDrawable(who: Drawable, what: Runnable) {
++            if (what === pending) pending = null
++        }
++
++        override fun invalidateDrawable(who: Drawable) {}
++    }
++}

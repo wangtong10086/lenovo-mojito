@@ -1,0 +1,308 @@
+diff --git a/va/drm/va_drm.c b/va/drm/va_drm.c
+index edfd8f2..22aa17e 100644
+--- a/va/drm/va_drm.c
++++ b/va/drm/va_drm.c
+@@ -28,6 +28,8 @@
+ #include "va_drm.h"
+ #include "va_backend.h"
+ #include "va_internal.h"
++#define MOJITO_VIDC_DRM
++#include "va_vidc.h"
+ #include "va_drmcommon.h"
+ #include "va_drm_auth.h"
+ #include "va_drm_utils.h"
+@@ -83,6 +85,24 @@
+     return VA_DRM_GetDriverNames(ctx, drivers, num_drivers);
+ }
+ 
++static int
++mojito_drm_render_node(int fd)
++{
++    struct stat st;
++    drmVersionPtr ver;
++    int ok;
++
++    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) ||
++        major(st.st_rdev) != 226 || minor(st.st_rdev) != 129)
++        return 0;
++    ver = drmGetVersion(fd);
++    if (!ver)
++        return 0;
++    ok = ver->name && strcmp(ver->name, "mojito") == 0;
++    drmFreeVersion(ver);
++    return ok;
++}
++
+ VADisplay
+ vaGetDisplayDRM(int fd)
+ {
+@@ -91,8 +111,25 @@
+     struct drm_state *drm_state       = NULL;
+     int node_type;
+ 
+-    if (fd < 0 || (node_type = drmGetNodeTypeFromFd(fd)) < 0)
++    /* The private workstation transport explicitly opts into -1 as
++     * the default display. A supplied descriptor must still identify a
++     * real device. Unconfigured libva users retain the upstream contract. */
++    if (fd == -1) {
++        const char *default_device = getenv("MOJITO_VA_DEFAULT");
++        if (default_device && !strcmp(default_device, "iris3"))
++            return vidc_default();
++    }
++    if (fd >= 0 && vidc_node(fd))
++        return vidc_create(fd);
++    if (fd < 0)
+         return NULL;
++    node_type = drmGetNodeTypeFromFd(fd);
++    if (node_type < 0) {
++        if (mojito_drm_render_node(fd))
++            node_type = DRM_NODE_RENDER;
++        else
++            return NULL;
++    }
+ 
+     /* Create new entry */
+     /* XXX: handle cache? */
+
+diff --git a/va/va_vidc.h b/va/va_vidc.h
+new file mode 100644
+index 0000000..da9cccc
+--- /dev/null
++++ b/va/va_vidc.h
+@@ -0,0 +1,143 @@
++/* SPDX-License-Identifier: MIT
++ * Private backend for the Mojito KGSL workstation. */
++#pragma once
++
++#include <fcntl.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <sys/ioctl.h>
++#include <linux/videodev2.h>
++
++/* Explicit V4L2 display for headless Qualcomm workstations. The VA driver
++ * may borrow the caller-owned descriptor for a single streaming session.
++ * Never use a video fd for DRM ioctls or auth. */
++static VAStatus
++vidc_names(VADisplayContextP display, char **drivers, unsigned *count)
++{
++    if (!drivers || !count || !*count)
++        return VA_STATUS_ERROR_INVALID_PARAMETER;
++    drivers[0] = strdup("msm_drm");
++    *count = drivers[0] != NULL;
++    return *count ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_ALLOCATION_FAILED;
++}
++
++static int
++vidc_node(int fd)
++{
++    struct stat st;
++    struct v4l2_capability cap = {0};
++    if (fstat(fd, &st) || !S_ISCHR(st.st_mode))
++        return 0;
++    /* The caller can have an authorized descriptor without path access.
++     * Identify the Video4Linux device by its kernel identity and capabilities. */
++    if (major(st.st_rdev) != 81 || ioctl(fd, VIDIOC_QUERYCAP, &cap))
++        return 0;
++    return !strncmp((char *)cap.driver, "msm_vidc_driver", sizeof cap.driver) &&
++        (!strncmp((char *)cap.card, "msm_vidc_encoder", sizeof cap.card) ||
++         !strncmp((char *)cap.card, "msm_vidc_decoder", sizeof cap.card)) &&
++        (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) != 0;
++}
++
++#ifdef MOJITO_VIDC_DRM
++#include "vidc_sessions.h"
++
++/* Explicit bounded preallocation for clients which supply a decoder device
++ * once at startup, then create and tear down VADisplays at runtime. No broker,
++ * background threads, encoder, heap or additional device types. No work when
++ * disabled. Only retain handles to the same verified decoder, never paths. */
++static struct vidc_pool pool = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++static struct vidc_pool *
++vidc_preallocate(int fd)
++{
++    const char *opt = getenv("MOJITO_VA_DECODER_POOL");
++    struct stat st;
++    struct v4l2_capability cap = {0};
++    int flags;
++    if (fd < 0 || !opt || strcmp(opt, "1") || (flags = fcntl(fd, F_GETFL)) < 0 ||
++        (flags & O_ACCMODE) != O_RDWR || fstat(fd, &st) ||
++        ioctl(fd, VIDIOC_QUERYCAP, &cap) ||
++        strncmp((char *)cap.card, "msm_vidc_decoder", sizeof cap.card))
++        return NULL;
++    pthread_mutex_lock(&pool.lock);
++    if (!pool.count) {
++        int first = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++        if (first >= 0) {
++            pool.sessions[pool.count++].fd = first;
++            pool.owner = getpid();
++            pool.dev = st.st_rdev;
++            while (pool.count < MOJITO_VIDC_SESSIONS) {
++                struct stat extra;
++                int next = open("/dev/video32", O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
++                if (next < 0)
++                    break;
++                if (fstat(next, &extra) || extra.st_rdev != st.st_rdev || !vidc_node(next)) {
++                    close(next);
++                    break;
++                }
++                pool.sessions[pool.count++].fd = next;
++            }
++        }
++    }
++    bool usable = pool.count && pool.dev == st.st_rdev && pool.owner == getpid();
++    pthread_mutex_unlock(&pool.lock);
++    return usable ? &pool : NULL;
++}
++
++__attribute__((destructor)) static void
++vidc_release_pool(void)
++{
++    while (pool.count)
++        close(pool.sessions[--pool.count].fd);
++}
++#endif
++
++static void
++vidc_destroy(VADisplayContextP display)
++{
++    free(display->pDriverContext);
++    free(display);
++}
++
++static VADisplay
++vidc_create(int fd)
++{
++    VADisplayContextP display = va_newDisplayContext();
++    if (!display)
++        return NULL;
++    VADriverContextP ctx = va_newDriverContext(display);
++    if (!ctx) {
++        free(display);
++        return NULL;
++    }
++    display->vaDestroy = vidc_destroy;
++    display->vaGetDriverNames = vidc_names;
++#ifdef MOJITO_VIDC_DRM
++    struct vidc_pool *sessions = vidc_preallocate(fd);
++    if (sessions) {
++        ctx->display_type = MOJITO_VIDC_POOL_DISPLAY;
++        ctx->native_dpy = sessions;
++        return display;
++    }
++#endif
++    ctx->display_type = 0x60; /* V4L2, no DRM state or presentation hooks */
++    /* Like vaGetDisplayDRM, the caller keeps this fd valid until vaTerminate.
++     * Zero denotes discovery without a caller-provided V4L2 session. */
++    ctx->native_dpy = (void *)((uintptr_t)fd + 1);
++    return display;
++}
++
++static inline VADisplay
++vidc_default(void)
++{
++    int fd = open("/dev/video32", O_RDWR | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0)
++        return NULL;
++    int matched = vidc_node(fd);
++    close(fd);
++    return matched ? vidc_create(-1) : NULL;
++}
+diff --git a/va/wayland/va_wayland.c b/va/wayland/va_wayland.c
+--- a/va/wayland/va_wayland.c
++++ b/va/wayland/va_wayland.c
+@@ -34,6 +34,8 @@
+ #include "va_backend.h"
+ #include "va_backend_wayland.h"
+ #include "va_internal.h"
++#include "va_vidc.h"
++#include "vidc_wayland.h"
+
+ static inline VADriverContextP
+ get_driver_context(VADisplay dpy)
+@@ -116,6 +118,11 @@ vaGetDisplayWl(struct wl_display *display)
+     struct VADriverVTableWayland *vtable;
+     unsigned int i;
+
++    if (!display)
++        return NULL;
++    VADisplay vidc = vidc_default();
++    if (vidc)
++        return vidc_wl_create(vidc, display);
+     pDisplayContext = va_newDisplayContext();
+     if (!pDisplayContext)
+         return NULL;
+@@ -160,5 +167,7 @@
+     if (!ctx)
+         return VA_STATUS_ERROR_INVALID_DISPLAY;
++    if (ctx->display_type == MOJITO_VIDC_WAYLAND_DISPLAY)
++        return vidc_wl_buffer(ctx, surface, 0, flags, out_buffer);
+     if (!ctx->vtable_wayland || !ctx->vtable_wayland->vaGetSurfaceBufferWl)
+         return VA_STATUS_ERROR_UNIMPLEMENTED;
+     return ctx->vtable_wayland->vaGetSurfaceBufferWl(ctx, surface, flags,
+@@ -178,5 +187,7 @@
+     if (!ctx)
+         return VA_STATUS_ERROR_INVALID_DISPLAY;
++    if (ctx->display_type == MOJITO_VIDC_WAYLAND_DISPLAY)
++        return vidc_wl_buffer(ctx, image, 1, flags, out_buffer);
+     if (!ctx->vtable_wayland || !ctx->vtable_wayland->vaGetImageBufferWl)
+         return VA_STATUS_ERROR_UNIMPLEMENTED;
+     return ctx->vtable_wayland->vaGetImageBufferWl(ctx, image, flags,
+diff --git a/va/meson.build b/va/meson.build
+--- a/va/meson.build
++++ b/va/meson.build
+@@ -171,6 +171,7 @@
+   install_headers(libva_x11_headers, subdir : 'va')
+
+   deps = [ libdrm_dep, x11_dep, xext_dep, xfixes_dep, x11_xcb_dep, xcb_dep, xcb_dri3_dep, libva_dep ]
++  deps += [dependency('xcb-shm', version : '>=1.10')]
+
+   libva_x11 = shared_library(
+     'va-x11',
+diff --git a/va/x11/va_x11.c b/va/x11/va_x11.c
+--- a/va/x11/va_x11.c
++++ b/va/x11/va_x11.c
+@@ -28,8 +28,10 @@
+ #include "va.h"
+ #include "va_backend.h"
+ #include "va_internal.h"
++#include "va_vidc.h"
+ #include "va_trace.h"
+ #include "va_x11.h"
++#include "vidc_x11.h"
+ #include "va_dri2.h"
+ #include "va_dri2_priv.h"
+ #include "va_dri3.h"
+@@ -104,6 +106,9 @@
+     if (!native_dpy)
+         return NULL;
+
++    VADisplay vidc = vidc_default();
++    if (vidc)
++        return vidc_x11_create(vidc, native_dpy);
+     pDisplayContext = va_newDisplayContext();
+     if (!pDisplayContext)
+         return NULL;
+@@ -179,6 +184,17 @@
+                  destx, desty, destw, desth,
+                  cliprects, number_cliprects, flags);
+
++    VADisplayContextP display = dpy;
++    if (display->vaDestroy == vidc_x11_destroy) {
++        VARectangle src = { srcx, srcy, srcw, srch };
++        VARectangle dst = { destx, desty, destw, desth };
++        vaStatus = vidc_x11_put(display, surface, draw, src, dst, cliprects,
++                                number_cliprects, flags);
++        VA_TRACE_RET(dpy, vaStatus);
++        return vaStatus;
++    }
++    if (!ctx->vtable || !ctx->vtable->vaPutSurface)
++        return VA_STATUS_ERROR_UNIMPLEMENTED;
+     vaStatus = ctx->vtable->vaPutSurface(ctx, surface, (void *)draw, srcx, srcy, srcw, srch,
+                                          destx, desty, destw, desth,
+                                          cliprects, number_cliprects, flags);

@@ -1,0 +1,520 @@
+Keep Rusticl image metadata and filtering accurate on Adreno 830.
+
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -137,6 +137,7 @@
+     InlineSampler((cl_addressing_mode, cl_filter_mode, bool)),
+     FormatArray,
+     OrderArray,
++    SamplerArray,
+     WorkDim,
+     WorkGroupOffsets,
+     NumWorkgroups,
+@@ -283,6 +284,7 @@
+                     }
+                     CompiledKernelArgType::FormatArray => blob_write_uint8(blob, 4),
+                     CompiledKernelArgType::OrderArray => blob_write_uint8(blob, 5),
++                    CompiledKernelArgType::SamplerArray => blob_write_uint8(blob, 11),
+                     CompiledKernelArgType::WorkDim => blob_write_uint8(blob, 6),
+                     CompiledKernelArgType::WorkGroupOffsets => blob_write_uint8(blob, 7),
+                     CompiledKernelArgType::NumWorkgroups => blob_write_uint8(blob, 8),
+@@ -317,6 +319,7 @@
+                     }
+                     4 => CompiledKernelArgType::FormatArray,
+                     5 => CompiledKernelArgType::OrderArray,
++                    11 => CompiledKernelArgType::SamplerArray,
+                     6 => CompiledKernelArgType::WorkDim,
+                     7 => CompiledKernelArgType::WorkGroupOffsets,
+                     8 => CompiledKernelArgType::NumWorkgroups,
+@@ -424,6 +427,7 @@
+     ///  - global_id_offsets are 0
+     ///  - workgroup_offsets are 0
+     ///  - local_size is info.local_size_hint
++    ///  - native sampling is sufficiently accurate for the bound formats
+     Optimized,
+ }
+
+@@ -952,13 +956,35 @@
+     }
+
+     if nir.num_images() > 0 || nir.num_textures() > 0 {
+-        let count = nir.num_images() + nir.num_textures();
++        // Gather-info counts both textures and bare sampler uniforms.
++        // Runtime order is always read images, then writable images.
++        let mut textures = 0;
++        let mut samplers = 0;
++        for var in nir.variables_with_mode(nir_variable_mode::nir_var_uniform) {
++            if unsafe { glsl_type_is_texture(var.type_) } {
++                textures = textures.max(var.data.binding + 1);
++            } else if unsafe { glsl_type_is_sampler(var.type_) } {
++                samplers = samplers.max(var.data.binding + 1);
++            }
++        }
++        lower_state.num_read_images = textures;
++        let count = nir.num_images() as u32 + textures;
++        lower_state.precise_reads = variant == NirKernelVariant::Default;
++        if lower_state.precise_reads && samplers > 0 {
++            add_var(
++                nir,
++                &mut lower_state.sampler_arr_loc,
++                CompiledKernelArgType::SamplerArray,
++                unsafe { glsl_array_type(glsl_uint8_t_type(), samplers, 1) },
++                c"sampler_modes",
++            );
++        }
+
+         add_var(
+             nir,
+             &mut lower_state.format_arr_loc,
+             CompiledKernelArgType::FormatArray,
+-            unsafe { glsl_array_type(glsl_int16_t_type(), count as u32, 2) },
++            unsafe { glsl_array_type(glsl_int16_t_type(), count, 2) },
+             c"image_formats",
+         );
+
+@@ -966,7 +992,7 @@
+             nir,
+             &mut lower_state.order_arr_loc,
+             CompiledKernelArgType::OrderArray,
+-            unsafe { glsl_array_type(glsl_int16_t_type(), count as u32, 2) },
++            unsafe { glsl_array_type(glsl_int16_t_type(), count, 2) },
+             c"image_orders",
+         );
+     }
+@@ -1123,7 +1149,8 @@
+         .nir
+         .reads_sysval(gl_system_value::SYSTEM_VALUE_GLOBAL_INVOCATION_ID);
+
+-    let mut optimized = (!Platform::dbg().no_variants && (has_offsets || has_wgs_hint))
++    let fast_reads = args.iter().any(|arg| arg.kind == KernelArgType::Texture);
++    let mut optimized = (!Platform::dbg().no_variants && (has_offsets || has_wgs_hint || fast_reads))
+         .then(|| default_build.clone());
+
+     compile_nir_variant(
+@@ -1227,7 +1254,7 @@
+     args: &[spirv::SPIRVKernelArg],
+     spec_constants: &HashMap<u32, nir_const_value>,
+     dev: &'static Device,
+-) -> SPIRVToNirResult {
++) -> Result<SPIRVToNirResult, &'static str> {
+     let cache = dev.screen().shader_cache();
+     let key = build.hash_key(cache.as_ref(), name, spec_constants);
+     let spirv_info = build.kernel_info(name).unwrap();
+@@ -1236,6 +1263,7 @@
+         .as_ref()
+         .and_then(|cache| cache.get(&mut key?))
+         .and_then(|entry| SPIRVToNirResult::deserialize(&entry, dev, spirv_info))
++        .map(Ok)
+         .unwrap_or_else(|| {
+             let nir = build.to_nir(name, dev, spec_constants);
+
+@@ -1244,7 +1272,31 @@
+                 nir.print();
+             }
+
+-            let (mut args, nir) = compile_nir_to_args(dev, nir, args, &dev.lib_clc);
++            let (mut args, mut nir) = compile_nir_to_args(dev, nir, args, &dev.lib_clc);
++
++            // Check the real descriptors, including deduplicated inline
++            // samplers, before NIR assigns indices in its fixed bitsets.
++            let mut views = 0;
++            let mut images = 0;
++            let mut samplers = 0;
++            for var in nir.variables_with_mode(
++                nir_variable_mode::nir_var_uniform | nir_variable_mode::nir_var_image,
++            ) {
++                if unsafe { glsl_type_is_sampler(var.type_) } {
++                    samplers += 1;
++                } else if unsafe { glsl_type_is_image(var.type_) } {
++                    if var.data.access() & gl_access_qualifier::ACCESS_NON_WRITEABLE.0 != 0 {
++                        views += 1;
++                    } else {
++                        images += 1;
++                    }
++                }
++            }
++            if views > dev.caps.max_read_images || images > dev.caps.max_write_images
++                || samplers > dev.max_samplers()
++            {
++                return Err("image or sampler count exceeds device limits");
++            }
+             let (default_build, optimized) = compile_nir_remaining(dev, nir, &args, name);
+
+             for build in [Some(&default_build), optimized.as_ref()].into_iter() {
+@@ -1270,7 +1322,7 @@
+                 }
+             }
+
+-            SPIRVToNirResult::new(dev, spirv_info, args, default_build, optimized)
++            Ok(SPIRVToNirResult::new(dev, spirv_info, args, default_build, optimized))
+         })
+ }
+
+@@ -1578,7 +1630,22 @@
+                 remaining /= grid[i].min(hw_max_grid[i]).max(1);
+             }
+
+-            let variant = if offsets == [0; 3]
++            // Keep the original native sampling path for ordinary images
++            // and samplers. The general variant handles mixed formats and
++            // nonzero offsets, including work split into multiple grids.
++            let mut packed = false;
++            for image in image_arcs.values() {
++                let fmt = &image.image_format;
++                packed |= fmt.image_channel_data_type == CL_UNORM_INT_2_101010_EXT;
++            }
++            let precise = packed || (!image_arcs.is_empty() && (
++                arg_values.iter().any(|arg| matches!(arg,
++                    Some(KernelArgValue::Sampler(s)) if s.filter_mode == CL_FILTER_LINEAR))
++                || nir_kernel_builds[NirKernelVariant::Default].compiled_args.iter()
++                    .any(|arg| matches!(arg.kind,
++                        CompiledKernelArgType::InlineSampler((_, CL_FILTER_LINEAR, _))))
++            ));
++            let variant = if !precise && offsets == [0; 3]
+                 && grid[0] <= hw_max_grid[0]
+                 && grid[1] <= hw_max_grid[1]
+                 && grid[2] <= hw_max_grid[2]
+@@ -1597,6 +1664,12 @@
+             let mut variable_local_size: u64 = static_local_size;
+             let printf_size = ctx.dev.printf_buffer_size() as u32;
+             let mut samplers = Vec::new();
++            let mut modes = Vec::new();
++            let mode = |addr: u32, filter: u32, norm: bool| {
++                (addr - CL_ADDRESS_NONE) as u8
++                    | (u8::from(filter == CL_FILTER_LINEAR) << 3)
++                    | (u8::from(norm) << 4)
++            };
+             let mut iviews = Vec::new();
+             let mut sviews = Vec::new();
+             let mut tex_formats: Vec<u16> = Vec::new();
+@@ -1735,6 +1808,13 @@
+                             }
+                             KernelArgValue::Sampler(sampler) => {
+                                 samplers.push(sampler.pipe());
++                                if variant == NirKernelVariant::Default {
++                                    modes.push(mode(
++                                        sampler.addressing_mode,
++                                        sampler.filter_mode,
++                                        sampler.normalized_coords,
++                                    ));
++                                }
+                             }
+                             KernelArgValue::None => {
+                                 if !arg.dead
+@@ -1769,7 +1849,11 @@
+                     }
+                     CompiledKernelArgType::InlineSampler(cl) => {
+                         samplers.push(Sampler::cl_to_pipe(cl));
++                        if variant == NirKernelVariant::Default {
++                            modes.push(mode(cl.0, cl.1, cl.2));
++                        }
+                     }
++                    CompiledKernelArgType::SamplerArray => exec_builder.add_values(&modes),
+                     CompiledKernelArgType::FormatArray => {
+                         exec_builder.add_values(unsafe { as_byte_slice(&tex_formats) });
+                         exec_builder.add_values(unsafe { as_byte_slice(&img_formats) });
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -14,6 +14,9 @@
+     size_t printf_buf_loc;
+     size_t format_arr_loc;
+     size_t order_arr_loc;
++    size_t sampler_arr_loc;
++    unsigned num_read_images;
++    bool precise_reads;
+     size_t work_dim_loc;
+     size_t num_workgroups_loc;
+ };
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -5,11 +5,229 @@
+  */
+
+ #include "CL/cl.h"
++#include "CL/cl_ext.h"
+
+ #include "nir.h"
+ #include "nir_builder.h"
+
+ #include "rusticl_nir.h"
++
++/* OpenCL C 8.4 requires clamp(rint(layer), 0, layers - 1).
++ * Adreno's nearest sampler rounds 0.5 up. Round ties to even before
++ * sampling, including the native variant and integer result types. */
++static bool
++cl_round_layer(nir_builder *b, nir_instr *instr, void *data)
++{
++    if (instr->type != nir_instr_type_tex)
++        return false;
++    nir_tex_instr *tex = nir_instr_as_tex(instr);
++    if (tex->op != nir_texop_txl || !tex->is_array)
++        return false;
++    int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++    nir_def *coords = tex->src[index].src.ssa;
++    unsigned last = coords->num_components - 1;
++    nir_def *pos[4];
++    b->cursor = nir_before_instr(instr);
++    for (unsigned i = 0; i < last; i++)
++        pos[i] = nir_channel(b, coords, i);
++    pos[last] = nir_fround_even(b, nir_channel(b, coords, last));
++    nir_src_rewrite(&tex->src[index].src, nir_vec(b, pos, last + 1));
++    return true;
++}
++
++/* Rusticl on Zink uses opaque texture derefs. Use the result type of
++ * read_imagef rather than trying to infer it from the void texture. */
++static nir_def *
++cl_fetch(nir_builder *b, nir_tex_instr *orig, nir_def *coord)
++{
++    nir_tex_instr *s = nir_tex_instr_create(b->shader, coord ? 3 : 2);
++    s->op = coord ? nir_texop_txf : nir_texop_txs;
++    s->sampler_dim = orig->sampler_dim;
++    s->is_array = orig->is_array;
++    s->dest_type = coord ? nir_type_float32 : nir_type_int32;
++    s->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
++                                   nir_get_tex_src(orig, nir_tex_src_texture_deref));
++    s->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
++    if (coord) {
++        s->coord_components = coord->num_components;
++        s->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
++    }
++    nir_def_init(&s->instr, &s->def, nir_tex_instr_dest_size(s), 32);
++    nir_builder_instr_insert(b, &s->instr);
++    return &s->def;
++}
++
++static nir_def *
++cl_parameter(nir_builder *b, unsigned loc, unsigned index)
++{
++    nir_variable *var = nir_find_variable_with_location(b->shader, nir_var_uniform, loc);
++    nir_deref_instr *arr = nir_build_deref_var(b, var);
++    return nir_u2u32(b, nir_load_deref(b, nir_build_deref_array_imm(b, arr, index)));
++}
++
++static nir_def *
++cl_border(nir_builder *b, nir_def *order)
++{
++    nir_def *opaque = nir_ior(b, nir_ieq_imm(b, order, CL_R),
++                                  nir_ieq_imm(b, order, CL_RG));
++    opaque = nir_ior(b, opaque, nir_ieq_imm(b, order, CL_RGB));
++    opaque = nir_ior(b, opaque, nir_ieq_imm(b, order, CL_LUMINANCE));
++    nir_def *zero = nir_imm_float(b, 0);
++    return nir_vec4(b, zero, zero, zero, nir_b2f32(b, opaque));
++}
++
++static nir_def *cl_unpack_alpha(nir_builder *, nir_def *, nir_def *);
++
++/* KGSL samples at quantized subtexel positions. Interpolation on either
++ * axis can shift by 1/256. In two dimensions the sum can exceed
++ * OpenCL precision limits. Fetch the neighbouring texels on the GPU
++ * and interpolate in linear light. Array layers are never filtered. */
++static nir_def *
++cl_linear(nir_builder *b, nir_tex_instr *tex, nir_def *mode, nir_def *order, nir_def *packed)
++{
++    unsigned dims = tex->coord_components - tex->is_array;
++    nir_def *address = nir_iand_imm(b, mode, 7);
++    nir_def *normalized = nir_test_mask(b, mode, 16);
++    nir_def *repeat = nir_ieq_imm(b, address, CL_ADDRESS_REPEAT - CL_ADDRESS_NONE);
++    nir_def *mirror = nir_ieq_imm(b, address, CL_ADDRESS_MIRRORED_REPEAT - CL_ADDRESS_NONE);
++    nir_def *clamp = nir_ieq_imm(b, address, CL_ADDRESS_CLAMP - CL_ADDRESS_NONE);
++    nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
++    nir_def *size = cl_fetch(b, tex, NULL);
++    nir_def *edge = cl_border(b, order);
++    nir_def *idx[3][2], *outside[3][2], *weight[3], *layer = NULL;
++
++    if (tex->is_array) {
++        nir_def *v = nir_channel(b, coord, dims);
++        nir_def *last = nir_iadd_imm(b, nir_channel(b, size, dims), -1);
++        layer = nir_f2i32(b, nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, 0)),
++                                     nir_i2f32(b, last)));
++    }
++    for (unsigned i = 0; i < dims; ++i) {
++        nir_def *n = nir_channel(b, size, i);
++        nir_def *last = nir_iadd_imm(b, n, -1);
++        nir_def *nf = nir_i2f32(b, n);
++        nir_def *v = nir_channel(b, coord, i);
++        nir_def *turn = nir_fround_even(b, nir_fmul_imm(b, v, 0.5));
++        nir_def *m = nir_fabs(b, nir_fsub(b, v, nir_fmul_imm(b, turn, 2)));
++        v = nir_bcsel(b, mirror, m, nir_bcsel(b, repeat, nir_ffract(b, v), v));
++        v = nir_bcsel(b, normalized, nir_fmul(b, v, nf), v);
++        v = nir_fmin(b, nf, nir_fmax(b, nir_imm_float(b, -1), nir_fadd_imm(b, v, -0.5)));
++        weight[i] = nir_ffract(b, v);
++        nir_def *base = nir_f2i32(b, nir_ffloor(b, v));
++        for (unsigned j = 0; j < 2; ++j) {
++            nir_def *p = nir_iadd_imm(b, base, j);
++            nir_def *oob = nir_uge(b, p, n);
++            outside[i][j] = nir_iand(b, oob, clamp);
++            /* After the unit interval reduction only -1 and n can wrap. */
++            nir_def *lo = nir_bcsel(b, repeat, last, nir_imm_int(b, 0));
++            nir_def *hi = nir_bcsel(b, repeat, nir_imm_int(b, 0), last);
++            idx[i][j] = nir_bcsel(b, oob, nir_bcsel(b, nir_ilt_imm(b, p, 0), lo, hi), p);
++        }
++    }
++
++    nir_def *samples[8];
++    unsigned count = 1u << dims;
++    for (unsigned k = 0; k < count; ++k) {
++        nir_def *pos[4], *border = nir_imm_false(b);
++        for (unsigned i = 0; i < dims; ++i) {
++            unsigned pick = (k >> i) & 1;
++            pos[i] = idx[i][pick];
++            border = nir_ior(b, border, outside[i][pick]);
++        }
++        if (layer)
++            pos[dims] = layer;
++        nir_def *p = nir_vec(b, pos, tex->coord_components);
++        nir_def *value = cl_unpack_alpha(b, cl_fetch(b, tex, p), packed);
++        samples[k] = nir_bcsel(b, border, edge, value);
++    }
++    for (unsigned i = 0; i < dims; ++i) {
++        count >>= 1;
++        nir_def *a = weight[i];
++        nir_def *inv = nir_fsub(b, nir_imm_float(b, 1), a);
++        for (unsigned k = 0; k < count; ++k) {
++            nir_def *v0 = samples[2 * k], *v1 = samples[2 * k + 1];
++            nir_def *sum = nir_fadd(b, nir_fmul(b, v0, inv), nir_fmul(b, v1, a));
++            samples[k] = nir_bcsel(b, nir_feq_imm(b, a, 0), v0, sum);
++        }
++    }
++    return samples[0];
++}
++
++/* The A2 channel is delivered as if decoded to half. Recover the two
++ * original bits for unfiltered reads, including reads without a sampler. */
++static nir_def *
++cl_unpack_alpha(nir_builder *b, nir_def *v, nir_def *packed)
++{
++    nir_def *a = nir_channel(b, v, 3);
++    nir_def *fixed = nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, a, 3)), 1.0f / 3.0f);
++    return nir_vec4(b, nir_channel(b, v, 0), nir_channel(b, v, 1),
++                    nir_channel(b, v, 2), nir_bcsel(b, packed, fixed, a));
++}
++
++static bool
++cl_read_filter(const nir_instr *instr, const void *data)
++{
++    if (instr->type != nir_instr_type_tex)
++        return false;
++    const nir_tex_instr *tex = nir_instr_as_tex(instr);
++    return (tex->op == nir_texop_txl || tex->op == nir_texop_txf) &&
++           tex->dest_type == nir_type_float32 && tex->def.num_components == 4;
++}
++
++static nir_def *
++cl_lower_read(nir_builder *b, nir_instr *instr, void *data)
++{
++    struct rusticl_lower_state *state = data;
++    nir_tex_instr *tex = nir_instr_as_tex(instr);
++    nir_deref_instr *deref = nir_get_tex_deref(tex, nir_tex_src_texture_deref);
++    if (!deref || deref->deref_type != nir_deref_type_var)
++        return NULL;
++    unsigned image = deref->var->data.binding;
++    nir_def *format = cl_parameter(b, state->format_arr_loc, image);
++    nir_def *packed = nir_ieq_imm(b, format, CL_UNORM_INT_2_101010_EXT);
++    if (tex->op == nir_texop_txf)
++        return cl_unpack_alpha(b, &tex->def, packed);
++    nir_deref_instr *sampler = nir_get_tex_deref(tex, nir_tex_src_sampler_deref);
++    if (!sampler || sampler->deref_type != nir_deref_type_var ||
++        tex->coord_components <= tex->is_array || tex->coord_components - tex->is_array > 3)
++        return NULL;
++
++    nir_def *order = cl_parameter(b, state->order_arr_loc, image);
++    /* Inline samplers are constant across all dispatches. Fold address
++     * arithmetic and avoid generating an unused sampling path for each
++     * read in filters with many taps. */
++    if (sampler->var->data.sampler.is_inline_sampler) {
++        if (sampler->var->data.sampler.filter_mode == SAMPLER_FILTER_MODE_NEAREST)
++            return cl_unpack_alpha(b, &tex->def, packed);
++        unsigned mode = sampler->var->data.sampler.addressing_mode | 8 |
++                        (sampler->var->data.sampler.normalized_coordinates << 4);
++        return cl_linear(b, tex, nir_imm_int(b, mode), order, packed);
++    }
++    nir_def *mode = cl_parameter(b, state->sampler_arr_loc, sampler->var->data.binding);
++    nir_def *linear = nir_test_mask(b, mode, 8);
++    /* Keep native sampling on the nearest branch. Move the
++     * instruction so the lowered fetches are never processed recursively. */
++    nir_if *branch = nir_push_if(b, linear);
++    nir_def *address = nir_iand_imm(b, mode, 7);
++    /* NONE has no out-of-range guarantee. Both it and CLAMP_TO_EDGE
++     * only need bounded neighbours. Branch once on the uniform modes
++     * so common resize kernels skip wrap, border and A2 arithmetic. */
++    nir_def *simple = nir_iand(b, nir_ule_imm(b, address,
++                                CL_ADDRESS_CLAMP_TO_EDGE - CL_ADDRESS_NONE), nir_inot(b, packed));
++    nir_if *edge = nir_push_if(b, simple);
++    nir_def *norm = nir_iand_imm(b, mode, 16);
++    nir_def *v_edge = cl_linear(b, tex, norm, order, nir_imm_false(b));
++    nir_push_else(b, edge);
++    nir_def *v_general = cl_linear(b, tex, mode, order, packed);
++    nir_pop_if(b, edge);
++    nir_def *v = nir_if_phi(b, v_edge, v_general);
++    nir_push_else(b, branch);
++    nir_instr_move(b->cursor, instr);
++    b->cursor = nir_after_instr(instr);
++    nir_def *native = cl_unpack_alpha(b, &tex->def, packed);
++    nir_pop_if(b, NULL);
++    return nir_if_phi(b, v, native);
++}
+
+ static bool
+ rusticl_lower_intrinsics_filter(const nir_instr* instr, const void* state)
+@@ -52,8 +270,8 @@
+         }
+
+         // we put write images after read images
+-        if (glsl_type_is_image(var->type)) {
+-            val = nir_iadd_imm(b, val, b->shader->info.num_textures);
++        if (!(nir_intrinsic_access(intrins) & ACCESS_NON_WRITEABLE)) {
++            val = nir_iadd_imm(b, val, state->num_read_images);
+         }
+
+         deref = nir_build_deref_var(b, var);
+@@ -93,7 +311,11 @@
+ bool
+ rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state* state)
+ {
+-    return nir_shader_lower_instructions(
++    bool progress = nir_shader_instructions_pass(nir, cl_round_layer,
++                                                  nir_metadata_control_flow, NULL);
++    if (state->precise_reads)
++        progress |= nir_shader_lower_instructions(nir, cl_read_filter, cl_lower_read, state);
++    return progress | nir_shader_lower_instructions(
+         nir,
+         rusticl_lower_intrinsics_filter,
+         rusticl_lower_intrinsics_instr,
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -139,10 +139,20 @@
+                 if !build.is_success() || build.bin_type != CL_PROGRAM_BINARY_TYPE_EXECUTABLE {
+                     continue;
+                 }
+
+-                let build_result =
+-                    convert_spirv_to_nir(build, kernel_name, &args, &self.spec_constants, dev);
++                let build_result = match convert_spirv_to_nir(
++                    build, kernel_name, &args, &self.spec_constants, dev,
++                ) {
++                    Ok(result) => result,
++                    Err(reason) => {
++                        build.status = CL_BUILD_ERROR;
++                        build.bin_type = CL_PROGRAM_BINARY_TYPE_NONE;
++                        build.kernels.clear();
++                        build.log.push_str(&format!("{kernel_name}: {reason}\n"));
++                        continue;
++                    }
++                };
+                 kernel_info_set.insert(build_result.kernel_info);
+
+                 self.builds_by_device.get_mut(dev).unwrap().kernels.insert(
+                     kernel_name.clone(),
+@@ -150,8 +160,11 @@
+                 );
+             }
+
+             // we want the same (internal) args for every compiled kernel, for now
++            if kernel_info_set.is_empty() {
++                continue;
++            }
+             assert_eq!(kernel_info_set.len(), 1);
+             let mut kernel_info = kernel_info_set.into_iter().next().unwrap();
+
+             // spec: For kernels not created from OpenCL C source and the clCreateProgramWithSource

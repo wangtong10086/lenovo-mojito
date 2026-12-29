@@ -1,0 +1,120 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Use unshare -Ur on the host to test only disposable files.
+# Only the three file-install functions are sourced. No service is started.
+set -eu
+umask 022
+[ "$(id -u)" = 0 ] && { [ "$#" = 1 ] || [ "$#" = 3 ]; } && [ -f "$1" ] || {
+    echo "usage: $0 SETUP [BUNDLE STOCK_LIBRARY]" >&2
+    exit 2
+}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/kwin-test.XXXXXX")
+trap 'rm -rf "$scratch"' 0
+sed -n '/^sync_deb_artifact() {/,/^}/p; /^install_kwin_pair() (/,/^)/p;
+    /^sync_desktop_artifacts() {/,/^}/p' "$1" > "$scratch/install"
+log_w() { echo "Test fallback: $*" >&2; }
+# shellcheck source=/dev/null
+. "$scratch/install"
+export STAGE_DIR="$scratch/rom" ROOTFS_MNT="$scratch/debian"
+inputs="$STAGE_DIR/kwin-pair"
+desktop="$ROOTFS_MNT/usr/local"
+abi_dir="$ROOTFS_MNT/usr/lib/aarch64-linux-gnu"
+mkdir -p "$inputs" "$desktop/bin" "$desktop/lib" "$abi_dir"
+ln -s libkwin.so.6.3.6 "$abi_dir/libkwin.so.6"
+fixture_sha256() { sha256sum "$1" | cut -d ' ' -f1; }
+if [ "$#" = 3 ]; then
+    cp "$3" "$abi_dir/libkwin.so.6.3.6"
+    for file in libkwin.so.6 mojito-input-mux kwin_wayland_mojito manifest; do
+        cp "$2/$file" "$inputs/$file"
+    done
+    sync_desktop_artifacts
+    digest=$(fixture_sha256 "$inputs/libkwin.so.6")
+    for file in kwin_wayland_mojito mojito-input-mux; do
+        cmp -s "$inputs/$file" "$desktop/bin/$file"
+    done
+    cmp -s "$inputs/libkwin.so.6" "$desktop/lib/mojito-kwin/$digest/libkwin.so.6"
+    cmp -s "$3" "$abi_dir/libkwin.so.6.3.6"
+    echo "PASS full ARM64 artifacts installed in a temporary root, distribution library intact"
+    exit 0
+fi
+echo distro > "$abi_dir/libkwin.so.6.3.6"
+echo private > "$inputs/libkwin.so.6"
+for file in kwin_wayland_mojito mojito-input-mux; do
+    echo "legacy $file" > "$STAGE_DIR/$file"
+    echo "new $file" > "$inputs/$file"
+done
+digest=$(fixture_sha256 "$inputs/libkwin.so.6")
+library="$desktop/lib/mojito-kwin/$digest/libkwin.so.6"
+echo "$(fixture_sha256 "$abi_dir/libkwin.so.6.3.6") $digest $(fixture_sha256 "$inputs/kwin_wayland_mojito") $(fixture_sha256 "$inputs/mojito-input-mux")" > "$inputs/manifest"
+
+check_install() {
+    for f in kwin_wayland_mojito mojito-input-mux; do
+        cmp -s "$1/$f" "$desktop/bin/$f"
+        [ "$(stat -c '%u:%g:%a' "$desktop/bin/$f")" = 0:0:755 ]
+    done
+    [ "$(cat "$abi_dir/libkwin.so.6.3.6")" = distro ]
+    [ -z "$(find "$desktop" -name '.mojito-kwin.*' -print)" ]
+}
+
+mv "$inputs" "$scratch/off"
+sync_desktop_artifacts
+check_install "$STAGE_DIR"
+mv "$scratch/off" "$inputs"
+sync_desktop_artifacts
+check_install "$inputs"
+cmp -s "$inputs/libkwin.so.6" "$library"
+[ "$(stat -c '%u:%g:%a' "$library")" = 0:0:644 ]
+old=$(stat -c '%i' "$library" "$desktop/bin/kwin_wayland_mojito" "$desktop/bin/mojito-input-mux")
+sync_desktop_artifacts
+[ "$old" = "$(stat -c '%i' "$library" "$desktop/bin/kwin_wayland_mojito" "$desktop/bin/mojito-input-mux")" ]
+echo damaged > "$library"
+sync_desktop_artifacts
+cmp -s "$inputs/libkwin.so.6" "$library"
+
+for item in libkwin.so.6 mojito-input-mux kwin_wayland_mojito manifest; do
+    mv "$inputs/$item" "$scratch/saved"
+    sync_desktop_artifacts
+    check_install "$STAGE_DIR"
+    echo damaged > "$inputs/$item"
+    sync_desktop_artifacts
+    check_install "$STAGE_DIR"
+    mv "$scratch/saved" "$inputs/$item"
+done
+echo different > "$abi_dir/libkwin.so.6.3.6"
+sync_desktop_artifacts
+echo distro > "$abi_dir/libkwin.so.6.3.6"
+check_install "$STAGE_DIR"
+(
+    cp() {
+        if [ "$1" = "$inputs/kwin_wayland_mojito" ]; then return 1; fi
+        command cp "$@"
+    }
+    if install_kwin_pair; then exit 1; fi
+    check_install "$STAGE_DIR"
+)
+(
+    mv() {
+        if [ "$3" = "$desktop/bin/kwin_wayland_mojito" ]; then return 1; fi
+        command mv "$@"
+    }
+    prev=$(stat -c '%i' "$desktop/bin/mojito-input-mux")
+    if install_kwin_pair; then exit 1; fi
+    check_install "$STAGE_DIR"
+    [ "$prev" = "$(stat -c '%i' "$desktop/bin/mojito-input-mux")" ]
+    rm -f "$desktop/bin/mojito-input-mux"
+    if install_kwin_pair; then exit 1; fi
+    [ ! -e "$desktop/bin/mojito-input-mux" ]
+)
+echo untouched > "$scratch/sentinel"
+rm -f "$library"
+ln -s "$scratch/sentinel" "$library"
+sync_desktop_artifacts
+check_install "$STAGE_DIR"
+[ "$(cat "$scratch/sentinel")" = untouched ]
+rm -f "$library"
+sync_desktop_artifacts
+check_install "$inputs"
+mv "$inputs" "$scratch/disabled"
+sync_desktop_artifacts
+check_install "$STAGE_DIR"
+echo "PASS optional KWin pair, idempotence, repair, missing files, corruption, ABI, copy and rename failures, symlink and rollback"

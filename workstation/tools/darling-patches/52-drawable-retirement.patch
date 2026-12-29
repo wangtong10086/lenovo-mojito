@@ -1,0 +1,357 @@
+diff --git a/QuartzCore/CAMetalDrawable.mm b/QuartzCore/CAMetalDrawable.mm
+index 63694e2..d54dea3 100644
+--- a/QuartzCore/CAMetalDrawable.mm
++++ b/QuartzCore/CAMetalDrawable.mm
+@@ -1049,7 +1049,10 @@ void CAMetalDrawableActual::present() {
+ 		// the compositor holds it.
+ 		_semaphore = _texture->synchronizePresentation();
+ 
+-		[layer queuePresent: _drawableID];
++		// The layer can be resized between objc_loadWeak and queuing.
++		if (![layer queuePresent: this]) {
++			didDrop();
++		}
+ 	}
+ }
+ 
+@@ -1109,7 +1112,7 @@ void CAMetalDrawableActual::runDidPresentCallback() {
+ void CAMetalDrawableActual::release() {
+ 	@autoreleasepool {
+ 		CAMetalLayerInternal* layer = objc_loadWeak(&_layer);
+-		[layer releaseDrawable: _drawableID];
++		[layer releaseDrawable: this];
+ 	}
+ };
+ 
+@@ -1344,7 +1347,7 @@ void CAMetalSwapchainDrawable::release() {
+ 
+ 	@autoreleasepool {
+ 		CAMetalLayerInternal* layer = objc_loadWeak(&_layer);
+-		[layer releaseSwapchainDrawable];
++		[layer releaseSwapchainDrawable: _drawableID];
+ 	}
+ };
+ 
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 6b884a9..6522ad1 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -800,6 +800,10 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	NSDate* endTime = [NSDate dateWithTimeIntervalSinceNow: 1];
+ 
+ 	while (_usableDrawablesBitmap == 0) {
++		if (_acquireLayer) {
++			[_drawableCondition unlock];
++			return [self nextSwapchainDrawable];
++		}
+ 		// A queued present is composited, and its drawable handed back, by a render
+ 		// pass of the layer context, and that pass runs on the main thread. A caller
+ 		// on the main thread would be waiting here for its own thread, so it runs the
+@@ -917,16 +921,20 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	}
+ 
+ 	// the swapchain goes before the window it presents to
++	[_drawableCondition lock];
++	if (_acquireLayer == swapchain.get()) {
++		_acquireLayer = nullptr;
++		_firstSwapchainDrawableID = _nextSwapchainDrawableID;
++		_swapchainOutstanding = 0;
++		[_drawableCondition broadcast];
++	}
++	[_drawableCondition unlock];
+ 	swapchain.reset();
+ 	if (provider) {
+ 		[provider destroyMetalSurfaceForLayer: self];
+ 		[provider release];
+ 	}
+ 
+-	[_drawableCondition lock];
+-	_swapchainOutstanding = 0;
+-	[_drawableCondition broadcast];
+-	[_drawableCondition unlock];
+ }
+ 
+ // Moves the native surface to where the layer is now, when that changed.
+@@ -1094,6 +1102,12 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			_swapchainLayer = swapchain;
+ 			_surfaceProvider = [subwindow retain];
+ 		}
++		[_drawableCondition lock];
++		_acquireLayer = swapchain.get();
++		_firstSwapchainDrawableID = _nextSwapchainDrawableID;
++		_swapchainOutstanding = 0;
++		[_drawableCondition broadcast];
++		[_drawableCondition unlock];
+ 	}
+ 
+ 	CGSize size = scaled ? _drawableSize : surface.pixelSize;
+@@ -1127,7 +1141,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	// at most maximumDrawableCount drawables are out at once; the one that would be the next waits
+ 	// for a present of another
+ 	[_drawableCondition lock];
+-	while (_swapchainOutstanding >= _maximumDrawableCount) {
++	while (_acquireLayer == swapchain.get() && _swapchainOutstanding >= _maximumDrawableCount) {
+ 		if (_allowsNextDrawableTimeout) {
+ 			if (![_drawableCondition waitUntilDate: endTime]) {
+ 				[_drawableCondition unlock];
+@@ -1137,6 +1151,10 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			[_drawableCondition wait];
+ 		}
+ 	}
++	if (_acquireLayer != swapchain.get()) {
++		[_drawableCondition unlock];
++		return nil;
++	}
+ 	++_swapchainOutstanding;
+ 	NSUInteger drawableID = _nextSwapchainDrawableID++;
+ 	[_drawableCondition unlock];
+@@ -1162,7 +1180,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	}
+ 
+ 	if (!drawable) {
+-		[self releaseSwapchainDrawable];
++		[self releaseSwapchainDrawable: drawableID];
+ 		return nil;
+ 	}
+ 
+@@ -1170,21 +1188,25 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	return [[[CAMetalDrawableInternal alloc] initWithLayer: self drawable: wrapped] autorelease];
+ }
+ 
+-- (void)releaseSwapchainDrawable
++- (void)releaseSwapchainDrawable: (NSUInteger)drawableID
+ {
+ 	[_drawableCondition lock];
+-	if (_swapchainOutstanding > 0) {
++	if (drawableID >= _firstSwapchainDrawableID && _swapchainOutstanding > 0) {
+ 		--_swapchainOutstanding;
+ 	}
+ 	[_drawableCondition broadcast];
+ 	[_drawableCondition unlock];
+ }
+ 
+-- (void)queuePresent: (NSUInteger)drawableID
++- (BOOL)queuePresent: (CAMetalDrawableActual*)drawable
+ {
+-	std::shared_ptr<CAMetalDrawableActual> overflowed;
++	const NSUInteger drawableID = drawable->drawableID();
+ 
+ 	[_drawableCondition lock];
++	if (drawableID >= _drawables.size() || _drawables[drawableID].get() != drawable) {
++		[_drawableCondition unlock];
++		return NO;
++	}
+ 	// Every entry names a drawable that is still checked out, since -nextDrawable
+ 	// cleared its _usableDrawablesBitmap bit and -releaseDrawable: only sets it
+ 	// back after a -prepareRender already popped the entry. So the queue cannot
+@@ -1198,22 +1220,17 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			[_drawableCondition broadcast];
+ 		}
+ 	} else {
+-		overflowed = _drawables[drawableID];
++		[_drawableCondition unlock];
++		return NO;
+ 	}
+ 	[_drawableCondition unlock];
+ 
+-	if (overflowed) {
+-		// Report the present as dropped, which fires the drawable's presented
+-		// handlers and recycles the slot. Outside the lock, because those handlers
+-		// end in -releaseDrawable:, which relocks it.
+-		overflowed->didDrop();
+-	}
+-
+ 	// we now need to schedule a render
+ 	//
+ 	// FIXME: once we fix up CALayer and make it more featureful, this needs to change to `self.needsDisplay = YES` or equivalently `[self setNeedsDisplay: YES]`
+ 	// right now, CALayer is missing all the needs-display logic (which is currently in NSView)
+ 	[self display];
++	return YES;
+ }
+ 
+ // Reports the drawable shown by the last composited present as presented, which
+@@ -1222,21 +1239,23 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ {
+ 	std::shared_ptr<CAMetalDrawableActual> displayed;
+ 
+-	@synchronized(self) {
+-		displayed = std::move(_lastPresentedDrawable);
+-		_lastPresentedDrawable = nullptr;
+-	}
++	[_drawableCondition lock];
++	displayed = std::move(_lastPresentedDrawable);
++	[_drawableCondition unlock];
+ 
+ 	if (displayed) {
+ 		displayed->didPresent();
+ 	}
+ }
+ 
+-- (void)releaseDrawable: (NSUInteger)drawableID
++- (void)releaseDrawable: (CAMetalDrawableActual*)drawable
+ {
+ 	[_drawableCondition lock];
+-	_usableDrawablesBitmap |= 1u << drawableID;
+-	[_drawableCondition signal];
++	const NSUInteger drawableID = drawable->drawableID();
++	if (drawableID < _drawables.size() && _drawables[drawableID].get() == drawable) {
++		_usableDrawablesBitmap |= 1u << drawableID;
++		[_drawableCondition signal];
++	}
+ 	[_drawableCondition unlock];
+ }
+ 
+@@ -1264,36 +1283,36 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 
+ 	[_drawableCondition lock];
+ 
+-	// drop all queued presentations
++	// Detach the old pool atomically. A presented handler can request
++	// another drawable or resize the layer again. Run handlers only once
++	// the new pool is ready, the GL state is restored and no lock is held.
++	auto displayed = std::move(_lastPresentedDrawable);
++	decltype(_drawables) retired;
++	retired.swap(_drawables);
++	decltype(_drawables) dropped;
+ 	for (NSUInteger i = 0; i < _queuedDrawableCount; ++i) {
+-		auto& drawable = _drawables[_queuedDrawables[i]];
+-
+-		// disown it first so it doesn't try to release itself
+-		// (and end up deadlocking in `releaseDrawable:`)
+-		drawable->disown();
+-
+-		drawable->didDrop();
++		dropped[i] = retired[_queuedDrawables[i]];
+ 	}
+ 	_queuedDrawableCount = 0;
+ 
+-	// clear the drawable array (and disown them so they don't try to queue with us anymore)
+-	for (auto& drawable: _drawables) {
++	for (auto& drawable: retired) {
+ 		if (drawable) {
+ 			drawable->disown();
+ 		}
+-		drawable = nullptr;
+ 	}
+ 	_usableDrawablesBitmap = 0;
++	_drawablesUseDMABuf = NO;
++	auto finish = [&] {
++		if (displayed) displayed->didPresent();
++		for (auto& d: dropped) if (d) d->didDrop();
++	};
+ 
+ 	// A layer that can present to a native window through a swapchain has no use for the pool below.
+-	if (swapchain) {
+-		[_drawableCondition unlock];
+-		return;
+-	}
+-
+-	if (!_device || !NS_EXTRA(CALayer, self)->_context.glContext || _drawableSize.width == 0 || _drawableSize.height == 0) {
+-		// can't create new drawables
++	if (swapchain || !_device || !NS_EXTRA(CALayer, self)->_context.glContext ||
++	    _drawableSize.width == 0 || _drawableSize.height == 0) {
++		[_drawableCondition broadcast];
+ 		[_drawableCondition unlock];
++		finish();
+ 		return;
+ 	}
+ 
+@@ -1343,6 +1362,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	}
+ 
+ 	CGLSetCurrentContext(prev);
++	finish();
+ }
+ 
+ // Whether a present is queued that -prepareRender has not composited yet. The
+@@ -1408,6 +1428,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	}
+ 	[_drawableCondition unlock];
+ 
++	bool copied = false;
+ 	if (drawable) {
+ 		if (!drawable->texture()->usesDMABuf()) {
+ 			CAMetalDrawableWarnIfDisplayedOnAnotherDevice(std::dynamic_pointer_cast<Indium::PrivateDevice>(((MTLDeviceInternal*)_device).device));
+@@ -1450,6 +1471,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			reportGLErrors();
+ 			// The copy is the only read of the drawable's image: give it back to Vulkan.
+ 			drawable->handBack();
++			copied = true;
+ 			if (CAMetalZeroCopyVerifyEnabled()) {
+ 				[self sampleCompositedFrame];
+ 			}
+@@ -1477,15 +1499,18 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		}
+ 	}
+ 
+-	@synchronized(self) {
+-		// FIXME: this is wrong, but there's no good way to tell when the texture is actually fully rendered/presented.
+-		//        this is at least close enough. it should balance out in the long run since we're supposed to be invoked on vsync
+-		//        or at least a fixed interval.
+-		if (_lastPresentedDrawable) {
+-			_lastPresentedDrawable->didPresent();
+-		}
+-		_lastPresentedDrawable = drawable;
++	// Keep the existing next-composite approximation for presentedTime.
++	// A concurrent rebuild must not adopt a stale slot into the new pool.
++	[_drawableCondition lock];
++	bool current = drawable && _drawables[drawable->drawableID()] == drawable;
++	std::shared_ptr<CAMetalDrawableActual> displayed;
++	if (!drawable || current) {
++		displayed = std::move(_lastPresentedDrawable);
++		if (copied) _lastPresentedDrawable = drawable;
+ 	}
++	[_drawableCondition unlock];
++	if (displayed) displayed->didPresent();
++	if (drawable && (!current || !copied)) drawable->didDrop();
+ }
+ 
+ // Reads the colours at the centres of the four quadrants of the layer's texture, for tests (see -copyCompositedSamples:).
+@@ -1601,13 +1626,10 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 	//
+ 	// FIXME: if we're the layer for a root view, this won't be called (i think) so we'll just be leaked.
+ 	//        we'll probably have to add another private method to be called when the layer is released externally (e.g. by the layer context).
+-	@synchronized(self) {
+-		if (_lastPresentedDrawable) {
+-			// no way to tell if it was actually presented or not, so assume it was dropped
+-			_lastPresentedDrawable->didDrop();
+-			_lastPresentedDrawable = nullptr;
+-		}
+-	}
++	[_drawableCondition lock];
++	auto displayed = std::move(_lastPresentedDrawable);
++	[_drawableCondition unlock];
++	if (displayed) displayed->didDrop();
+ 	[super removeFromSuperlayer];
+ }
+ 
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index b795beb..82f73fb 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -89,6 +89,10 @@ namespace IndiumKit {
+ 	// Drawables handed out and not presented yet, and the next drawable ID; guarded by _drawableCondition.
+ 	NSUInteger _swapchainOutstanding;
+ 	NSUInteger _nextSwapchainDrawableID;
++	// Guarded by _drawableCondition. Check identity with a strong reference
++	// on acquisition, and the monotonic ID range on return.
++	IndiumKit::Layer* _acquireLayer;
++	NSUInteger _firstSwapchainDrawableID;
+ 	// The window and device a swapchain could not be made for; not tried again until either changes.
+ 	id _refusedSubwindow;
+ 	id _refusedDevice;
+@@ -102,11 +106,11 @@ namespace IndiumKit {
+ 	BOOL _planeAllowed;
+ }
+ 
+-- (void)queuePresent: (NSUInteger)drawableID;
+-- (void)releaseDrawable: (NSUInteger)drawableID;
++- (BOOL)queuePresent: (CAMetalDrawableActual*)drawable;
++- (void)releaseDrawable: (CAMetalDrawableActual*)drawable;
+ - (void)releaseDisplayedDrawable;
+ // A drawable from the swapchain is no longer in use.
+-- (void)releaseSwapchainDrawable;
++- (void)releaseSwapchainDrawable: (NSUInteger)drawableID;
+ // Whether the layer presents through a swapchain on a native window.
+ - (BOOL)presentsThroughSwapchain;
+ 

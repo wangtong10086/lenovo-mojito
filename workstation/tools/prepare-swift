@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Host tools for rebuilding Darling only. The Swift compiler is not copied to Android.
+set -euo pipefail
+umask 077
+if (( $# < 2 || $# > 3 )) || [[ -n ${3:-} && $3 != --offline ]]; then
+    echo "Usage: $0 WORKDIR CACHE [--offline]" >&2
+    exit 2
+fi
+[[ "$EUID" != 0 ]]
+mkdir -p "$1" "$2"
+out=$(realpath "$1")
+cache=$(realpath "$2")
+[[ ! -e "$out/swift-6.3.3" && ! -e "$out/swift-demangle-6.3.3" ]]
+tmp=$(mktemp -d "$out/.swift.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+offline=${3:-}
+mkdir "$tmp/keyring"
+fetch() {
+    local name=$1 url=$2 hash=$3
+    if [[ ! -f "$cache/$name" ]]; then
+        [[ -z "$offline" ]] || { echo "Missing $name" >&2; exit 2; }
+        curl -fLsS --retry 3 --proto '=https' --proto-redir '=https' \
+            --output "$tmp/$name" "$url"
+        [[ -z "$hash" ]] || echo "$hash  $tmp/$name" | sha256sum -c -
+        mv -n "$tmp/$name" "$cache/$name"
+    fi
+    [[ ! -L "$cache/$name" ]]
+    [[ -z "$hash" ]] || echo "$hash  $cache/$name" | sha256sum -c -
+}
+file=swift-6.3.3-RELEASE-debian12.tar.gz
+url=https://download.swift.org/swift-6.3.3-release/debian12/swift-6.3.3-RELEASE/$file
+fetch "$file" "$url" 19e0c78cad5418ad48bfa87aa20c53ac9ac9996d1695d04dd94f7c7ea4eb133f
+fetch "$file.sig" "$url.sig" c0cde489ed0d3e3d77777bf69cf80bdcbde101d10e6301d12ea91e1a71b835e1
+fetch swift-signers.asc https://www.swift.org/keys/all-keys.asc ''
+fetch swift-6.3.3.tar.gz https://codeload.github.com/swiftlang/swift/tar.gz/refs/tags/swift-6.3.3-RELEASE \
+    a96425b6626ede8518423810450763da541fb28501e27009badb6a6f6534c411
+gpg --batch --no-options --homedir "$tmp/keyring" --dearmor -o "$tmp/swift.gpg" "$cache/swift-signers.asc"
+gpgv --homedir "$tmp/keyring" --keyring "$tmp/swift.gpg" --status-fd=1 \
+    "$cache/$file.sig" "$cache/$file" > "$tmp/verified"
+grep -F '[GNUPG:] VALIDSIG 52BB7E3DE28A71BE22EC05FFEF80A866B47A981F ' "$tmp/verified" >/dev/null
+mkdir "$tmp"/{compiler,demangler}
+tar --no-same-owner -C "$tmp/compiler" --strip-components=1 -xf "$cache/$file"
+tar --no-same-owner -C "$tmp/demangler" --strip-components=1 -xf "$cache/swift-6.3.3.tar.gz"
+echo "ccf65d2f9e31a42d73c446eb0fca4e8a812fb371f1072dbb734c63318b1523e8  $tmp/compiler/usr/bin/swift-frontend" | sha256sum -c -
+test -x "$tmp/compiler/usr/bin/swiftc"
+test -f "$tmp/demangler/lib/SwiftDemangle/CMakeLists.txt"
+mv -T "$tmp/compiler" "$out/swift-6.3.3"
+mv -T "$tmp/demangler" "$out/swift-demangle-6.3.3"
+echo "Prepared Swift 6.3.3 for the Debian x86-64 builder"

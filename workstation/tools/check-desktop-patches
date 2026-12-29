@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Verify the exact patch order, without a device or ARM64 executor.
+set -euo pipefail
+[[ $# == 4 ]] || { echo "Usage: $0 MESA_GIT LIBVA_GIT BTOP.tar.gz XWAYLAND_SRC_DIR"; exit 2; }
+t=$(dirname "$(realpath "$0")")
+m=$(realpath -e "$1")
+v=$(realpath -e "$2")
+b=$(realpath -e "$3")
+x=$(realpath -e "$4")
+echo "331d18488b1dc7f06cfa12cff909230816a24c57790ba3e8224b117e3f0ae03e  $b" | sha256sum -c -
+echo "737e612ca36bbdf415a911644eb7592cf9389846847b47fa46dc705bd754d2d7  $x/xwayland_24.1.6.orig.tar.xz" | sha256sum -c -
+echo "fcfc0c634b7aaaa059c2e9337da2330c6b5c20b084009494d144c34bac9715ef  $x/xwayland_24.1.6-1.debian.tar.xz" | sha256sum -c -
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+mkdir btop va xwayland
+tar -C btop --strip-components=1 -xf "$b"
+patch -d btop --batch --fuzz=0 -p1 < "$t/btop-workstation.patch"
+git -C "$v" archive 217da1c28336d6a7e9c0c4cb8f1c303968a675f1 | tar -C va -xf -
+patch -d va -p1 --batch --fuzz=0 < "$t/libva-vidc.patch"
+tar -C xwayland --strip-components=1 -xf "$x/xwayland_24.1.6.orig.tar.xz"
+tar -C xwayland -xf "$x/xwayland_24.1.6-1.debian.tar.xz"
+for change in shm dmabuf presentation clients; do
+    patch -d xwayland --batch --fuzz=0 -p1 < "$t/xwayland-$change.patch"
+done
+for flavor in 0 1 rusticl; do
+    python3 -IB "$t/prepare-mesa" "$m" "$tmp" "$flavor"
+    tar -tf src.tar >/dev/null
+    echo "Mesa $flavor OK"
+done

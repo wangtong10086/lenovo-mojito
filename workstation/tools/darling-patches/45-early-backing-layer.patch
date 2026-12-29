@@ -1,0 +1,22 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index a787d4d..3dc98bf 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -1042,6 +1042,17 @@ typedef struct __VFlags {
+ 
+     NS_EXTRA(NSView, self)->_translatesAutoresizingMaskIntoConstraints = YES;
+     NS_EXTRA(NSView, self)->_alphaValue = 1.0;
++    // A subclass may have requested its backing layer before calling
++    // super. _createLayersInTreeIfNeeded then used the zero-filled alpha
++    // and bounds. Synchronize the owned layer with the initialized view
++    // without animating it or changing a caller-supplied hosting layer.
++    if (_layer && NS_EXTRA(NSView, self)->_NSViewOwnsBackingLayer) {
++        [CATransaction begin];
++        [CATransaction setDisableActions: YES];
++        [_layer setOpacity: NS_EXTRA(NSView, self)->_alphaValue];
++        configureLayerGeometry(self);
++        [CATransaction commit];
++    }
+     NS_EXTRA(NSView, self)->_allowedTouchTypes = NSTouchTypeMaskDirect;
+     [self _setDefaultLayoutPriorities];
+     markNewViewNeedsLayout(self);

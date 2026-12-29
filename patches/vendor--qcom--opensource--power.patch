@@ -1,0 +1,1235 @@
+diff --git a/Power.cpp b/Power.cpp
+index be9a1f61083a24470dfda91c9754b447b342acc8..bc696fdbe64c42c88035cc668f40feee3f500e52 100644
+--- a/Power.cpp
++++ b/Power.cpp
+@@ -183,6 +183,9 @@ ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
+         case Boost::INTERACTION:
+             power_hint(POWER_HINT_INTERACTION, &durationMs);
+             break;
++        case Boost::DISPLAY_UPDATE_IMMINENT:
++            process_display_update_boost(durationMs);
++            break;
+         default:
+             LOG(INFO) << "Boost " << static_cast<int32_t>(type) << "Not Supported";
+             break;
+@@ -194,6 +197,7 @@ ndk::ScopedAStatus Power::isBoostSupported(Boost type, bool* _aidl_return) {
+     LOG(INFO) << "Power isBoostSupported: " << static_cast<int32_t>(type);
+     switch (type) {
+         case Boost::INTERACTION:
++        case Boost::DISPLAY_UPDATE_IMMINENT:
+             *_aidl_return = true;
+             break;
+         default:
+@@ -257,26 +261,26 @@ ndk::ScopedAStatus Power::createHintSession(int32_t tgid, int32_t uid,
+                                             const std::vector<int32_t>& threadIds,
+                                             int64_t durationNanos,
+                                             std::shared_ptr<IPowerHintSession>* _aidl_return) {
+-    LOG(INFO) << "Power createHintSession";
+-    if (threadIds.size() == 0) {
+-        LOG(ERROR) << "Error: threadIds.size() shouldn't be " << threadIds.size();
+-        *_aidl_return = nullptr;
+-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+-    }
+-    *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos);
+-    return ndk::ScopedAStatus::ok();
++    return createHintSessionWithConfig(tgid, uid, threadIds, durationNanos, SessionTag::OTHER,
++                                       nullptr, _aidl_return);
+ }
+ 
+ ndk::ScopedAStatus Power::createHintSessionWithConfig(
+         int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
+         SessionTag tag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return) {
+     if (tag != SessionTag::OTHER && tag != SessionTag::SURFACEFLINGER && tag != SessionTag::HWUI &&
+-        tag != SessionTag::GAME) {
++        tag != SessionTag::GAME && tag != SessionTag::APP && tag != SessionTag::SYSUI) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+     }
+-    auto out = createHintSession(tgid, uid, threadIds, durationNanos, _aidl_return);
+-    static_cast<PowerHintSessionImpl*>(_aidl_return->get())->getSessionConfig(config);
+-    return out;
++    if (threadIds.empty()) {
++        *_aidl_return = nullptr;
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    auto session = ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds,
++                                                                  durationNanos, tag);
++    if (config) session->getSessionConfig(config);
++    *_aidl_return = std::move(session);
++    return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig* _aidl_return) {
+@@ -317,12 +321,27 @@ int64_t bitsForEnum() {
+  * https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/power/aidl/android/hardware/power
+  */
+ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
++    static const int64_t supportedModes = []() {
++        int64_t mask = (1LL << static_cast<int32_t>(Mode::SUSTAINED_PERFORMANCE)) |
++                       (1LL << static_cast<int32_t>(Mode::FIXED_PERFORMANCE)) |
++                       (1LL << static_cast<int32_t>(Mode::LAUNCH)) |
++                       (1LL << static_cast<int32_t>(Mode::INTERACTIVE));
++#ifdef TAP_TO_WAKE_NODE
++        mask |= (1LL << static_cast<int32_t>(Mode::DOUBLE_TAP_TO_WAKE));
++#endif
++        if (is_expensive_rendering_supported()) {
++            mask |= (1LL << static_cast<int32_t>(Mode::EXPENSIVE_RENDERING));
++        }
++        return mask;
++    }();
+     static SupportInfo supportInfo = {.usesSessions = true,
+-                                      .modes = 0b10001100,
+-                                      .boosts = 0b0,
+-                                      .sessionHints = 0b1100001111,
++                                      .modes = supportedModes,
++                                      .boosts = (1LL << static_cast<int32_t>(Boost::INTERACTION)) |
++                                                (1LL << static_cast<int32_t>(
++                                                         Boost::DISPLAY_UPDATE_IMMINENT)),
++                                      .sessionHints = 0b1111111111,
+                                       .sessionModes = 0b0011,
+-                                      .sessionTags = 0b001111,
++                                      .sessionTags = 0b111111,
+                                       .compositionData =
+                                               {
+                                                       .isSupported = false,
+diff --git a/PowerHintSession.cpp b/PowerHintSession.cpp
+index 0b04feeacf26784a4d3d9ce6e8cc082ea2912798..bae83c50dd107c3a9c88d6cc296a3024b00fe76a 100644
+--- a/PowerHintSession.cpp
++++ b/PowerHintSession.cpp
+@@ -6,20 +6,17 @@
+ #define LOG_TAG "QTI PowerHAL"
+ 
+ #include "PowerHintSession.h"
+-#include <aidl/vendor/qti/hardware/display/config/IDisplayConfig.h>
+ #include <android-base/logging.h>
+-#include <android/binder_manager.h>
+ #include <dlfcn.h>
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <time.h>
+ #include "android/binder_auto_utils.h"
+ #include "hint-data.h"
+ #include "performance.h"
+ #include "utils.h"
+ 
+-using aidl::vendor::qti::hardware::display::config::DisplayType;
+-using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
+-
+ #define VENDOR_FEEDBACK_WORKLOAD_TYPE 0x00001601
+ #define VENDOR_FEEDBACK_TOPAPP_NAME 0x00001611
+ #define VENDOR_HINT_PICARD_TOP_APP 0x0000104A
+@@ -27,7 +24,11 @@ using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
+ #define VENDOR_HINT_PICARD_LOW_LAT 0x0000104C
+ #define VENDOR_HINT_PICARD_HIGH_CPUUTIL 0x0000104D
+ #define VENDOR_HINT_PICARD_LOAD_CHANGED 0x0000104E
+-#define SCHED_TASK_LOAD_BOOST 0x43C04000
++#define TOP_APP_UCLAMP_MIN 0x40CAC000
++#define TOP_APP_LATENCY_SENSITIVE 0x40CE8000
++#define MIN_FREQ_BIG_CORE_0 0x40800000
++#define MIN_FREQ_PRIME_CORE_0 0x40800200
++#define GPU_TOUCH_WAKEUP 0x42834000
+ 
+ #define GAME_WORKLOAD_TYPE 2
+ 
+@@ -41,14 +42,11 @@ using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
+ #define INC_TLB_PCT 10
+ #define DEC_TLB_PCT -10
+ 
+-std::unordered_map<PowerHintSessionImpl*, int32_t> mPowerHintSessions;
+-std::mutex mSessionLock;
+-
+-struct timeval mBoostStartTv;
+-unsigned int mBoostCount;
+-unsigned int mMaxBoostCount;
+-unsigned int mBoostDurationSec;
+-std::mutex mBoostLock;
++static std::atomic<int64_t> sNextSessionId{1};
++static constexpr int kBoostTimeoutMs = 500;
++static constexpr int64_t kBoostTimeoutNs = kBoostTimeoutMs * 1000000LL;
++// A short graphics burst has a separate lifetime from sustained GPU votes.
++static constexpr int kUiGpuSpikeMs = 154;
+ 
+ template <typename T>
+ static std::string printValues(const std::vector<T>& values, int count) {
+@@ -63,9 +61,21 @@ static std::string printValues(const std::vector<T>& values, int count) {
+     return str;
+ }
+ 
++static int64_t monotonicTimeNs() {
++    struct timespec ts {};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
++}
++
+ bool PowerHintSessionImpl::taskLoadBoost(int loadType) {
++    const int64_t nowNs = monotonicTimeNs();
++    // The vendor drops a timed lock even when a producer stops reporting.
++    // Don't carry the previous burst's peak across a long idle interval.
++    if (mTLBHandle > 0 && nowNs - mLastTlbAcquireNs >= kBoostTimeoutNs) {
++        mTLBHandle = -1;
++        mTLBoostSum = 0;
++    }
+     int boostSum = mTLBoostSum;
+-    int handle = -1;
+ 
+     if (loadType == LOAD_RESET) {
+         if (mTLBHandle > 0) {
+@@ -74,97 +84,70 @@ bool PowerHintSessionImpl::taskLoadBoost(int loadType) {
+         }
+         mTLBHandle = -1;
+         mTLBoostSum = 0;
++        mLastTlbAcquireNs = 0;
+         return true;
+     }
+ 
+-    // Calculate boost sum
++    // Calculate boost level [0..MAX_TLB_PCT]
+     if (loadType == LOAD_UP) {
+-        boostSum += INC_TLB_PCT;
+-        if (boostSum > MAX_TLB_PCT) {
+-            boostSum = MAX_TLB_PCT;
+-        }
++        boostSum = std::min(MAX_TLB_PCT, boostSum + INC_TLB_PCT);
+     } else if (loadType == LOAD_DOWN) {
+-        boostSum += DEC_TLB_PCT;
+-        if (boostSum < MIN_TLB_PCT) {
+-            boostSum = MIN_TLB_PCT;
+-        }
++        boostSum = std::max(0, boostSum + DEC_TLB_PCT);
+     }
+ 
+-    if (mTLBHandle > 0) {
+-        // If no change in boost, keep handle
+-        if (boostSum == mTLBoostSum) {
+-            return true;
++    if (boostSum <= 0) {
++        if (mTLBHandle > 0) {
++            release_request(mTLBHandle);
++            if (mEnableDebug) LOG(INFO) << "Handle " << mTLBHandle << " released";
+         }
+-        // Release old boost
+-        release_request(mTLBHandle);
+-        if (mEnableDebug) LOG(INFO) << "Handle " << mTLBHandle << " released";
++        mTLBHandle = -1;
++        mTLBoostSum = 0;
++        mLastTlbAcquireNs = 0;
++        return true;
+     }
+-    mTLBHandle = -1;
+ 
+-    // Acquire new boost
+-    if (boostSum != 0) {
+-        int numThreads =
+-                (mThreadIds.size() > MAX_TLB_THREADS) ? MAX_TLB_THREADS : mThreadIds.size();
+-        int size = numThreads * 2;
+-        int list[size];
+-        for (int i = 0; i < size; i += 2) {
+-            list[i] = SCHED_TASK_LOAD_BOOST;
+-            list[i + 1] = (std::abs(boostSum) & 0x7F) | ((boostSum < 0) ? 0x80 : 0x00) |
+-                          (mThreadIds[i / 2] << 8);
+-        }
++    if (mTLBHandle > 0 && boostSum == mTLBoostSum &&
++        (nowNs - mLastTlbAcquireNs) < kBoostTimeoutNs / 2) {
++        return true;
++    }
+ 
+-        handle = interaction_with_handle(handle, 0, size, list);
+-        if (handle < 0) {
+-            LOG(ERROR) << "Unable to apply boost";
+-            // Do not update boost sum if handle is not acquired
+-            return false;
+-        }
+-        if (mEnableDebug)
+-            LOG(INFO) << "Handle " << handle << " for threads "
+-                      << printValues(mThreadIds, numThreads);
++    // Use SM8750P-supported perflock opcodes (commonresourceconfigs.xml):
++    // top-app uclamp.min + latency_sensitive + Gold/Prime cluster min_freq floors.
++    const int uclampMin = std::min(70, 20 + (boostSum / 2));
++    const int bigMhz = 1344 + (boostSum * 14);
++    const int primeMhz = 1600 + (boostSum * 18);
++    int list[] = {
++            TOP_APP_UCLAMP_MIN, uclampMin,
++            TOP_APP_LATENCY_SENSITIVE, 1,
++            MIN_FREQ_BIG_CORE_0, bigMhz,
++            MIN_FREQ_PRIME_CORE_0, primeMhz,
++    };
++
++    // Bounded 500 ms lock prevents stuck clocks; acquire before releasing old handle for zero gap.
++    int handle = interaction_with_handle(-1, kBoostTimeoutMs, 8, list);
++    if (handle <= 0) {
++        LOG(ERROR) << "Unable to apply ADPF CPU boost";
++        return false;
++    }
++    if (mTLBHandle > 0) {
++        release_request(mTLBHandle);
++    }
++    if (mEnableDebug) {
++        LOG(INFO) << "ADPF CPU handle " << handle << " uclamp=" << uclampMin
++                  << " big=" << bigMhz << " prime=" << primeMhz;
+     }
+     mTLBHandle = handle;
+     mTLBoostSum = boostSum;
++    mLastTlbAcquireNs = nowNs;
+     return true;
+ }
+ 
+-bool isSessionAlive(PowerHintSessionImpl* session) {
+-    if (mPowerHintSessions.find(session) != mPowerHintSessions.end()) return true;
+-    return false;
+-}
+-
+-bool isSessionActive(PowerHintSessionImpl* session) {
+-    if (!isSessionAlive(session)) return false;
+-    if (mPowerHintSessions[session] == 1) return true;
+-    return false;
+-}
+-
+-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(
+-        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos) {
+-    LOG(DEBUG) << "setPowerHintSession ";
+-    std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> mPowerSession =
+-            ndk::SharedRefBase::make<PowerHintSessionImpl>(tgid, uid, threadIds, durationNanos);
+-
+-    if (mPowerSession == nullptr) {
+-        return nullptr;
+-    }
+-    return mPowerSession;
+-}
+-
+ int64_t getSessionPreferredRate() {
+-    return 16666666L;
+-}
+-
+-void setSessionActivity(PowerHintSessionImpl* session, bool flag) {
+-    std::lock_guard<std::mutex> mLockGuard(mSessionLock);
+-    if (flag)
+-        mPowerHintSessions[session] = 1;
+-    else
+-        mPowerHintSessions[session] = 0;
++    // Target 144Hz frame cadence (6.944 ms) for responsive SF/HWUI ADPF updates.
++    return 6944444L;
+ }
+ 
+ int getMaxBoostCount() {
+-    std::lock_guard<std::mutex> lock(mBoostLock);
+     char property[PROPERTY_VALUE_MAX];
+     strlcpy(property, perf_get_property("ro.vendor.perf.qape.max_boost_count", "3").value,
+             PROPERTY_VALUE_MAX);
+@@ -172,7 +155,6 @@ int getMaxBoostCount() {
+ }
+ 
+ int getMaxBoostDuration() {
+-    std::lock_guard<std::mutex> lock(mBoostLock);
+     char property[PROPERTY_VALUE_MAX];
+     strlcpy(property, perf_get_property("ro.vendor.perf.qape.boost_duration", "10").value,
+             PROPERTY_VALUE_MAX);
+@@ -207,40 +189,24 @@ bool initTopAppInfo(std::string& topAppName) {
+            GAME_WORKLOAD_TYPE;
+ }
+ 
+-void initSupportedFps(std::vector<int32_t>& supportedFps) {
+-    ndk::SpAIBinder binder(AServiceManager_checkService(
+-            "vendor.qti.hardware.display.config.IDisplayConfig/default"));
+-    if (binder.get() == nullptr) {
+-        LOG(ERROR) << "DisplayConfig AIDL is not available";
+-        return;
+-    }
+-    auto aidlDisplayConfigIntf = IDisplayConfig::fromBinder(binder);
+-    if (aidlDisplayConfigIntf == nullptr) {
+-        LOG(ERROR) << "Failed to obtain DisplayConfig interface";
+-        return;
+-    }
+-    ndk::ScopedAStatus status = aidlDisplayConfigIntf->getSupportedDisplayRefreshRates(
+-            DisplayType::PRIMARY, &supportedFps);
+-    if (!status.isOk()) {
+-        LOG(ERROR) << "Failed to get supported display refresh rates";
+-        return;
+-    }
+-    std::sort(supportedFps.begin(), supportedFps.end());
+-    LOG(INFO) << "Supported display refresh rates: "
+-              << printValues(supportedFps, static_cast<int>(supportedFps.size()));
+-}
+-
+ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,
+                                            const std::vector<int32_t>& threadIds,
+-                                           int64_t durationNanos) {
++                                           int64_t durationNanos,
++                                           aidl::android::hardware::power::SessionTag tag)
++    : mTag(tag) {
++    mSessionId = sNextSessionId.fetch_add(1, std::memory_order_relaxed);
+     mUid = uid;
+     mTgid = tgid;
+     mThreadIds = threadIds;
+ 
+     mEnableDebug = enableAdpfDebug();
+-    mEnableAdpf = initTopAppInfo(mTopAppName);
+-    mMaxBoostCount = getMaxBoostCount();
+-    mBoostDurationSec = getMaxBoostDuration();
++    mIsGameWorkload = initTopAppInfo(mTopAppName);
++    if (mTopAppName.empty()) {
++        mTopAppName = "QTI PowerHAL";
++    }
++    // Enable ADPF taskLoadBoost & GPU load boosts for all UI/SF/HWUI/App/Game sessions,
++    // not exclusively GAME_WORKLOAD_TYPE.
++    mEnableAdpf = true;
+     mMaxGraphicsPipelineThreads = getMaxPipelineNumber();
+     mNumGraphicsPipelineThreads = 0;
+     mNumPowerEfficiencyThreads = 0;
+@@ -252,9 +218,11 @@ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,
+     mConsecutiveDownCount = 0;
+     mTLBHandle = -1;
+     mTLBoostSum = 0;
+-    initSupportedFps(mSupportedFps);
++    mLastTlbAcquireNs = 0;
++    mGpuBoostHandle = -1;
++    mGpuBoostLevel = 0;
++    mLastGpuAcquireNs = 0;
+     updateTargetWorkDuration(durationNanos);
+-    setSessionActivity(this, true);
+ }
+ 
+ PowerHintSessionImpl::~PowerHintSessionImpl() {
+@@ -280,6 +248,9 @@ void PowerHintSessionImpl::releaseLowCpuUtil() {
+ }
+ 
+ void PowerHintSessionImpl::hintThreadPipeline() {
++    if (!mIsGameWorkload) {
++        return;
++    }
+     int count = 0;
+     for (auto it = mThreadIds.begin();
+          it != mThreadIds.end() && count < mMaxGraphicsPipelineThreads; it++) {
+@@ -293,6 +264,9 @@ void PowerHintSessionImpl::hintThreadPipeline() {
+ }
+ 
+ void PowerHintSessionImpl::hintLowCpuUtil() {
++    if (!mIsGameWorkload) {
++        return;
++    }
+     int count = 0;
+     for (auto it = mThreadIds.begin(); it != mThreadIds.end() && count < MAX_THREADS; ++it) {
+         if (*it == 0) continue;
+@@ -306,119 +280,206 @@ void PowerHintSessionImpl::hintLowCpuUtil() {
+ }
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::updateTargetWorkDuration(int64_t in_targetDurationNanos) {
+-    LOG(DEBUG) << "PowerHintSessionImpl::updateTargetWorkDuration: " << in_targetDurationNanos;
+-    if (!mEnableAdpf || in_targetDurationNanos <= 0 ||
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState == State::Closed || !mEnableAdpf || in_targetDurationNanos <= 0 ||
+         in_targetDurationNanos == mTargetWorkDurationNanos) {
+         return ndk::ScopedAStatus::ok();
+     }
+     mTargetWorkDurationNanos = in_targetDurationNanos;
+     mThresholdNanos = mTargetWorkDurationNanos - (mTargetWorkDurationNanos / 8);
+-    LOG(INFO) << "Hint to TFPS disabled";
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
+         const std::vector<::aidl::android::hardware::power::WorkDuration>& in_durations) {
+-    if (!mEnableAdpf || mTargetWorkDurationNanos == -1 || in_durations.empty()) {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (!mEnableAdpf || mState != State::Active || mTargetWorkDurationNanos == -1 ||
++        in_durations.empty()) {
+         if (mEnableDebug) LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration:";
+         return ndk::ScopedAStatus::ok();
+     }
+-    int64_t actualWorkDurationNanos = in_durations[0].durationNanos;
+-    for (const auto& duration : in_durations) {
+-        if (duration.durationNanos > actualWorkDurationNanos) {
+-            actualWorkDurationNanos = duration.durationNanos;
+-        }
+-    }
++    // Use paired observations from the latest frame, not unrelated batch maxima.
++    const auto& latest = in_durations.back();
++    const int64_t actualWorkDurationNanos = latest.durationNanos;
++    const int64_t gpuWorkDurationNanos = latest.gpuDurationNanos;
+     if (mEnableDebug)
+         LOG(INFO) << "PowerHintSessionImpl::reportActualWorkDuration: actual = "
+-                  << actualWorkDurationNanos << " ns, target = " << mTargetWorkDurationNanos
+-                  << " ns";
+-    if (actualWorkDurationNanos >= mThresholdNanos) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_UP);
++                  << actualWorkDurationNanos << " ns, gpu = " << gpuWorkDurationNanos
++                  << " ns, target = " << mTargetWorkDurationNanos << " ns";
++    // floor(0.6 * target), avoiding overflow for a large int64 target.
++    const int64_t gpuThresholdNanos = (mTargetWorkDurationNanos / 5) * 3 +
++            ((mTargetWorkDurationNanos % 5) * 3) / 5;
++    const bool heavyGpu = gpuWorkDurationNanos > 0 && gpuWorkDurationNanos >= gpuThresholdNanos;
++    const auto cpuNs = latest.cpuDurationNanos > 0 ? latest.cpuDurationNanos
++                                                   : actualWorkDurationNanos;
++    if (cpuNs >= mThresholdNanos) {
++        taskLoadBoost(LOAD_UP);
++        mConsecutiveDownCount = 0;
++    } else if (++mConsecutiveDownCount >= 3) {
++        taskLoadBoost(LOAD_DOWN);
+         mConsecutiveDownCount = 0;
+-    } else {
+-        if (++mConsecutiveDownCount >= 3) {
+-            sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_DOWN);
+-        }
++    }
++    if (heavyGpu) {
++        setGpuLoadBoost(LOAD_UP);
++        mGpuDownCount = 0;
++    } else if (++mGpuDownCount >= 3) {
++        setGpuLoadBoost(LOAD_DOWN);
++        mGpuDownCount = 0;
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++void PowerHintSessionImpl::resetBoosts() {
++    mConsecutiveDownCount = 0;
++    clearUiGpuSpike();
++    taskLoadBoost(LOAD_RESET);
++    setGpuLoadBoost(LOAD_RESET);
++    releaseLowCpuUtil();
++    releaseThreadPipeline();
++}
++
++void PowerHintSessionImpl::applyModes() {
++    if (mState != State::Active) return;
++    if (mPowerEfficiencyMode) hintLowCpuUtil();
++    if (mGraphicsPipelineMode) hintThreadPipeline();
++}
++
+ ndk::ScopedAStatus PowerHintSessionImpl::pause() {
+-    LOG(DEBUG) << "PowerHintSessionImpl::pause ";
+-    if (isSessionAlive(this)) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+-        setSessionActivity(this, false);
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState == State::Active) {
++        mState = State::Paused;
++        resetBoosts();
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::resume() {
+-    LOG(DEBUG) << "PowerHintSessionImpl::resume ";
+-    if (isSessionAlive(this)) {
+-        setSessionActivity(this, true);
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState == State::Paused) {
++        mState = State::Active;
++        applyModes();
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::close() {
+-    LOG(DEBUG) << "PowerHintSessionImpl::close ";
+-    if (isSessionAlive(this)) {
+-        sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+-        releaseLowCpuUtil();
+-        releaseThreadPipeline();
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState != State::Closed) {
++        mState = State::Closed;
++        resetBoosts();
+         mThreadIds.clear();
+-
+-        mSessionLock.lock();
+-        mPowerHintSessions.erase(this);
+-        mSessionLock.unlock();
+     }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+ bool isBoostEligible() {
+-    std::lock_guard<std::mutex> lock(mBoostLock);
+-    struct timeval boostCurTv;
+-    gettimeofday(&boostCurTv, NULL);
++    // The spike budget is shared. Its read-only config is fixed for the boot.
++    static const int limit = std::max(0, getMaxBoostCount());
++    static const int64_t duration = std::max(0, getMaxBoostDuration()) * 1000000000LL;
++    static std::mutex budgetLock;
++    static int64_t start = 0;
++    static int used = 0;
++    std::lock_guard<std::mutex> lock(budgetLock);
++    const int64_t now = monotonicTimeNs();
++    if (used == 0 || now - start >= duration) {
++        start = now;
++        used = 0;
++    }
++    if (used >= limit) return false;
++    ++used;
++    return true;
++}
+ 
+-    if (mBoostCount == 0) {
+-        mBoostStartTv = boostCurTv;
+-        mBoostCount++;
+-        return true;
+-    } else {
+-        double elapsedTimeMillis = 0.0;
+-        elapsedTimeMillis = (boostCurTv.tv_sec - mBoostStartTv.tv_sec) * 1000.0;
+-        elapsedTimeMillis += (boostCurTv.tv_usec - mBoostStartTv.tv_usec) / 1000.0;
+-
+-        if (elapsedTimeMillis > (mBoostDurationSec * 1000)) {
+-            mBoostCount = 1;
+-            mBoostStartTv = boostCurTv;
+-            return true;
+-        } else {
+-            if (mBoostCount >= mMaxBoostCount) {
+-                return false;
+-            } else {
+-                mBoostCount++;
+-                return true;
+-            }
++void PowerHintSessionImpl::setGpuLoadBoost(int loadType) {
++    // Adreno 830 GPU_MIN_FREQ steps in MHz (idle -> 443 -> 607 -> 734 MHz)
++    static constexpr int kGpuFreqStepsMhz[] = {0, 443, 607, 734};
++    static constexpr int kMaxGpuLevel = 3;
++    const int64_t nowNs = monotonicTimeNs();
++    if (mGpuBoostHandle > 0 && nowNs - mLastGpuAcquireNs >= kBoostTimeoutNs) {
++        mGpuBoostHandle = -1;
++        mGpuBoostLevel = 0;
++    }
++
++    int nextLevel = mGpuBoostLevel;
++    if (loadType == LOAD_RESET) {
++        mGpuDownCount = 0;
++        nextLevel = 0;
++    } else if (loadType == LOAD_UP) {
++        if (nextLevel < kMaxGpuLevel) nextLevel++;
++    } else if (loadType == LOAD_DOWN) {
++        if (nextLevel > 0) nextLevel--;
++    }
++
++    if (nextLevel == 0) {
++        if (mGpuBoostHandle > 0) {
++            release_request(mGpuBoostHandle);
++            mGpuBoostHandle = -1;
+         }
++        mGpuBoostLevel = 0;
++        mLastGpuAcquireNs = 0;
++        return;
++    }
++
++    if (nextLevel == mGpuBoostLevel && mGpuBoostHandle > 0 &&
++        (nowNs - mLastGpuAcquireNs) < kBoostTimeoutNs / 2) {
++        return;
++    }
++
++    int list[] = {GPU_MIN_FREQ, kGpuFreqStepsMhz[nextLevel], GPU_TOUCH_WAKEUP, 1};
++    // Bounded 500 ms lock prevents stuck GPU clocks; acquire before releasing old handle.
++    int handle = interaction_with_handle(-1, kBoostTimeoutMs, 4, list);
++    if (handle > 0) {
++        if (mGpuBoostHandle > 0) {
++            release_request(mGpuBoostHandle);
++        }
++        mGpuBoostHandle = handle;
++        mGpuBoostLevel = nextLevel;
++        mLastGpuAcquireNs = nowNs;
+     }
+ }
+ 
+ void PowerHintSessionImpl::boostCpu() {
+     if (!isBoostEligible()) {
+-        LOG(ERROR) << "Boost too frequent";
++        if (mEnableDebug) LOG(INFO) << "CPU spike budget exhausted";
+         return;
+     }
+-    send_perf_hint(VENDOR_HINT_PICARD_LOAD_CHANGED, mTopAppName.c_str(), CPU_BOOST_PCT, 0);
++    if (mIsGameWorkload) {
++        send_perf_hint(VENDOR_HINT_PICARD_LOAD_CHANGED, mTopAppName.c_str(), CPU_BOOST_PCT, 0);
++    } else {
++        taskLoadBoost(LOAD_UP);
++    }
++}
++
++void PowerHintSessionImpl::clearUiGpuSpike() {
++    if (mUiGpuSpikeHandle > 0 && monotonicTimeNs() < mUiGpuSpikeUntilNs) {
++        release_request(mUiGpuSpikeHandle);
++    }
++    mUiGpuSpikeHandle = -1;
++    mUiGpuSpikeUntilNs = 0;
+ }
+ 
+ void PowerHintSessionImpl::boostGpu() {
++    // HintManager assigns SYSUI to the system interface and the active Home role.
++    // A one-time spike must neither raise the load tracker nor extend a prior spike.
++    if (mTag == aidl::android::hardware::power::SessionTag::SYSUI) {
++        const int64_t nowNs = monotonicTimeNs();
++        if (mPowerEfficiencyMode || nowNs < mUiGpuSpikeUntilNs || !isBoostEligible()) return;
++        int list[] = {GPU_MIN_FREQ, 832, GPU_TOUCH_WAKEUP, 1};
++        mUiGpuSpikeHandle = interaction_with_handle(-1, kUiGpuSpikeMs, 4, list);
++        if (mUiGpuSpikeHandle > 0) {
++            mUiGpuSpikeUntilNs = nowNs + kUiGpuSpikeMs * 1000000LL;
++        }
++        return;
++    }
+     if (!isBoostEligible()) {
+-        LOG(ERROR) << "Boost too frequent";
++        if (mEnableDebug) LOG(INFO) << "GPU spike budget exhausted";
+         return;
+     }
+-    send_perf_hint(VENDOR_HINT_PICARD_LOAD_CHANGED, mTopAppName.c_str(), GPU_BOOST_PCT + 100, 1);
++    if (mIsGameWorkload) {
++        send_perf_hint(VENDOR_HINT_PICARD_LOAD_CHANGED, mTopAppName.c_str(), GPU_BOOST_PCT + 100, 1);
++    } else {
++        setGpuLoadBoost(LOAD_UP);
++    }
+ }
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(
+@@ -427,7 +488,8 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(
+     if (!mEnableAdpf) {
+         return ndk::ScopedAStatus::ok();
+     }
+-    if (!isSessionActive(this)) return ndk::ScopedAStatus::ok();
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState != State::Active) return ndk::ScopedAStatus::ok();
+ 
+     switch (hint) {
+         case aidl::android::hardware::power::SessionHint::CPU_LOAD_UP:
+@@ -443,9 +505,16 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(
+             taskLoadBoost(LOAD_RESET);
+             break;
+         case aidl::android::hardware::power::SessionHint::POWER_EFFICIENCY:
++            break;
+         case aidl::android::hardware::power::SessionHint::GPU_LOAD_UP:
++            setGpuLoadBoost(LOAD_UP);
++            break;
+         case aidl::android::hardware::power::SessionHint::GPU_LOAD_DOWN:
++            setGpuLoadBoost(LOAD_DOWN);
++            break;
+         case aidl::android::hardware::power::SessionHint::GPU_LOAD_RESET:
++            clearUiGpuSpike();
++            setGpuLoadBoost(LOAD_RESET);
+             break;
+         case aidl::android::hardware::power::SessionHint::CPU_LOAD_SPIKE:
+             boostCpu();
+@@ -466,12 +535,11 @@ ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>&
+         LOG(ERROR) << "Threads list is empty";
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+-    sendHint(aidl::android::hardware::power::SessionHint::CPU_LOAD_RESET);
+-    releaseLowCpuUtil();
+-    releaseThreadPipeline();
+-    mPowerEfficiencyMode = false;
+-    mGraphicsPipelineMode = false;
++    std::lock_guard<std::mutex> lock(mLock);
++    if (mState == State::Closed) return ndk::ScopedAStatus::ok();
++    resetBoosts();
+     mThreadIds = threadIds;
++    applyModes();
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -479,21 +547,23 @@ ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power:
+                                                  bool enabled) {
+     LOG(DEBUG) << "PowerHintSessionImpl::setMode: mode = " << static_cast<int>(mode)
+               << ", enabled = " << enabled;
+-    if (!mEnableAdpf) {
++    std::lock_guard<std::mutex> lock(mLock);
++    if (!mEnableAdpf || mState == State::Closed) {
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     switch (mode) {
+         case aidl::android::hardware::power::SessionMode::POWER_EFFICIENCY:
++            if (enabled) clearUiGpuSpike();
+             releaseLowCpuUtil();
+-            if (enabled) {
++            if (enabled && mState == State::Active) {
+                 hintLowCpuUtil();
+             }
+             mPowerEfficiencyMode = enabled;
+             break;
+         case aidl::android::hardware::power::SessionMode::GRAPHICS_PIPELINE:
+             releaseThreadPipeline();
+-            if (enabled) {
++            if (enabled && mState == State::Active) {
+                 hintThreadPipeline();
+             }
+             mGraphicsPipelineMode = enabled;
+@@ -506,6 +576,6 @@ ndk::ScopedAStatus PowerHintSessionImpl::setMode(aidl::android::hardware::power:
+ 
+ ndk::ScopedAStatus PowerHintSessionImpl::getSessionConfig(
+         aidl::android::hardware::power::SessionConfig* _aidl_return) {
+-    _aidl_return->id = 1;
++    _aidl_return->id = mSessionId;
+     return ndk::ScopedAStatus::ok();
+ }
+diff --git a/PowerHintSession.h b/PowerHintSession.h
+index e3dc3b5da5b394fb42a528a0fb6542eb16d1ae48..35d421e7f0cfc019140a5be37ec8871045ac1bc6 100644
+--- a/PowerHintSession.h
++++ b/PowerHintSession.h
+@@ -9,21 +9,19 @@
+ #include <aidl/android/hardware/power/BnPowerHintSession.h>
+ #include <aidl/android/hardware/power/SessionHint.h>
+ #include <aidl/android/hardware/power/SessionMode.h>
++#include <aidl/android/hardware/power/SessionTag.h>
+ #include <aidl/android/hardware/power/WorkDuration.h>
+ #include <mutex>
+-#include <set>
+-#include <unordered_map>
++#include <vector>
+ 
+ enum LOAD_TYPE { LOAD_UP, LOAD_DOWN, LOAD_RESET, LOAD_RESUME };
+ 
+-std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(
+-        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+ int64_t getSessionPreferredRate();
+ 
+ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintSession {
+   public:
+     explicit PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds,
+-                                  int64_t durationNanos);
++                                  int64_t durationNanos, aidl::android::hardware::power::SessionTag tag);
+     ~PowerHintSessionImpl();
+     ndk::ScopedAStatus updateTargetWorkDuration(int64_t targetDurationNanos) override;
+     ndk::ScopedAStatus reportActualWorkDuration(
+@@ -37,6 +35,15 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
+                                bool enabled) override;
+     ndk::ScopedAStatus getSessionConfig(
+             aidl::android::hardware::power::SessionConfig* _aidl_return) override;
++
++  private:
++    // setThreads is synchronous and may overlap the oneway reports on a
++    // different binder thread. Keep independent sessions off each other's locks.
++    enum class State { Active, Paused, Closed };
++    std::mutex mLock;
++    State mState = State::Active;
++    void resetBoosts();
++    void applyModes();
+     bool taskLoadBoost(int loadType);
+     void hintThreadPipeline();
+     void hintLowCpuUtil();
+@@ -44,15 +51,18 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
+     void releaseLowCpuUtil();
+     void boostCpu();
+     void boostGpu();
++    void clearUiGpuSpike();
++    void setGpuLoadBoost(int loadType);
+ 
+-  private:
++    const aidl::android::hardware::power::SessionTag mTag;
++    int64_t mSessionId;
+     int32_t mUid;
+     int32_t mTgid;
+     std::vector<int32_t> mThreadIds;
+-    std::vector<int32_t> mSupportedFps;
+ 
+     bool mEnableDebug;
+     bool mEnableAdpf;
++    bool mIsGameWorkload;
+     std::string mTopAppName;
+     int mMaxGraphicsPipelineThreads;
+     int mNumGraphicsPipelineThreads;
+@@ -63,7 +73,14 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
+     int64_t mTargetWorkDurationNanos;
+     int64_t mThresholdNanos;
+     unsigned int mConsecutiveDownCount;
++    unsigned int mGpuDownCount = 0;
+     int mTLBHandle;
+     int mTLBoostSum;
++    int64_t mLastTlbAcquireNs;
++    int mGpuBoostHandle;
++    int mGpuBoostLevel;
++    int64_t mLastGpuAcquireNs;
++    int mUiGpuSpikeHandle = -1;
++    int64_t mUiGpuSpikeUntilNs = 0;
+ };
+ #endif /* __POWERHINTSESSION__ */
+diff --git a/power-common.c b/power-common.c
+index e1c714a738f70ccf8fa417fb546e161c32f935dd..dbf5157a616d43496b71ffb795825df2b257d0d3 100644
+--- a/power-common.c
++++ b/power-common.c
+@@ -56,27 +56,20 @@
+ static struct hint_handles handles[NUM_HINTS];
+ static int handleER = 0;
+ 
+-static const char* fb_idle_paths[] = {"/sys/class/drm/card0/device/idle_state",
+-                                      "/sys/class/graphics/fb0/idle_state"};
+-
+-static pthread_t tid;
+-static pthread_once_t once = PTHREAD_ONCE_INIT;
+-static pthread_cond_t interaction_cond = PTHREAD_COND_INITIALIZER;
+ static pthread_mutex_t interaction_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+-static enum INTERACTION_STATE mState = INTERACTION_STATE_UNINITIALIZED;
+-
+-static int mIdleFd = 0;
+-static int mEventFd = 0;
++static bool interactive = true;
+ 
+-const int kWaitDuration = 100;            /* ms */
+ const int kMaxLaunchDuration = 5000;      /* ms */
+ const int kMaxInteractiveDuration = 5000; /* ms */
+-const int kMinInteractiveDuration = 1000;  /* ms */
++const int kMinInteractiveDuration = 480;  /* ms, renewed by user activity */
+ 
+ static struct timespec s_previous_boost_timespec;
+ static int s_previous_duration = 0;
+ static int prev_interaction_handle = -1;
++static int prev_gpu_idle_handle = -1;
++static struct timespec s_previous_display_timespec;
++static int prev_display_handle = -1;
+ 
+ int process_boost(int hint_id, int duration, int type) {
+     ALOGV("%s: acquiring perf lock", __func__);
+@@ -96,143 +89,64 @@ bool release_boost(int boost_handle) {
+     return false;
+ }
+ 
+-int fb_idle_open(void) {
+-    int fd;
+-    int n = sizeof(fb_idle_paths) / sizeof(fb_idle_paths[0]);
+-    for (int i = 0; i < n; i++) {
+-        const char* path = fb_idle_paths[i];
+-        fd = open(path, O_RDONLY);
+-        if (fd >= 0)
+-            return fd;
++void power_init() {
++    ALOGI("Initing");
++
++    for (int i = 0; i < NUM_HINTS; i++) {
++        handles[i].handle = 0;
++        handles[i].ref_count = 0;
+     }
+-    ALOGE("Unable to open fb idle state path (%d)", errno);
+-    return -1;
+-}
+ 
+-void release() {
++    // Use bounded timed interaction boosts instead of fb_idle INT_MAX locks
++    // (which prematurely release after 100 ms or get dropped on SM8750P).
+     pthread_mutex_lock(&interaction_lock);
+-    if (mState == INTERACTION_STATE_WAITING) {
+-        if (release_boost(prev_interaction_handle)) {
+-            prev_interaction_handle = -1;
+-        }
+-        mState = INTERACTION_STATE_IDLE;
+-    } else {
+-        // clear any wait aborts pending in event fd
+-        uint64_t val;
+-        ssize_t ret = read(mEventFd, &val, sizeof(val));
+-
+-        ALOGW_IF(ret < 0, "%s: failed to clear eventfd (%zd, %d)",
+-                 __func__, ret, errno);
+-    }
++    interactive = true;
+     pthread_mutex_unlock(&interaction_lock);
+ }
+ 
+-void abortWaitLocked() {
+-    uint64_t val = 1;
+-    ssize_t ret = write(mEventFd, &val, sizeof(val));
+-    if (ret != sizeof(val))
+-        ALOGW("Unable to write to event fd (%zd)", ret);
+-}
+-
+-void waitForIdle(int32_t wait_ms, int32_t timeout_ms) {
+-    char data[MAX_LENGTH];
+-    ssize_t ret;
+-    struct pollfd pfd[2];
+-
+-    ALOGV("%s: wait:%d timeout:%d", __func__, wait_ms, timeout_ms);
+-
+-    pfd[0].fd = mEventFd;
+-    pfd[0].events = POLLIN;
+-    pfd[1].fd = mIdleFd;
+-    pfd[1].events = POLLPRI | POLLERR;
+-
+-    ret = poll(pfd, 1, wait_ms);
+-    if (ret > 0) {
+-        ALOGV("%s: wait aborted", __func__);
+-        return;
+-    } else if (ret < 0) {
+-        ALOGE("%s: error in poll while waiting", __func__);
+-        return;
+-    }
+-
+-    ret = pread(mIdleFd, data, sizeof(data), 0);
+-    if (!ret) {
+-        ALOGE("%s: Unexpected EOF!", __func__);
+-        return;
+-    }
+-
+-    if (!strncmp(data, "idle", 4)) {
+-        ALOGV("%s: already idle", __func__);
+-        return;
+-    }
+-
+-    ret = poll(pfd, 2, timeout_ms);
+-    if (ret < 0)
+-        ALOGE("%s: Error on waiting for idle (%zd)", __func__, ret);
+-    else if (ret == 0)
+-        ALOGV("%s: timed out waiting for idle", __func__);
+-    else if (pfd[0].revents)
+-        ALOGV("%s: wait for idle aborted", __func__);
+-    else if (pfd[1].revents)
+-        ALOGV("%s: idle detected", __func__);
+-}
+-
+-void* interaction_routine(void *vargp) {
+-    while (true) {
+-        pthread_mutex_lock(&interaction_lock);
+-
+-        while (mState == INTERACTION_STATE_IDLE)
+-            pthread_cond_wait(&interaction_cond, &interaction_lock);
+-
+-        if (mState == INTERACTION_STATE_UNINITIALIZED) {
+-            pthread_mutex_unlock(&interaction_lock);
+-            return NULL;
+-        }
+-
+-        mState = INTERACTION_STATE_WAITING;
+-        pthread_mutex_unlock(&interaction_lock);
+-
+-        waitForIdle(kWaitDuration, s_previous_duration);
+-        release();
+-    }
+-    return NULL;
++// Caller holds interaction_lock. Cancellation must also reset the throttle
++// so the very next touch can wake the GPU, including after screen-off.
++static void cancel_interaction_locked(void) {
++    release_boost(prev_interaction_handle);
++    release_boost(prev_gpu_idle_handle);
++    prev_interaction_handle = prev_gpu_idle_handle = -1;
++    s_previous_duration = 0;
++    s_previous_boost_timespec = (struct timespec){0};
+ }
+ 
+-static void create_once(void) {
+-    pthread_create(&tid, NULL, interaction_routine, NULL);
++static void cancel_display_locked(void) {
++    release_boost(prev_display_handle);
++    prev_display_handle = -1;
++    s_previous_display_timespec = (struct timespec){0};
+ }
+ 
+-void power_init() {
+-    ALOGI("Initing");
+-
+-    for (int i = 0; i < NUM_HINTS; i++) {
+-        handles[i].handle = 0;
+-        handles[i].ref_count = 0;
+-    }
+-
++void process_display_update_boost(int duration_ms) {
++    struct timespec cur_ts;
+     pthread_mutex_lock(&interaction_lock);
+-    if (mState != INTERACTION_STATE_UNINITIALIZED) {
++    if (!interactive || duration_ms < 0) {
++        cancel_display_locked();
+         pthread_mutex_unlock(&interaction_lock);
+         return;
+     }
+-
+-    int fd = fb_idle_open();
+-    if (fd < 0) {
++    clock_gettime(CLOCK_MONOTONIC, &cur_ts);
++    long long elapsed_us = calc_timespan_us(s_previous_display_timespec, cur_ts);
++    if (elapsed_us < 100000) {
+         pthread_mutex_unlock(&interaction_lock);
+         return;
+     }
+-    mIdleFd = fd;
+-
+-    mEventFd = eventfd(0, EFD_NONBLOCK);
+-    if (mEventFd < 0) {
+-        ALOGE("Unable to create event fd (%d)", errno);
+-        close(mIdleFd);
+-        pthread_mutex_unlock(&interaction_lock);
+-        return;
++    int duration = (duration_ms >= 150 && duration_ms <= 500) ? duration_ms : 250;
++    int list[] = {
++            0x4280C000, 607,   /* GPU_MIN_FREQ = 607 MHz */
++            0x42834000, 1,     /* GPU_TOUCH_WAKEUP = 1 */
++            0x40800000, 1500,  /* MIN_FREQ_BIG = 1500 MHz */
++            0x40800200, 1800,  /* MIN_FREQ_PRIME = 1800 MHz */
++    };
++    int handle = interaction_with_handle(-1, duration, ARRAY_SIZE(list), list);
++    if (CHECK_HANDLE(handle)) {
++        release_boost(prev_display_handle);
++        prev_display_handle = handle;
++        s_previous_display_timespec = cur_ts;
+     }
+-
+-    mState = INTERACTION_STATE_IDLE;
+-    pthread_once(&once, create_once);
+     pthread_mutex_unlock(&interaction_lock);
+ }
+ 
+@@ -243,58 +157,76 @@ void process_interaction_hint(void* data) {
+ 
+     pthread_mutex_lock(&interaction_lock);
+ 
+-    if (data) {
+-        int input_duration = *((int*)data);
+-        if (input_duration > duration) {
+-            duration = (input_duration > kMaxInteractiveDuration) ? kMaxInteractiveDuration
+-                                                                  : input_duration;
+-        }
++    int input_duration = data ? *((int*)data) : 0;
++    if (!interactive || input_duration < 0) {
++        cancel_interaction_locked();
++        pthread_mutex_unlock(&interaction_lock);
++        return;
++    }
++    if (input_duration > duration) {
++        duration = input_duration > kMaxInteractiveDuration ? kMaxInteractiveDuration
++                                                            : input_duration;
+     }
+ 
+     clock_gettime(CLOCK_MONOTONIC, &cur_boost_timespec);
+ 
+     elapsed_time = calc_timespan_us(s_previous_boost_timespec, cur_boost_timespec);
+-    if (mState == INTERACTION_STATE_UNINITIALIZED) {
+-        // don't hint if it's been less than 250ms since last boost
+-        // also detect if we're doing anything resembling a fling
+-        // support additional boosting in case of flings
+-        if (elapsed_time < 250000 && duration <= kMinInteractiveDuration) {
+-            pthread_mutex_unlock(&interaction_lock);
+-            return;
+-        }
+-    }
+-
+-    if (mState != INTERACTION_STATE_IDLE && duration <= s_previous_duration) {
+-        // don't hint if previous hint's duration covers this hint's duration
+-        if (elapsed_time <= (s_previous_duration - duration) * 1000) {
+-            ALOGV("%s: Previous duration (%d) cover this (%d) elapsed: %lld",
+-                  __func__, s_previous_duration, duration, elapsed_time);
+-            pthread_mutex_unlock(&interaction_lock);
+-            return;
+-        }
++    // Throttle rapid duplicate boosts (<150 ms) unless a longer fling extends duration.
++    if (elapsed_time < 150000 && duration <= s_previous_duration) {
++        pthread_mutex_unlock(&interaction_lock);
++        return;
+     }
+ 
++    // A normal activity poke must not truncate a longer fling in progress.
++    // It can still renew the independent, short GPU wake window below.
++    bool covered = CHECK_HANDLE(prev_interaction_handle) &&
++                   elapsed_time + duration * 1000LL <= s_previous_duration * 1000LL;
+     s_previous_boost_timespec = cur_boost_timespec;
+-    s_previous_duration = duration;
+-
+-    if (mState == INTERACTION_STATE_UNINITIALIZED) {
+-        int interaction_handle =
+-                process_boost(VENDOR_HINT_SCROLL_BOOST, duration, SCROLL_VERTICAL);
+-
+-        release_boost(prev_interaction_handle);
+-        prev_interaction_handle = interaction_handle;
++    s_previous_duration = covered ? s_previous_duration - (int)(elapsed_time / 1000) : duration;
++
++    // SM8750P GPU major 0xA, minor 0xB is kgsl-3d0/idle_timer. Its 80 ms
++    // default can expire between touches while the scroll lock is still
++    // held, costing a full 144 Hz frame on resume. Let perfd restore the
++    // original timer after activity. Never extend this to the fling length.
++    // The scroll hint can succeed without waking a sleeping GPU. On
++    // SM8750P the first draw then spends ~7ms waiting for the GMU. Pulse
++    // touch_wake with the existing short lease, without a frequency floor
++    // or another perfd round trip. The kernel owns the wake timeout.
++    // Quickstep starts its hold animation 300 ms after the last motion.
++    // At the same timeout KGSL can be halfway through power collapse
++    // when the first buffer arrives. Only cover the next few refreshes
++    // on renewed input. Keep the single-tap timer and lease unchanged.
++    const bool renewed = CHECK_HANDLE(prev_gpu_idle_handle) &&
++                         elapsed_time < kMinInteractiveDuration * 1000LL;
++    int gpu_idle[] = {0x4282C000, renewed ? 320 : 300, 0x42834000, 1};
++    int idle_handle = interaction_with_handle(-1, kMinInteractiveDuration,
++                                              ARRAY_SIZE(gpu_idle), gpu_idle);
++    if (CHECK_HANDLE(idle_handle)) {
++        release_boost(prev_gpu_idle_handle);
++        prev_gpu_idle_handle = idle_handle;
++    }
++    if (covered) {
+         pthread_mutex_unlock(&interaction_lock);
+         return;
+     }
+ 
+-    if (mState == INTERACTION_STATE_WAITING)
+-        abortWaitLocked();
+-    else if (mState == INTERACTION_STATE_IDLE)
+-        prev_interaction_handle =
+-                process_boost(VENDOR_HINT_SCROLL_BOOST, INT_MAX, SCROLL_VERTICAL);
++    int interaction_handle =
++            process_boost(VENDOR_HINT_SCROLL_BOOST, duration, SCROLL_VERTICAL);
++    if (!CHECK_HANDLE(interaction_handle)) {
++        int fallback[] = {
++                0x4280C000, 607,   /* GPU_MIN_FREQ = 607 MHz */
++                0x42834000, 1,     /* GPU_TOUCH_WAKEUP = 1 */
++                0x40800000, 1500,  /* MIN_FREQ_BIG = 1500 MHz */
++                0x40800200, 1800,  /* MIN_FREQ_PRIME = 1800 MHz */
++                0x40CAC000, 30,    /* TOP_APP_UCLAMP_MIN = 30% */
++        };
++        interaction_handle = interaction_with_handle(-1, duration, ARRAY_SIZE(fallback), fallback);
++    }
+ 
+-    mState = INTERACTION_STATE_INTERACTION;
+-    pthread_cond_signal(&interaction_cond);
++    if (CHECK_HANDLE(interaction_handle)) {
++        release_boost(prev_interaction_handle);
++        prev_interaction_handle = interaction_handle;
++    }
+     pthread_mutex_unlock(&interaction_lock);
+ }
+ 
+@@ -390,7 +322,17 @@ extern void power_set_interactive_ext(int on);
+ #endif
+ 
+ void set_interactive(int on) {
+-    static int display_hint_sent;
++    pthread_mutex_lock(&interaction_lock);
++    if (!interactive && !on) {
++        pthread_mutex_unlock(&interaction_lock);
++        return;
++    }
++    interactive = on != 0;
++    if (!interactive) {
++        cancel_interaction_locked();
++        cancel_display_locked();
++    }
++    pthread_mutex_unlock(&interaction_lock);
+ 
+     if (!on) {
+         /* Send Display OFF hint to perf HAL */
+@@ -400,14 +342,6 @@ void set_interactive(int on) {
+         perf_hint_enable(VENDOR_HINT_DISPLAY_ON, 0);
+     }
+ 
+-    /**
+-     * Ignore consecutive display-off hints
+-     * Consecutive display-on hints are already handled
+-     */
+-    if (display_hint_sent && !on) return;
+-
+-    display_hint_sent = !on;
+-
+ #ifdef SET_INTERACTIVE_EXT
+     power_set_interactive_ext(on);
+ #endif
+diff --git a/power-common.h b/power-common.h
+index 15660617456b1433bcada116e5fc11785ed48cb0..b9e35e64586b4760986776348919d07d7e7d11de 100644
+--- a/power-common.h
++++ b/power-common.h
+@@ -54,6 +54,7 @@ enum INTERACTION_STATE {
+ 
+ void power_init(void);
+ void power_hint(power_hint_t hint, void* data);
++void process_display_update_boost(int duration_ms);
+ bool is_expensive_rendering_supported();
+ void set_expensive_rendering(bool enabled);
+ void set_interactive(int on);
+diff --git a/utils.c b/utils.c
+index 478b8006e3efed76426b17b9be4cf448dc794bee..2c98123f906fe73dfd9f0f02ef49efe416879bc6 100644
+--- a/utils.c
++++ b/utils.c
+@@ -338,7 +338,7 @@ int perf_hint_enable_with_type(int hint_id, int duration, int type) {
+ 
+     if (qcopt_handle) {
+         if (perf_hint) {
+-            lock_handle = perf_hint(hint_id, NULL, duration, type);
++            lock_handle = perf_hint(hint_id, pkg, duration, type);
+             if (lock_handle == -1) ALOGE("Failed to acquire lock.");
+         }
+     }

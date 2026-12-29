@@ -1,0 +1,133 @@
+Clear slab BO batch usage on destroy and validate batch generations on completion checks. (Mesa MIT)
+Fixes unbounded 2 MiB / 4 MiB KGSL slab leaks when freed slab BOs retain stale
+reads.u / writes.u pointers and clog pb_slabs_reclaim_locked() behind MAX_FAILED_RECLAIMS.
+Also releases duplicate resource object references when invalidate_buffer() hits an
+object already tracked in the active batch.
+
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index 392f032..5bae401 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -1187,6 +1187,17 @@ zink_screen_usage_check_completion_fast(struct zink_screen *screen, const struct
+    return !id || (id != ZINK_BATCH_RECORDING && zink_screen_check_last_finished(screen, id));
+ }
+ 
++bool
++zink_screen_usage_check_completion_id(struct zink_screen *screen, uint64_t id, bool fast)
++{
++   if (!id)
++      return true;
++   if (id == ZINK_BATCH_RECORDING)
++      return false;
++   return fast ? zink_screen_check_last_finished(screen, id)
++               : zink_screen_timeline_wait(screen, id, 0);
++}
++
+ bool
+ zink_batch_usage_check_completion(struct zink_context *ctx, const struct zink_batch_usage *u)
+ {
+diff --git a/src/gallium/drivers/zink/zink_batch.h b/src/gallium/drivers/zink/zink_batch.h
+index a4a844d..314eef8 100644
+--- a/src/gallium/drivers/zink/zink_batch.h
++++ b/src/gallium/drivers/zink/zink_batch.h
+@@ -144,6 +144,8 @@ bool
+ zink_screen_usage_check_completion(struct zink_screen *screen, const struct zink_batch_usage *u);
+ bool
+ zink_screen_usage_check_completion_fast(struct zink_screen *screen, const struct zink_batch_usage *u);
++bool
++zink_screen_usage_check_completion_id(struct zink_screen *screen, uint64_t id, bool fast);
+ 
+ bool
+ zink_batch_usage_check_completion(struct zink_context *ctx, const struct zink_batch_usage *u);
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index 1302ca5..93fc97e 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -185,6 +185,7 @@ bo_slab_destroy(struct zink_screen *screen, struct pb_buffer *pbuf)
+    struct zink_bo *bo = zink_bo(pbuf);
+ 
+    assert(!bo->mem);
++   zink_bo_usage_clear(bo);
+ 
+    //if (bo->base.usage & RADEON_FLAG_ENCRYPTED)
+       //pb_slab_free(get_slabs(screen, bo->base.size, RADEON_FLAG_ENCRYPTED), &bo->u.slab.entry);
+@@ -228,8 +229,7 @@ bo_destroy_or_cache(struct zink_screen *screen, struct pb_buffer *pbuf)
+    struct zink_bo *bo = zink_bo(pbuf);
+ 
+    assert(bo->mem); /* slab buffers have a separate vtbl */
+-   bo->reads.u = NULL;
+-   bo->writes.u = NULL;
++   zink_bo_usage_clear(bo);
+ 
+    if (bo->u.real.use_reusable_pool)
+       pb_cache_add_buffer(&screen->pb.bo_cache, bo->cache_entry);
+diff --git a/src/gallium/drivers/zink/zink_bo.h b/src/gallium/drivers/zink/zink_bo.h
+index 9294173..2832a2e 100644
+--- a/src/gallium/drivers/zink/zink_bo.h
++++ b/src/gallium/drivers/zink/zink_bo.h
+@@ -211,12 +211,33 @@ zink_bo_usage_matches(const struct zink_bo *bo, const struct zink_batch_state *b
+    return zink_batch_usage_matches(writes.u, bs) && zink_batch_generation(&bs->usage) - writes.submit_count <= 1;
+ }
+ 
++static ALWAYS_INLINE void
++zink_bo_usage_clear(struct zink_bo *bo)
++{
++   __atomic_store_n(&bo->reads.u, NULL, __ATOMIC_RELEASE);
++   __atomic_store_n(&bo->reads.submit_count, 0, __ATOMIC_RELAXED);
++   __atomic_store_n(&bo->writes.u, NULL, __ATOMIC_RELEASE);
++   __atomic_store_n(&bo->writes.submit_count, 0, __ATOMIC_RELAXED);
++}
++
++static ALWAYS_INLINE bool
++zink_bo_record_check_completion(struct zink_screen *screen, const struct zink_bo_usage *record, bool fast)
++{
++   const struct zink_bo_usage r = zink_bo_snapshot(record);
++   if (!r.u)
++      return true;
++   const uint64_t id = zink_batch_usage_value(r.u);
++   if (!id || zink_batch_generation(r.u) - r.submit_count > 1)
++      return true;
++   return zink_screen_usage_check_completion_id(screen, id, fast);
++}
++
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion(screen, zink_bo_usage_load(&bo->reads)))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_bo_record_check_completion(screen, &bo->reads, false))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion(screen, zink_bo_usage_load(&bo->writes)))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_bo_record_check_completion(screen, &bo->writes, false))
+       return false;
+    return true;
+ }
+@@ -224,9 +245,9 @@ zink_bo_usage_check_completion(struct zink_screen *screen, struct zink_bo *bo, e
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion_fast(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion_fast(screen, zink_bo_usage_load(&bo->reads)))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_bo_record_check_completion(screen, &bo->reads, true))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion_fast(screen, zink_bo_usage_load(&bo->writes)))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_bo_record_check_completion(screen, &bo->writes, true))
+       return false;
+    return true;
+ }
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index f3016ef..23f51d2 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2325,9 +2325,11 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
+       debug_printf("new backing resource alloc failed!\n");
+       return false;
+    }
+-   bool needs_bda = !!res->obj->bda;
++   struct zink_resource_object *old_obj = res->obj;
++   bool needs_bda = !!old_obj->bda;
+    /* this ref must be transferred before rebind or else BOOM */
+-   zink_batch_reference_resource_move(ctx, res);
++   if (zink_batch_reference_resource_move(ctx, res))
++      zink_resource_object_reference(screen, &old_obj, NULL);
+    res->obj = new_obj;
+    res->queue = VK_QUEUE_FAMILY_IGNORED;
+    if (needs_bda)

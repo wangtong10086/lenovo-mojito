@@ -1,0 +1,336 @@
+Handle non-DRI3 GLX/EGL pixmaps at synchronization boundaries, preserving WSI presentation for windows.
+
+--- a/src/gallium/frontends/dri/kopper.c
++++ b/src/gallium/frontends/dri/kopper.c
+@@ -153,6 +153,13 @@
+    struct dri_screen *screen = drawable->screen;
+
+ #ifndef GLX_USE_APPLE
++   /* A GLX pbuffer can be backed by a server pixmap even when DRI3
++    * is unavailable. An unsupported extension request permanently
++    * errors the application's XCB connection. */
++   const xcb_query_extension_reply_t *dri3 = xcb_get_extension_data(conn, &xcb_dri3_id);
++   if (!dri3 || !dri3->present)
++      return NULL;
++
+    drawable->image = loader_dri3_get_pixmap_buffer(conn, pixmap, screen,
+                                                    fourcc, drawable->screen->has_multibuffer, &width, &height, drawable);
+ #else
+@@ -167,6 +174,64 @@
+    return drawable->image->texture;
+ }
+ #endif //VK_USE_PLATFORM_XCB_KHR
++
++/* Without DRI3 a real X pixmap still has two writers. Keep the X
++ * server and GL views in sync at the front-buffer and wait boundaries.
++ * Windows use WSI. Pbuffers have no X client viewing or editing them. */
++static bool
++kopper_x11_pixmap(struct dri_drawable *draw)
++{
++   return draw && draw->info.x11_pixmap && !draw->image &&
++          draw->screen->swrast_loader && draw->screen->swrast_loader->base.version >= 3 &&
++          draw->screen->swrast_loader->getImage2 && draw->screen->swrast_loader->putImage2;
++}
++
++static void
++kopper_transfer_pixmap(struct pipe_context *pipe, struct dri_drawable *draw,
++                       struct pipe_resource *res, bool to_x)
++{
++   const __DRIswrastLoaderExtension *loader = draw->screen->swrast_loader;
++   /* The native XRGB/ARGB visuals on Xwayland both have 32 bpp. */
++   if (!res || util_format_get_blocksize(res->format) != 4)
++      return;
++   const unsigned w = res->width0, h = res->height0;
++   struct pipe_transfer *transfer;
++   void *ptr = pipe_texture_map(pipe, res, 0, 0, to_x ? PIPE_MAP_READ : PIPE_MAP_WRITE,
++                                0, 0, w, h, &transfer);
++   if (!ptr)
++      return;
++   if (to_x)
++      loader->putImage2(draw, __DRI_SWRAST_IMAGE_OP_SWAP,
++                        0, 0, w, h, transfer->stride, ptr, draw->loaderPrivate);
++   else
++      loader->getImage2(draw, 0, 0, w, h, transfer->stride, ptr, draw->loaderPrivate);
++   pipe_texture_unmap(pipe, transfer);
++}
++
++static void
++kopper_wait_pixmap(struct dri_context *ctx, struct dri_drawable *draw)
++{
++   if (!kopper_x11_pixmap(draw))
++      return;
++   struct pipe_resource *front = draw->textures[ST_ATTACHMENT_FRONT_LEFT];
++   if (front) {
++      _mesa_glthread_finish(ctx->st->ctx);
++      kopper_transfer_pixmap(ctx->st->pipe, draw, front, false);
++      if (draw->msaa_textures[ST_ATTACHMENT_FRONT_LEFT])
++         dri_pipe_blit(ctx->st->pipe, draw->msaa_textures[ST_ATTACHMENT_FRONT_LEFT], front);
++   }
++}
++
++void
++kopperWaitX(void)
++{
++   struct dri_context *ctx = dri_get_current();
++   if (!ctx)
++      return;
++   kopper_wait_pixmap(ctx, ctx->draw);
++   if (ctx->read != ctx->draw)
++      kopper_wait_pixmap(ctx, ctx->read);
++}
+
+ static void
+ kopper_allocate_textures(struct dri_context *ctx,
+@@ -330,6 +395,9 @@
+          if (!drawable->textures[statts[i]])
+             drawable->textures[statts[i]] =
+                screen->base.screen->resource_create(screen->base.screen, &templ);
++         if (statts[i] == ST_ATTACHMENT_FRONT_LEFT && drawable->textures[statts[i]] &&
++             kopper_x11_pixmap(drawable))
++            kopper_transfer_pixmap(ctx->st->pipe, drawable, drawable->textures[statts[i]], false);
+       }
+       if (drawable->stvis.samples > 1 && !drawable->msaa_textures[statts[i]]) {
+          templ.bind = bind &
+@@ -359,7 +427,7 @@
+ kopper_update_drawable_info(struct dri_drawable *drawable)
+ {
+    struct dri_screen *screen = drawable->screen;
+-   bool is_window = drawable->info.bos.sType != 0;
++   bool is_window = drawable->is_window;
+    struct pipe_resource *ptex = drawable->textures[ST_ATTACHMENT_BACK_LEFT] ?
+                                 drawable->textures[ST_ATTACHMENT_BACK_LEFT] :
+                                 drawable->textures[ST_ATTACHMENT_FRONT_LEFT];
+@@ -377,6 +445,10 @@
+ {
+    struct dri_screen *screen = drawable->screen;
+
++   if (kopper_x11_pixmap(drawable)) {
++      kopper_transfer_pixmap(pipe, drawable, ptex, true);
++      return;
++   }
+    screen->base.screen->flush_frontbuffer(screen->base.screen, pipe, ptex, 0, 0, drawable, nboxes, sub_box);
+ }
+
+@@ -450,10 +522,20 @@
+                          struct dri_context *ctx,
+                          struct pipe_resource *res)
+ {
+-   struct dri_screen *screen = drawable->screen;
+-   if (screen->has_dmabuf || drawable->is_window || drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
+-      return;
+-   drisw_update_tex_buffer(drawable, ctx, res);
++   if (kopper_x11_pixmap(drawable)) {
++      _mesa_glthread_finish(ctx->st->ctx);
++      kopper_transfer_pixmap(ctx->st->pipe, drawable, res, false);
++   } else if (!drawable->image && !drawable->is_window && drawable->screen->swrast_loader &&
++              drawable->info.bos.sType == VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
++      drisw_update_tex_buffer(drawable, ctx, res);
++}
++
++void
++kopperWaitGL(void)
++{
++   struct dri_context *ctx = dri_get_current();
++   if (ctx && kopper_x11_pixmap(ctx->draw) && ctx->draw->textures[ST_ATTACHMENT_FRONT_LEFT])
++      kopper_flush_frontbuffer(ctx, ctx->draw, ST_ATTACHMENT_FRONT_LEFT);
+ }
+
+ static void
+--- a/include/kopper_interface.h
++++ b/include/kopper_interface.h
+@@ -98,6 +98,7 @@
+    int has_alpha;
+    int initial_swap_interval;
+    bool present_opaque;
++   bool x11_pixmap;
+    uint32_t compression;
+ };
+
+--- a/src/glx/drisw_priv.h
++++ b/src/glx/drisw_priv.h
+@@ -50,6 +50,7 @@
+    XShmSegmentInfo shminfo;
+    int xDepth;
+    int swapInterval;
++   bool is_pixmap;
+ };
+
+ #endif
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -399,6 +399,7 @@
+     xcb->flags = 0;
+     xcb->connection = XGetXCBConnection(draw->psc->dpy);
+     xcb->window = draw->xDrawable;
++    out->x11_pixmap = ((struct drisw_drawable *)draw)->is_pixmap;
+ }
+
+ static void
+@@ -450,6 +451,8 @@
+ drisw_wait_x(struct glx_context *context)
+ {
+    XSync(context->currentDpy, False);
++   if (((struct drisw_screen *)context->psc)->kopper)
++      kopperWaitX();
+ }
+
+ int
+@@ -508,6 +511,7 @@
+    pdp->base.drawable = drawable;
+    pdp->base.psc = &psc->base;
+    pdp->config = modes;
++   pdp->is_pixmap = type == GLX_PIXMAP_BIT;
+    pdp->gc = XCreateGC(dpy, xDrawable, 0, NULL);
+    pdp->xDepth = 0;
+
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -151,6 +151,10 @@
+ PUBLIC int driUnbindContext(struct dri_context *ctx);
+
+
++PUBLIC void
++kopperWaitX(void);
++PUBLIC void
++kopperWaitGL(void);
+ PUBLIC int64_t
+ kopperSwapBuffers(struct dri_drawable *dPriv, uint32_t flush_flags);
+ PUBLIC int64_t
+--- a/src/egl/drivers/dri2/platform_x11.c
++++ b/src/egl/drivers/dri2/platform_x11.c
+@@ -158,7 +158,9 @@
+       dri2_egl_display(dri2_surf->base.Resource.Display);
+    int stride_b = dri2_surf->bytes_per_pixel * w;
+    size_t hdr_len = sizeof(xcb_put_image_request_t);
+-   size_t size = (hdr_len + stride_b * h) >> 2;
++   if (stride_b <= 0 || stride_b > stride || h <= 0)
++      return;
++   size_t size = (hdr_len + (size_t)stride_b * h) >> 2;
+    uint64_t max_req_len = xcb_get_maximum_request_length(dri2_dpy->conn);
+
+    xcb_gcontext_t gc;
+@@ -196,6 +198,8 @@
+          h, x, y, 0, dri2_surf->depth, h * stride_b, (const uint8_t *)data);
+       xcb_discard_reply(dri2_dpy->conn, cookie.sequence);
+    } else {
++      if (max_req_len * 4 < hdr_len + stride_b)
++         return;
+       int num_lines = ((max_req_len << 2) - hdr_len) / stride_b;
+       int y_start = 0;
+       int y_todo = h;
+@@ -239,8 +243,10 @@
+    cookie = xcb_get_image(dri2_dpy->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+                           dri2_surf->drawable, x, y, w, h, ~0);
+    reply = xcb_get_image_reply(dri2_dpy->conn, cookie, &error);
+-   if (reply == NULL)
++   if (reply == NULL) {
++      free(error);
+       return;
++   }
+
+    if (error != NULL) {
+       _eglLog(_EGL_WARNING, "error in xcb_get_image");
+@@ -249,6 +255,11 @@
+       uint32_t bytes = xcb_get_image_data_length(reply);
+       uint8_t *idata = xcb_get_image_data(reply);
+       int stride_b = w * dri2_surf->bytes_per_pixel;
++      if (stride_b <= 0 || stride < stride_b || h <= 0 ||
++          (size_t)stride_b * h > bytes || reply->depth != dri2_surf->depth) {
++         free(reply);
++         return;
++      }
+       /* Only copy line by line if we have a different stride */
+       if (stride != stride_b) {
+          for (int i = 0; i < h; i++) {
+@@ -257,7 +268,7 @@
+             idata += stride_b;
+          }
+       } else {
+-         memcpy(data, idata, bytes);
++         memcpy(data, idata, (size_t)stride_b * h);
+       }
+    }
+    free(reply);
+@@ -537,8 +548,8 @@
+
+    driDestroyDrawable(dri2_surf->dri_drawable);
+
+-   if (dri2_dpy->swrast)
+-      swrastDestroyDrawable(dri2_dpy, dri2_surf);
++   /* dri2_x11_create_surface also creates both GCs for kopper. */
++   swrastDestroyDrawable(dri2_dpy, dri2_surf);
+
+    if (surf->Type == EGL_PBUFFER_BIT)
+       xcb_free_pixmap(dri2_dpy->conn, dri2_surf->drawable);
+@@ -1002,6 +1013,7 @@
+    xcb->flags = 0;
+    xcb->connection = dri2_dpy->conn;
+    xcb->window = dri2_surf->drawable;
++   ci->x11_pixmap = dri2_surf->base.Type == EGL_PIXMAP_BIT;
+    ci->has_alpha = dri2_surf->depth == 32;
+    ci->present_opaque = dri2_surf->base.PresentOpaque;
+ }
+@@ -1022,8 +1034,19 @@
+    .GetDrawableInfo = kopperGetDrawableInfo,
+ };
+
++/* Only required for two-way pixmap access without DRI3. */
++static const __DRIswrastLoaderExtension kopper_pixmap_extension = {
++   .base = {__DRI_SWRAST_LOADER, 3},
++   .getDrawableInfo = swrastGetDrawableInfo,
++   .putImage = swrastPutImage,
++   .putImage2 = swrastPutImage2,
++   .getImage = swrastGetImage,
++   .getImage2 = swrastGetImage2,
++};
++
+ static const __DRIextension *kopper_loader_extensions[] = {
+    &kopper_loader_extension.base,
++   &kopper_pixmap_extension.base,
+    &image_lookup_extension.base,
+    NULL,
+ };
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -1735,6 +1735,13 @@
+    /* FIXME: If EGL allows frontbuffer rendering for window surfaces,
+     * we need to copy fake to real here.*/
+
++#ifdef HAVE_X11_PLATFORM
++   if (dri2_dpy->kopper && surf->Type == EGL_PIXMAP_BIT &&
++       (disp->Platform == _EGL_PLATFORM_X11 || disp->Platform == _EGL_PLATFORM_XCB)) {
++      kopperWaitGL();
++      return EGL_TRUE;
++   }
++#endif
+    if (!dri2_dpy->swrast_not_kms)
+       dri_flush_drawable(dri_drawable);
+
+@@ -1746,7 +1753,17 @@
+ {
+    if (engine != EGL_CORE_NATIVE_ENGINE)
+       return _eglError(EGL_BAD_PARAMETER, "eglWaitNative");
+-   /* glXWaitX(); */
++#ifdef HAVE_X11_PLATFORM
++   _EGLContext *ctx = _eglGetCurrentContext();
++   if (ctx && (ctx->Resource.Display->Platform == _EGL_PLATFORM_X11 ||
++               ctx->Resource.Display->Platform == _EGL_PLATFORM_XCB) &&
++       dri2_egl_display(ctx->Resource.Display)->kopper) {
++      _EGLDisplay *disp = ctx->Resource.Display;
++      if (disp->Platform == _EGL_PLATFORM_X11 && disp->PlatformDisplay)
++         XFlush(disp->PlatformDisplay);
++      kopperWaitX();
++   }
++#endif
+
+    return EGL_TRUE;
+ }
+--- a/src/glx/meson.build
++++ b/src/glx/meson.build
+@@ -131,5 +131,6 @@
+   ],
+   version : gl_lib_version,
+   darwin_versions : '4.0.0',
++  build_rpath : '$ORIGIN/../gallium/targets/dri',
+   install : true,
+ )

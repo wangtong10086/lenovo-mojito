@@ -1,0 +1,19 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+type hal_lenovoai_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovobattery_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovodisplay_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovofactory_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovohyperschedule_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovokeyboard_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovoled_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovoperformance_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovotouchscreen_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovoufs_service, hal_service_type, protected_service, service_manager_type;
+type hal_lenovousb_service, hal_service_type, protected_service, service_manager_type;
+
+type hal_aidl_dms_service, hal_service_type, service_manager_type;
+type dvs_aidl_service, hal_service_type, service_manager_type;

@@ -1,0 +1,846 @@
+diff --git a/src/startup/CMakeLists.txt b/src/startup/CMakeLists.txt
+index fc4fa616..28037569 100644
+--- a/src/startup/CMakeLists.txt
++++ b/src/startup/CMakeLists.txt
+@@ -102,12 +102,22 @@ endif()
+ 
+ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/src/external/darlingserver/include ${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
+ 
+-install(TARGETS darling DESTINATION bin
+-    PERMISSIONS
+-    OWNER_READ OWNER_WRITE OWNER_EXECUTE
+-    GROUP_READ GROUP_EXECUTE
+-    WORLD_READ WORLD_EXECUTE
+-    SETUID)
++option(DARLING_SETUID_LAUNCHER "Install the darling launcher setuid root" OFF)
++if (DARLING_SETUID_LAUNCHER)
++	install(TARGETS darling DESTINATION bin
++		PERMISSIONS
++		OWNER_READ OWNER_WRITE OWNER_EXECUTE
++		GROUP_READ GROUP_EXECUTE
++		WORLD_READ WORLD_EXECUTE
++		SETUID)
++else()
++	target_compile_definitions(darling PRIVATE DARLING_DEFAULT_NONROOT=1)
++	install(TARGETS darling DESTINATION bin
++		PERMISSIONS
++		OWNER_READ OWNER_WRITE OWNER_EXECUTE
++		GROUP_READ GROUP_EXECUTE
++		WORLD_READ WORLD_EXECUTE)
++endif()
+ 
+ # Optional binfmt_misc handler for Mach-O files on the host. It is installed outside lib/binfmt.d so
+ # that distributions which scan that directory do not enable it without the administrator's consent.
+diff --git a/src/startup/binfmt/darling-binfmt.c b/src/startup/binfmt/darling-binfmt.c
+index 53ed2099..20b84c73 100644
+--- a/src/startup/binfmt/darling-binfmt.c
++++ b/src/startup/binfmt/darling-binfmt.c
+@@ -26,6 +26,7 @@ for more details.
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #ifndef INSTALL_PREFIX
+@@ -38,6 +39,9 @@ for more details.
+ #ifndef GUEST_MLDR
+ #define GUEST_MLDR "/bin/mldr"
+ #endif
++#ifndef GUEST_MLDR_FALLBACK
++#define GUEST_MLDR_FALLBACK INSTALL_PREFIX "/libexec/darling/bin/mldr"
++#endif
+ 
+ static int fail(const char* what)
+ {
+@@ -54,6 +58,16 @@ static int launchInContainer(int argc, char** argv)
+ 	if (launcherArgv == NULL)
+ 		return fail("cannot allocate launcher arguments");
+ 
++	// When the launcher is installed non-setuid (0755) and invoked unprivileged without an
++	// explicit mode override, request non-root mode so direct binfmt_misc execution works
++	// out of the box with zero manual environment variables.
++	if (geteuid() != 0 && getenv("DARLING_NONROOT") == NULL && getenv("DARLING_ROOTLESS") == NULL)
++	{
++		struct stat st;
++		if (stat(HOST_LAUNCHER, &st) == 0 && (st.st_mode & S_ISUID) == 0)
++			setenv("DARLING_NONROOT", "1", 0);
++	}
++
+ 	launcherArgv[0] = "darling";
+ 	launcherArgv[1] = "exec";
+ 	launcherArgv[2] = argv[1];
+@@ -89,6 +103,8 @@ static int execInGuest(int argc, char** argv)
+ 	mldrArgv[argc - 1] = NULL;
+ 
+ 	execv(GUEST_MLDR, mldrArgv);
++	if (errno == ENOENT && strcmp(GUEST_MLDR, GUEST_MLDR_FALLBACK) != 0)
++		execv(GUEST_MLDR_FALLBACK, mldrArgv);
+ 	free(mldrArgv0);
+ 	free(mldrArgv);
+ 	return fail("cannot execute mldr");
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index d23704a2..8becde30 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -95,13 +95,45 @@ static char g_libexecPath[4096];
+ // the invoking user's name, once looked up
+ static char g_loginName[256];
+ 
+-#if defined(__ANDROID__)
+-	// Android hosts have neither setuid installs nor user namespaces to count on.
++#if defined(__ANDROID__) || defined(DARLING_DEFAULT_NONROOT)
++	// Android hosts and non-setuid builds have neither setuid installs nor user namespaces to count on.
+ 	#define LAUNCHER_DEFAULT_NONROOT true
+ #else
+ 	#define LAUNCHER_DEFAULT_NONROOT false
+ #endif
+ 
++static bool launcherCanUseUserns(void)
++{
++	if (!launcherStatusReadBool("/proc/sys/kernel/unprivileged_userns_clone", true))
++		return false;
++	if (launcherStatusReadBool("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", false))
++		return false;
++
++	// Inside a chroot (e.g. Android Linux workstation chroot), unshare(CLONE_NEWUSER)
++	// fails with EPERM due to current_chrooted() in the kernel. Probe in a short-lived
++	// child so we never mutate our own namespaces.
++	pid_t pid = fork();
++	if (pid < 0)
++		return false;
++	if (pid == 0)
++		_exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
++
++	int status = 0;
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
++		;
++	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
++}
++
++static bool launcherShouldDefaultNonRoot(void)
++{
++	if (LAUNCHER_DEFAULT_NONROOT)
++		return true;
++	const char* env = getenv("DARLING_NONROOT");
++	if (env != NULL && env[0] != '\0')
++		return false;
++	return !launcherCanUseUserns();
++}
++
+ // Only the root mode has ids to switch. Without root, the launcher already has only the
+ // invoking user's ids, and the container's processes are the user's.
+ static bool privilegedMode(void)
+@@ -305,7 +337,21 @@ int main(int argc, char ** argv)
+ 			"or run with capabilities). Install it setuid root, or run it as an ordinary user without privileges.\n");
+ 		return 1;
+ 	}
+-	g_mode = launcherSelectMode(privilege == LAUNCHER_PRIVILEGED, getenv("DARLING_NONROOT"), getenv("DARLING_ROOTLESS"), LAUNCHER_DEFAULT_NONROOT);
++	// Allow an unprivileged caller invoking a setuid-root launcher to opt into non-root mode
++	// cleanly by dropping all root privileges permanently before touching any user paths.
++	bool nonRootOverride = (privilege == LAUNCHER_PRIVILEGED && getuid() != 0
++		&& launcherSettingEnabled(getenv("DARLING_NONROOT")));
++	if (nonRootOverride)
++	{
++		if (!launcherSaveInvokingIds(&g_invokingIds) || !launcherDropPrivileges(&g_invokingIds) || hasCapabilities())
++		{
++			fprintf(stderr, "Cannot drop root privileges for DARLING_NONROOT: %s\n", strerror(errno));
++			return 1;
++		}
++		privilege = LAUNCHER_UNPRIVILEGED;
++	}
++	bool defaultNonRoot = (privilege == LAUNCHER_UNPRIVILEGED) ? launcherShouldDefaultNonRoot() : false;
++	g_mode = launcherSelectMode(privilege == LAUNCHER_PRIVILEGED, getenv("DARLING_NONROOT"), getenv("DARLING_ROOTLESS"), defaultNonRoot);
+ 	if (g_mode == LAUNCHER_MODE_NONE)
+ 	{
+ 		missingSetuidRoot();
+@@ -327,7 +373,7 @@ int main(int argc, char ** argv)
+ 		}
+ 	}
+ 
+-	if (!launcherSaveInvokingIds(&g_invokingIds))
++	if (!nonRootOverride && !launcherSaveInvokingIds(&g_invokingIds))
+ 	{
+ 		fprintf(stderr, "Cannot read your user and group ids: %s\n", strerror(errno));
+ 		return 1;
+@@ -537,17 +583,22 @@ int main(int argc, char ** argv)
+ 
+ 		char path_buf[128];
+ 		FILE* file;
+-		pid_t launchd_pid;
++		pid_t launchd_pid = 0;
++		bool found_launchd = false;
+ 		snprintf(path_buf, sizeof(path_buf), "/proc/%d/task/%d/children", pidInit, pidInit);
+ 		file = fopen(path_buf, "r");
+-		if (!file || fscanf(file, "%d", &launchd_pid) != 1) {
++		if (file != NULL) {
++			found_launchd = fscanf(file, "%d", &launchd_pid) == 1;
++			fclose(file);
++		} else if (errno == ENOENT) {
++			// Kernels built without CONFIG_PROC_CHILDREN (e.g. Android GKI 6.6) do not
++			// expose /proc/<pid>/task/<tid>/children; scan /proc/[0-9]*/stat PPID instead.
++			found_launchd = launcherFindFirstChild("/proc", pidInit, &launchd_pid) > 0;
++		}
++		if (!found_launchd || launchd_pid <= 0) {
+ 			fprintf(stderr, "Failed to shutdown Darling container\n");
+-			if (file) {
+-				fclose(file);
+-			}
+ 			return 1;
+ 		}
+-		fclose(file);
+ 
+ 		// Handles on both processes, taken before the signals so that a pid
+ 		// reused in between cannot be mistaken for them.
+@@ -1024,9 +1075,11 @@ static void joinRootlessNamespaces(pid_t pid)
+ // namespace descriptor that was checked, not a path looked up again.
+ void joinServerMountNamespace(pid_t pid)
+ {
+-	struct stat exe, userNs, mntNs;
++	struct stat exe, userNs, mntNs, origRoot, serverRoot, afterRoot;
+ 	char procPath[64];
+ 	int procfd, nsfd;
++	int serverRootFd = -1, fallbackRootFd = -1, cwdFd = -1;
++	bool haveOrigRoot = false;
+ 	enum launcher_server_check check;
+ 
+ 	if (stat(g_serverPath, &exe) != 0
+@@ -1037,6 +1090,10 @@ void joinServerMountNamespace(pid_t pid)
+ 		exit(1);
+ 	}
+ 
++	haveOrigRoot = (stat("/", &origRoot) == 0);
++	fallbackRootFd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	cwdFd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++
+ 	snprintf(procPath, sizeof(procPath), "/proc/%d", (int) pid);
+ 	procfd = open(procPath, O_PATH | O_DIRECTORY | O_CLOEXEC);
+ 	if (procfd < 0)
+@@ -1045,6 +1102,23 @@ void joinServerMountNamespace(pid_t pid)
+ 	{
+ 		check = launcherOpenServerMountNs(procfd, &exe, &userNs, &mntNs, &nsfd);
+ 		int error = errno;
++		if (check == LAUNCHER_SERVER_OK && haveOrigRoot)
++		{
++			// Pin darlingserver's root inside its own mount namespace so that if this process
++			// runs inside a chroot, restoring fs->root after setns(CLONE_NEWNS) stays on
++			// darlingserver's mount tree (seeing its overlayfs mounts) rather than escaping
++			// to the host mount namespace root or reverting to the caller's old vfsmount.
++			int fd = openat(procfd, "root", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++			if (fd >= 0)
++			{
++				if (fstat(fd, &serverRoot) == 0
++					&& serverRoot.st_dev == origRoot.st_dev
++					&& serverRoot.st_ino == origRoot.st_ino)
++					serverRootFd = fd;
++				else
++					close(fd);
++			}
++		}
+ 		close(procfd);
+ 		errno = error;
+ 	}
+@@ -1078,6 +1152,33 @@ void joinServerMountNamespace(pid_t pid)
+ 		exit(1);
+ 	}
+ 	close(nsfd);
++
++	// Linux mntns_install() resets fs->root and fs->pwd to the target mount namespace's root,
++	// which escapes an active chroot. Restore the chroot root and working directory when needed.
++	if (haveOrigRoot && stat("/", &afterRoot) == 0
++		&& (afterRoot.st_dev != origRoot.st_dev || afterRoot.st_ino != origRoot.st_ino))
++	{
++		int restoreRootFd = serverRootFd >= 0 ? serverRootFd : fallbackRootFd;
++		if (restoreRootFd < 0 || fchdir(restoreRootFd) != 0 || chroot(".") != 0)
++		{
++			fprintf(stderr, "Cannot restore chroot root after joining the container's mount namespace: %s\n", strerror(errno));
++			exit(1);
++		}
++	}
++	if (g_workingDirectory[0] != '\0' && chdir(g_workingDirectory) == 0)
++	{
++		// Working directory restored within the joined mount namespace.
++	}
++	else if (cwdFd >= 0)
++	{
++		(void) fchdir(cwdFd);
++	}
++	if (serverRootFd >= 0)
++		close(serverRootFd);
++	if (fallbackRootFd >= 0)
++		close(fallbackRootFd);
++	if (cwdFd >= 0)
++		close(cwdFd);
+ }
+ 
+ static void pushShellspawnCommandData(int sockfd, shellspawn_cmd_type_t type, const void* data, size_t data_length)
+@@ -1782,7 +1883,7 @@ pid_t spawnInitProcess(void)
+ 		// a fixed PATH, so that the helpers it runs as root, such as
+ 		// fuse-overlayfs, never come from the user's directories.
+ 		char* const serverArgv[] = { "darlingserver", prefix, uid_str, gid_str, pipefd_str, g_fixPermissions ? "1" : "0", NULL };
+-		char** serverEnv = launcherServerEnvironment(environ, getauxval(AT_SECURE) != 0);
++		char** serverEnv = launcherServerEnvironment(environ, privilegedMode() && getauxval(AT_SECURE) != 0);
+ 		if (!serverEnv)
+ 		{
+ 			fprintf(stderr, "Cannot set up the environment for darlingserver\n");
+@@ -2041,7 +2142,12 @@ static int statusCommand(int argc, char** argv)
+ 	}
+ 
+ 	privilege = launcherClassifyPrivilege(geteuid() == 0, getauxval(AT_SECURE) != 0, hasCapabilities());
+-	mode = launcherSelectMode(privilege == LAUNCHER_PRIVILEGED, getenv("DARLING_NONROOT"), getenv("DARLING_ROOTLESS"), LAUNCHER_DEFAULT_NONROOT);
++	bool nonRootOverride = (privilege == LAUNCHER_PRIVILEGED && getuid() != 0
++		&& launcherSettingEnabled(getenv("DARLING_NONROOT")));
++	bool effectivePrivileged = (privilege == LAUNCHER_PRIVILEGED) && !nonRootOverride;
++	bool defaultNonRoot = (!effectivePrivileged && privilege != LAUNCHER_PRIVILEGED_NOT_ROOT)
++		? launcherShouldDefaultNonRoot() : false;
++	mode = launcherSelectMode(effectivePrivileged, getenv("DARLING_NONROOT"), getenv("DARLING_ROOTLESS"), defaultNonRoot);
+ 
+ 	if (launcherInstallPrefix(mode, INSTALL_PREFIX, exePath[0] == '/' ? exePath : NULL, installPrefix, sizeof(installPrefix)))
+ 	{
+@@ -2059,7 +2165,7 @@ static int statusCommand(int argc, char** argv)
+ 	facts.privilege = privilege == LAUNCHER_PRIVILEGED ? "privileged"
+ 		: privilege == LAUNCHER_PRIVILEGED_NOT_ROOT ? "privileged-not-root" : "unprivileged";
+ 
+-	if (privilege == LAUNCHER_PRIVILEGED)
++	if (mode == LAUNCHER_MODE_ROOT)
+ 		facts.modeReason = "setuid-install";
+ 	else if (launcherSettingEnabled(getenv("DARLING_NONROOT")))
+ 		facts.modeReason = "DARLING_NONROOT";
+diff --git a/src/startup/launcher-server.c b/src/startup/launcher-server.c
+index 0af1652f..98903384 100644
+--- a/src/startup/launcher-server.c
++++ b/src/startup/launcher-server.c
+@@ -913,3 +913,69 @@ fail:
+ 	free(parents);
+ 	return -1;
+ }
++
++int launcherFindFirstChild(const char* procPath, pid_t parentPid, pid_t* childPid)
++{
++	DIR* dir;
++	struct dirent* ent;
++	int dirFd;
++	pid_t liveChild = 0;
++	pid_t zombieChild = 0;
++
++	if (procPath == NULL || parentPid <= 0 || childPid == NULL)
++		return -1;
++	*childPid = 0;
++
++	dir = opendir(procPath);
++	if (dir == NULL)
++		return -1;
++	dirFd = dirfd(dir);
++
++	while ((ent = readdir(dir)) != NULL)
++	{
++		char* endptr;
++		long pid = strtol(ent->d_name, &endptr, 10);
++		char path[64], buffer[1024];
++		pid_t parent;
++		char state;
++		int fd;
++		ssize_t got;
++
++		if (*endptr != '\0' || endptr == ent->d_name || pid <= 0 || pid > INT_MAX)
++			continue;
++		snprintf(path, sizeof(path), "%ld/stat", pid);
++		fd = openat(dirFd, path, O_RDONLY | O_CLOEXEC);
++		if (fd < 0)
++			continue;
++		got = read(fd, buffer, sizeof(buffer) - 1);
++		close(fd);
++		if (got <= 0)
++			continue;
++		buffer[got] = '\0';
++		if (!parseStat(buffer, &state, &parent) || parent != parentPid || state == 'X')
++			continue;
++
++		if (state == 'Z')
++		{
++			if (zombieChild == 0 || (pid_t) pid < zombieChild)
++				zombieChild = (pid_t) pid;
++		}
++		else if (liveChild == 0 || (pid_t) pid < liveChild)
++		{
++			liveChild = (pid_t) pid;
++		}
++	}
++
++	closedir(dir);
++	if (liveChild > 0)
++	{
++		*childPid = liveChild;
++		return 1;
++	}
++	if (zombieChild > 0)
++	{
++		*childPid = zombieChild;
++		return 1;
++	}
++	return 0;
++}
+diff --git a/src/startup/launcher-server.h b/src/startup/launcher-server.h
+index 87fac9c8..3f72c826 100644
+--- a/src/startup/launcher-server.h
++++ b/src/startup/launcher-server.h
+@@ -133,6 +133,12 @@ bool launcherStatHasExited(const char* stat);
+ // procPath is normally /proc and is injectable for host-side tests.
+ int launcherCollectDescendants(const char* procPath, pid_t root, pid_t* out, size_t max);
+ 
++// Finds a direct child of parentPid by scanning procPath/[0-9]*/stat PPID fields.
++// Used as a fallback on kernels built without CONFIG_PROC_CHILDREN, where
++// /proc/<pid>/task/<tid>/children does not exist. Returns 1 with *childPid set
++// when found, 0 when no direct child exists, or -1 if procPath cannot be read.
++int launcherFindFirstChild(const char* procPath, pid_t parentPid, pid_t* childPid);
++
+ // Wait for the captured /proc/<pid> directory handles to exit under one
+ // monotonic timeout. Negative entries denote processes already gone.
+ bool launcherWaitForDescendants(const int* processFds, size_t count, unsigned timeoutMs);
+diff --git a/src/startup/launcher-status.c b/src/startup/launcher-status.c
+index c1c20eaa..79c2856a 100644
+--- a/src/startup/launcher-status.c
++++ b/src/startup/launcher-status.c
+@@ -519,13 +519,34 @@ bool launcherStatusInPath(const char* name, const char* pathEnv)
+ 	return false;
+ }
+ 
++static bool isDarlingBinfmtEntryName(const char* name)
++{
++	return strncmp(name, "Darling-host-Mach-O-", 20) == 0 ||
++		strcmp(name, "Darling-host-fat-Mach-O") == 0 ||
++		strcmp(name, "Darling-host-fat64-Mach-O") == 0 ||
++		strcmp(name, "Mach-O-64-bit") == 0 ||
++		strcmp(name, "Mach-O-32-bit") == 0 ||
++		strcmp(name, "Fat-Mach-O") == 0;
++}
++
+ bool launcherStatusBinftmMachoRegistered(const char* directory)
+ {
+-	// The registered handlers' files hold the magic as hex ("cf fa ed fe") and name the interpreter.
++	// Linux binfmt_misc reports magic bytes as contiguous lowercase hex ("cffaedfe");
++	// also accept spaced hex ("cf fa ed fe") for synthetic fixtures.
+ 	static const char* const magics[] = {
++		"cffaedfe",
++		"cefaedfe",
++		"feedface",
++		"feedfacf",
++		"cafebabe",
++		"cafebabf",
++		"bebafeca",
+ 		"cf fa ed fe",
+ 		"ce fa ed fe",
++		"fe ed fa ce",
++		"fe ed fa cf",
+ 		"ca fe ba be",
++		"ca fe ba bf",
+ 		"be ba fe ca",
+ 	};
+ 	DIR* dir;
+@@ -554,13 +575,28 @@ bool launcherStatusBinftmMachoRegistered(const char* directory)
+ 
+ 		fd = open(path, O_RDONLY | O_CLOEXEC);
+ 		if (fd < 0)
++		{
++			// Under SELinux Enforcing policies (e.g. AOSP coredomain.te), non-init domains
++			// can list /proc/sys/fs/binfmt_misc but receive EACCES when opening entry files.
++			if ((errno == EACCES || errno == EPERM) && isDarlingBinfmtEntryName(entry->d_name))
++			{
++				closedir(dir);
++				return true;
++			}
+ 			continue;
++		}
+ 		got = read(fd, content, sizeof(content) - 1);
+ 		close(fd);
+ 		if (got <= 0)
+ 			continue;
+ 		content[got] = '\0';
+ 
++		for (ssize_t k = 0; k < got; ++k)
++			content[k] = (char) tolower((unsigned char) content[k]);
++
++		if (strncmp(content, "disabled", 8) == 0)
++			continue;
++
+ 		for (size_t i = 0; i < sizeof(magics) / sizeof(*magics); ++i)
+ 		{
+ 			if (strstr(content, magics[i]) != NULL)
+diff --git a/src/startup/mldr/CMakeLists.txt b/src/startup/mldr/CMakeLists.txt
+index 077caa51..90471477 100644
+--- a/src/startup/mldr/CMakeLists.txt
++++ b/src/startup/mldr/CMakeLists.txt
+@@ -669,14 +669,28 @@ if (WITH_FEXCORE)
+ 		endif()
+ 	endforeach()
+ 
+-	# FEX's headers are compiled with FMT_SHARED, and FEXCore uses xxhash. The shim compiles
+-	# against FEX's bundled fmt headers but links the system libfmt; a version mismatch
+-	# between the two is not detected here.
+-	find_library(FEXCORE_FMT_LIBRARY fmt)
++	# Prefer a static -fPIC libfmt.a built from FEX's own bundled External/fmt submodule when present
++	# (avoids version mismatch with distro libfmt and eliminates an external libfmt.so runtime dependency).
++	# Otherwise fall back to the shared libfmt library with FMT_SHARED as before.
++	set(FEXCORE_FMT_IS_STATIC OFF)
++	set(FEXCORE_FMT_COMPILE_DEFS "")
++	if (EXISTS "${FEXCORE_BUILD_DIR}/External/fmt/libfmt.a")
++		set(FEXCORE_FMT_LIBRARY "${FEXCORE_BUILD_DIR}/External/fmt/libfmt.a")
++		set(FEXCORE_FMT_IS_STATIC ON)
++	elseif (EXISTS "${FEXCORE_BUILD_DIR}/fmt-prefix/lib/libfmt.a")
++		set(FEXCORE_FMT_LIBRARY "${FEXCORE_BUILD_DIR}/fmt-prefix/lib/libfmt.a")
++		set(FEXCORE_FMT_IS_STATIC ON)
++	elseif (EXISTS "${FEXCORE_BUILD_DIR}/fmt-prefix/lib/aarch64-linux-gnu/libfmt.a")
++		set(FEXCORE_FMT_LIBRARY "${FEXCORE_BUILD_DIR}/fmt-prefix/lib/aarch64-linux-gnu/libfmt.a")
++		set(FEXCORE_FMT_IS_STATIC ON)
++	else()
++		find_library(FEXCORE_FMT_LIBRARY fmt)
++		set(FEXCORE_FMT_COMPILE_DEFS -DFMT_SHARED)
++	endif()
+ 	find_library(FEXCORE_XXHASH_LIBRARY xxhash)
+ 	if (NOT FEXCORE_FMT_LIBRARY OR NOT FEXCORE_XXHASH_LIBRARY)
+ 		message(FATAL_ERROR
+-			"WITH_FEXCORE needs the fmt and xxhash shared libraries "
++			"WITH_FEXCORE needs the fmt and xxhash libraries "
+ 			"(Debian/Ubuntu: libfmt-dev libxxhash-dev; Fedora: fmt-devel xxhash-devel; Arch: fmt xxhash)")
+ 	endif()
+ 
+@@ -721,7 +735,7 @@ if (WITH_FEXCORE)
+ 		-DFEX_DISABLE_TELEMETRY=1
+ 		-DFEX_HAS_PRESERVE_ALL_ATTR=1
+ 		"-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
+-		-DFMT_SHARED
++		${FEXCORE_FMT_COMPILE_DEFS}
+ 		"-DGLOBAL_DATA_DIRECTORY=\"/usr/local/share/fex-emu/\""
+ 		-DHAS_PROGRAM_INVOCATION_NAME=1
+ 		-DHAS_SYSCALL_GETCPU=1
+@@ -738,15 +752,16 @@ if (WITH_FEXCORE)
+ 		-DSOFTFLOAT_FAST_INT64=1
+ 		-D_LARGEFILE64_SOURCE)
+ 
+-	target_link_options(darling-fexcore PRIVATE -Wl,--no-undefined)
++	target_link_options(darling-fexcore PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+ 	target_link_libraries(darling-fexcore PRIVATE
+ 		-Wl,--start-group
+ 		${FEXCORE_BUILD_DIR}/FEXCore/Source/libFEXCore.a
+ 		${FEXCORE_BUILD_DIR}/FEXCore/Source/libFEXCore_Base.a
+ 		${FEXCORE_BUILD_DIR}/External/cephes/libcephes_128bit.a
+ 		${FEXCORE_BUILD_DIR}/External/SoftFloat-3e/libsoftfloat_3e.a
++		${FEXCORE_FMT_LIBRARY}
+ 		-Wl,--end-group
+-		${FEXCORE_FMT_LIBRARY} ${FEXCORE_XXHASH_LIBRARY} -lpthread -ldl -lm -lrt)
++		${FEXCORE_XXHASH_LIBRARY} -lpthread -ldl -lm -lrt)
+ 
+ 	add_executable(mldr_fex_sigframe_layout_test ${CMAKE_SOURCE_DIR}/tests/mldr/fex_sigframe_layout.cpp)
+ 	target_include_directories(mldr_fex_sigframe_layout_test PRIVATE
+diff --git a/src/external/darlingserver/src/darlingserver.cpp b/src/external/darlingserver/src/darlingserver.cpp
+index 090fefb..cc8454c 100644
+--- a/src/external/darlingserver/src/darlingserver.cpp
++++ b/src/external/darlingserver/src/darlingserver.cpp
+@@ -968,9 +968,14 @@ static int mountOverlayfs(int prefixFd, int workFd) {
+ 	}
+ 
+ 	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work;
+-	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
+-		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
+-	{
++	int rc = mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off,userxattr").c_str());
++	if (rc != 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
++		rc = mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str());
++	}
++	if (rc != 0 && errno == EINVAL) {
++		rc = mount("overlay", merged.c_str(), "overlay", 0, opts.c_str());
++	}
++	if (rc != 0) {
+ 		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
+ 		return -1;
+ 	}
+diff --git a/src/external/darlingserver/src/thread.cpp b/src/external/darlingserver/src/thread.cpp
+index 8f6cfd5..826e7e2 100644
+--- a/src/external/darlingserver/src/thread.cpp
++++ b/src/external/darlingserver/src/thread.cpp
+@@ -79,6 +79,8 @@ static inline void darling_dserver_makecontext_arm64(ucontext_t* ucp, void (*fun
+ #endif
+ #define setcontext(u) darling_libucontext_setcontext(u)
+ #define swapcontext(ou, nu) darling_libucontext_swapcontext(ou, nu)
++#else
++#include <darlingserver/fast-ucontext.hpp>
+ #endif
+ #include <vector>
+ #if defined(__aarch64__)
+diff --git a/src/external/darlingserver/tests/CMakeLists.txt b/src/external/darlingserver/tests/CMakeLists.txt
+index fe70b5f..57aa584 100644
+--- a/src/external/darlingserver/tests/CMakeLists.txt
++++ b/src/external/darlingserver/tests/CMakeLists.txt
+@@ -191,7 +191,7 @@ add_custom_command(
+ add_custom_command(
+ 	OUTPUT ${gen}/exception_codes.inc
+ 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+-	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc
++	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc ${CMAKE_SYSTEM_PROCESSOR}
+ 	DEPENDS ${host}/exception-codes-inc.sh ${root}/duct-tape/src/thread.c
+ 	VERBATIM
+ )
+diff --git a/src/external/darlingserver/tests/host/exception-codes-inc.sh b/src/external/darlingserver/tests/host/exception-codes-inc.sh
+index 939833e..39d99fe 100755
+--- a/src/external/darlingserver/tests/host/exception-codes-inc.sh
++++ b/src/external/darlingserver/tests/host/exception-codes-inc.sh
+@@ -10,6 +10,7 @@
+ set -eu
+ root=$1
+ out=$2
++arch=${3:-$(uname -m)}
+ xnu=$root/duct-tape/xnu
+ src=$root/duct-tape/src/thread.c
+ 
+@@ -28,7 +29,7 @@ cut_out() {
+ 	grep -hE '^#define[[:space:]]+EXC_(BAD_ACCESS|BAD_INSTRUCTION|ARITHMETIC|SOFTWARE|BREAKPOINT|SOFT_SIGNAL)[[:space:]]' "$xnu/osfmk/mach/exception_types.h"
+ 	grep -hE '^#define[[:space:]]+EXC_UNIX_[A-Z_]+[[:space:]]' "$xnu/bsd/sys/ux_exception.h"
+ 	grep -hE '^#define[[:space:]]+SIG(ILL|TRAP|ABRT|FPE|KILL|BUS|SEGV|SYS|PIPE)[[:space:]]' "$xnu/bsd/sys/signal.h"
+-	if [ "$(uname -m)" = aarch64 ]; then
++	if [ "$arch" = aarch64 ] || [ "$arch" = arm64 ]; then
+ 		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_ARM_(DA_ALIGN|DA_DEBUG|UNDEFINED|BREAKPOINT))[[:space:]]' "$xnu/osfmk/mach/arm/exception.h"
+ 	else
+ 		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_I386_(ALIGNFLT|INVOP|BPT|SGL))[[:space:]]' "$xnu/osfmk/mach/i386/exception.h"
+@@ -37,7 +38,7 @@ cut_out() {
+ 	echo
+ 	cut_out "$src" '^static kern_return_t dtape_thread_arm_hw_breakpoints[(]' '^};?$'
+ 	echo
+-	if [ "$(uname -m)" = aarch64 ]; then
++	if [ "$arch" = aarch64 ] || [ "$arch" = arm64 ]; then
+ 		grep -hE '^#define[[:space:]]+DTAPE_ARM_' "$src"
+ 		echo
+ 		cut_out "$src" '^static bool dtape_thread_arm_debug_hit_codes[(]' '^};?$'
+diff --git a/src/external/darlingserver/tests/host/microthread_stubs.hpp b/src/external/darlingserver/tests/host/microthread_stubs.hpp
+index e8c376e..96d926b 100644
+--- a/src/external/darlingserver/tests/host/microthread_stubs.hpp
++++ b/src/external/darlingserver/tests/host/microthread_stubs.hpp
+@@ -19,6 +19,7 @@
+ #include <thread>
+ #include <sys/types.h>
+ #include <ucontext.h>
++#include "../../internal-include/darlingserver/fast-ucontext.hpp"
+ #include <utility>
+ 
+ inline void check(bool ok, const char* message) {
+diff --git a/src/external/darlingserver/internal-include/darlingserver/fast-ucontext.hpp b/src/external/darlingserver/internal-include/darlingserver/fast-ucontext.hpp
+new file mode 100644
+index 0000000..471dd2b
+--- /dev/null
++++ b/src/external/darlingserver/internal-include/darlingserver/fast-ucontext.hpp
+@@ -0,0 +1,216 @@
++/**
++ * This file is part of Darling.
++ *
++ * Copyright (C) 2026 Darling developers
++ *
++ * Darling is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * Darling is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef _DARLINGSERVER_FAST_UCONTEXT_HPP_
++#define _DARLINGSERVER_FAST_UCONTEXT_HPP_
++
++#include <ucontext.h>
++
++/**
++ * Cooperative microthread context switching without rt_sigprocmask(2).
++ *
++ * glibc's getcontext()/setcontext() invoke rt_sigprocmask on every call to save
++ * and restore uc_sigmask. darlingserver establishes its process signal mask once
++ * at startup (sanitizeProcessState) and never mutates worker signal masks inside
++ * microthreads, so per-switch rt_sigprocmask accounts for >50% of server CPU
++ * (~11k syscalls/s under GUI/WebKit load) with zero semantic benefit.
++ *
++ * These routines save and restore only the ABI callee-saved state (GPRs, SP, PC,
++ * FP/SIMD callee-saved registers, and FP control/status words) inside the
++ * standard ucontext_t storage without touching TLS (tpidr_el0 / fs_base) so
++ * microthreads can safely migrate across OS worker threads.
++ */
++#if defined(__linux__) && !defined(__ANDROID__) && !defined(__BIONIC__) && (defined(__aarch64__) || defined(__x86_64__))
++
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++
++extern "C" {
++__attribute__((returns_twice, visibility("hidden")))
++int dserver_fast_getcontext(ucontext_t* ucp);
++
++__attribute__((visibility("hidden")))
++int dserver_fast_setcontext(const ucontext_t* ucp);
++}
++
++#if defined(__aarch64__)
++
++static_assert(offsetof(ucontext_t, uc_mcontext.regs[19]) == 336, "Unexpected aarch64 ucontext_t regs[19] offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.regs[29]) == 416, "Unexpected aarch64 ucontext_t regs[29] offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.sp) == 432, "Unexpected aarch64 ucontext_t sp offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.pc) == 440, "Unexpected aarch64 ucontext_t pc offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.__reserved) == 464, "Unexpected aarch64 ucontext_t __reserved offset");
++static_assert(sizeof(((ucontext_t*)0)->uc_mcontext.__reserved) >= 72, "aarch64 ucontext_t __reserved too small");
++
++__asm__(
++	".pushsection .text.dserver_fast_ucontext,\"ax\",%progbits\n"
++	".p2align 4\n"
++	".weak dserver_fast_getcontext\n"
++	".hidden dserver_fast_getcontext\n"
++	".type dserver_fast_getcontext, %function\n"
++	"dserver_fast_getcontext:\n"
++	"	hint #34\n"                     /* bti c */
++	"	stp x19, x20, [x0, #336]\n"
++	"	stp x21, x22, [x0, #352]\n"
++	"	stp x23, x24, [x0, #368]\n"
++	"	stp x25, x26, [x0, #384]\n"
++	"	stp x27, x28, [x0, #400]\n"
++	"	stp x29, x30, [x0, #416]\n"
++	"	mov x1, sp\n"
++	"	stp x1, x30, [x0, #432]\n"      /* sp, pc = lr */
++	"	add x1, x0, #464\n"             /* &__reserved[0] */
++	"	stp d8,  d9,  [x1, #0]\n"
++	"	stp d10, d11, [x1, #16]\n"
++	"	stp d12, d13, [x1, #32]\n"
++	"	stp d14, d15, [x1, #48]\n"
++	"	mrs x2, fpcr\n"
++	"	mrs x3, fpsr\n"
++	"	str w2, [x1, #64]\n"
++	"	str w3, [x1, #68]\n"
++	"	mov x0, #0\n"
++	"	ret\n"
++	".size dserver_fast_getcontext, .-dserver_fast_getcontext\n"
++	"\n"
++	".p2align 4\n"
++	".weak dserver_fast_setcontext\n"
++	".hidden dserver_fast_setcontext\n"
++	".type dserver_fast_setcontext, %function\n"
++	"dserver_fast_setcontext:\n"
++	"	hint #34\n"                     /* bti c */
++	"	add x1, x0, #464\n"             /* &__reserved[0] */
++	"	ldp d8,  d9,  [x1, #0]\n"
++	"	ldp d10, d11, [x1, #16]\n"
++	"	ldp d12, d13, [x1, #32]\n"
++	"	ldp d14, d15, [x1, #48]\n"
++	"	ldr w2, [x1, #64]\n"
++	"	ldr w3, [x1, #68]\n"
++	"	mrs x4, fpcr\n"
++	"	cmp w2, w4\n"
++	"	b.eq 1f\n"
++	"	msr fpcr, x2\n"
++	"1:\n"
++	"	mrs x4, fpsr\n"
++	"	cmp w3, w4\n"
++	"	b.eq 2f\n"
++	"	msr fpsr, x3\n"
++	"2:\n"
++	"	ldp x1, x16, [x0, #432]\n"      /* sp, pc */
++	"	mov sp, x1\n"
++	"	ldp x19, x20, [x0, #336]\n"
++	"	ldp x21, x22, [x0, #352]\n"
++	"	ldp x23, x24, [x0, #368]\n"
++	"	ldp x25, x26, [x0, #384]\n"
++	"	ldp x27, x28, [x0, #400]\n"
++	"	ldp x29, x30, [x0, #416]\n"
++	"	mov x0, #0\n"
++	"	ret x16\n"
++	".size dserver_fast_setcontext, .-dserver_fast_setcontext\n"
++	".popsection\n"
++);
++
++static inline void dserver_fast_makecontext(ucontext_t* ucp, void (*func)(), int argc) {
++	assert(argc == 0);
++	(void)argc;
++	uintptr_t sp = ((uintptr_t)ucp->uc_stack.ss_sp + ucp->uc_stack.ss_size) & ~(uintptr_t)15;
++	ucp->uc_mcontext.sp = sp;
++	ucp->uc_mcontext.pc = (uintptr_t)func;
++	ucp->uc_mcontext.regs[29] = 0;
++	ucp->uc_mcontext.regs[30] = 0;
++}
++
++#elif defined(__x86_64__)
++
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_R12]) == 72, "Unexpected x86_64 ucontext_t r12 offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_R13]) == 80, "Unexpected x86_64 ucontext_t r13 offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_R14]) == 88, "Unexpected x86_64 ucontext_t r14 offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_R15]) == 96, "Unexpected x86_64 ucontext_t r15 offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RBP]) == 120, "Unexpected x86_64 ucontext_t rbp offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RBX]) == 128, "Unexpected x86_64 ucontext_t rbx offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RSP]) == 160, "Unexpected x86_64 ucontext_t rsp offset");
++static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168, "Unexpected x86_64 ucontext_t rip offset");
++static_assert(offsetof(ucontext_t, __fpregs_mem.cwd) == 424, "Unexpected x86_64 ucontext_t cwd offset");
++static_assert(offsetof(ucontext_t, __fpregs_mem.mxcsr) == 448, "Unexpected x86_64 ucontext_t mxcsr offset");
++
++__asm__(
++	".pushsection .text.dserver_fast_ucontext,\"ax\",%progbits\n"
++	".p2align 4\n"
++	".weak dserver_fast_getcontext\n"
++	".hidden dserver_fast_getcontext\n"
++	".type dserver_fast_getcontext, %function\n"
++	"dserver_fast_getcontext:\n"
++	"	endbr64\n"
++	"	movq %r12, 72(%rdi)\n"
++	"	movq %r13, 80(%rdi)\n"
++	"	movq %r14, 88(%rdi)\n"
++	"	movq %r15, 96(%rdi)\n"
++	"	movq %rbp, 120(%rdi)\n"
++	"	movq %rbx, 128(%rdi)\n"
++	"	movq (%rsp), %rcx\n"
++	"	movq %rcx, 168(%rdi)\n"         /* rip */
++	"	leaq 8(%rsp), %rcx\n"
++	"	movq %rcx, 160(%rdi)\n"         /* rsp */
++	"	fnstcw 424(%rdi)\n"
++	"	stmxcsr 448(%rdi)\n"
++	"	xorl %eax, %eax\n"
++	"	ret\n"
++	".size dserver_fast_getcontext, .-dserver_fast_getcontext\n"
++	"\n"
++	".p2align 4\n"
++	".weak dserver_fast_setcontext\n"
++	".hidden dserver_fast_setcontext\n"
++	".type dserver_fast_setcontext, %function\n"
++	"dserver_fast_setcontext:\n"
++	"	endbr64\n"
++	"	fldcw 424(%rdi)\n"
++	"	ldmxcsr 448(%rdi)\n"
++	"	movq 160(%rdi), %rsp\n"
++	"	movq 72(%rdi), %r12\n"
++	"	movq 80(%rdi), %r13\n"
++	"	movq 88(%rdi), %r14\n"
++	"	movq 96(%rdi), %r15\n"
++	"	movq 120(%rdi), %rbp\n"
++	"	movq 128(%rdi), %rbx\n"
++	"	movq 168(%rdi), %rcx\n"
++	"	xorl %eax, %eax\n"
++	"	jmpq *%rcx\n"
++	".size dserver_fast_setcontext, .-dserver_fast_setcontext\n"
++	".popsection\n"
++);
++
++static inline void dserver_fast_makecontext(ucontext_t* ucp, void (*func)(), int argc) {
++	assert(argc == 0);
++	(void)argc;
++	uintptr_t sp = ((uintptr_t)ucp->uc_stack.ss_sp + ucp->uc_stack.ss_size) & ~(uintptr_t)15;
++	sp -= sizeof(uintptr_t);
++	*reinterpret_cast<uintptr_t*>(sp) = 0;
++	ucp->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(sp);
++	ucp->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(func));
++	ucp->uc_mcontext.gregs[REG_RBP] = 0;
++}
++
++#endif // __aarch64__ / __x86_64__
++
++#define getcontext(u) dserver_fast_getcontext(u)
++#define setcontext(u) dserver_fast_setcontext(u)
++#define makecontext(u, fn, ...) dserver_fast_makecontext(u, reinterpret_cast<void(*)()>(fn), __VA_ARGS__)
++
++#endif // __linux__ && !__ANDROID__ && !__BIONIC__
++
++#endif // _DARLINGSERVER_FAST_UCONTEXT_HPP_

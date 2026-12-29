@@ -1,0 +1,60 @@
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 765d6fa..c280dc0 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -798,6 +798,20 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 
+ - (id<CAMetalDrawable>)nextDrawable
+ {
++	if ([NSThread isMainThread] && _tryPlaneOnAcquire && ![self hasQueuedDrawables]) {
++		// A paused producer may leave its first frame on screen indefinitely.
++		// Acquire the new plane only when there is a replacement frame.
++		_tryPlaneOnAcquire = NO;
++		CALayerContext* context = NS_EXTRA(CALayer, self)->_context;
++		id provider = [context subwindow];
++		if (_planeAllowed && provider && surfaceReady(provider) &&
++		    CALayerCanPresentOnOwnPlane(self, [context layer]) && ![self presentsThroughSwapchain]) {
++			_attemptedSubwindow = provider;
++			_attemptedDevice = _device;
++			_attemptedPlane = YES;
++			[self recreateDrawables];
++		}
++	}
+ 	if ([self presentsThroughSwapchain]) {
+ 		return [self nextSwapchainDrawable];
+ 	}
+@@ -1458,7 +1472,11 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		// pass in a window is where a swapchain can be set up; it is tried again when the window or the
+ 		// device changes, or when the layer becomes uncovered.
+ 		id subwindow = [context subwindow];
+-		if (subwindow != nil && _planeAllowed &&
++		if (_planeAllowed && !_attemptedPlane && [subwindow respondsToSelector:@selector(metalSurfaceReady)] &&
++		    (_tryPlaneOnAcquire || [self hasQueuedDrawables])) {
++			// Switching pools now would drop a committed startup frame.
++			_tryPlaneOnAcquire = YES;
++		} else if (subwindow != nil && _planeAllowed &&
+ 		    (subwindow != _attemptedSubwindow || _device != _attemptedDevice || !_attemptedPlane)) {
+ 			_attemptedSubwindow = subwindow;
+ 			_attemptedDevice = _device;
+@@ -1469,6 +1487,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			}
+ 		} else if (!_planeAllowed) {
+ 			_attemptedPlane = NO;
++			_tryPlaneOnAcquire = NO;
+ 		}
+ 	}
+ 
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index d36ccf9..6c090d9 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -102,6 +102,9 @@ namespace IndiumKit {
+ 	id _attemptedSubwindow;
+ 	id _attemptedDevice;
+ 	BOOL _attemptedPlane;
++	// Drain startup presents on the original pool before promoting. Only
++	// the main thread touches this, along with the render pass's plane test.
++	BOOL _tryPlaneOnAcquire;
+ 	// Whether the layer, where it is in its tree, may be shown on a native surface of its own above the
+ 	// composited tree (CALayerCanPresentOnOwnPlane). Decided by every render pass, on the main thread.
+ 	BOOL _planeAllowed;

@@ -1,0 +1,121 @@
+diff --git a/Android.bp b/Android.bp
+index 70e4a9f3b7b3e440974ea0deadf1c77aa0079dbd..3f8c1e64cf47e2d8c46da0871e0f264f0760db84 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -31,6 +31,7 @@ android_app {
+         "androidx.exifinterface_exifinterface",
+         "androidx.work_work-runtime",
+         "androidx.appsearch_appsearch",
++        "mojito-privacy-aidl",
+         "androidx.appsearch_appsearch-platform-storage",
+         "exoplayer-mediaprovider-ui",
+         "modules-utils-shell-command-handler",
+diff --git a/jni/FuseDaemon.cpp b/jni/FuseDaemon.cpp
+index 19e61d452835113bdabfbcb34334229b45889b86..44d6415dcf7b1bad416657be55ac9d3e87fc3754 100644
+--- a/jni/FuseDaemon.cpp
++++ b/jni/FuseDaemon.cpp
+@@ -1185,6 +1185,19 @@ static void pf_setattr(fuse_req_t req,
+         // If we have a file_info, setattr was called with an fd so use the fd instead of path
+         handle* h = reinterpret_cast<handle*>(fi->fh);
+         fd = h->fd;
++    } else if (node->IsDeleted()) {
++        // With writeback caching, fuse_entry_unlinked() can flush the final
++        // mtime/ctime after UNLINK has succeeded. A path lookup would either
++        // fail the next syncfs() or update a different file at the old name.
++        // fuse_flush_times() only consumes the status. Do not cache attributes
++        // for the deleted node or acknowledge other path-based operations.
++        if (to_set == (FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_CTIME)) {
++            fuse_reply_attr(req, attr, 0);
++        } else {
++            fuse_reply_err(req, ENOENT);
++        }
++        logger.setLogMetric(false);
++        return;
+     } else {
+         const struct fuse_ctx* ctx = fuse_req_ctx(req);
+         std::unique_ptr<FileOpenResult> result = fuse->mp->OnFileOpen(
+diff --git a/jni/node-inl.h b/jni/node-inl.h
+index 846b00a112a19a7a212e8ccf5f5cad5e96599245..f4f9d53c1cd11e8b36f1ee204b891ed49ff98619 100644
+--- a/jni/node-inl.h
++++ b/jni/node-inl.h
+@@ -247,6 +247,11 @@ class node {
+         deleted_ = true;
+     }
+ 
++    bool IsDeleted() const {
++        std::lock_guard<std::recursive_mutex> guard(*lock_);
++        return deleted_;
++    }
++
+     void RenameChild(const std::string& old_name, const std::string& new_name, node* new_parent) {
+         ForChild(old_name, [=](node* child) {
+             child->Rename(new_name, new_parent);
+diff --git a/jni/node_test.cpp b/jni/node_test.cpp
+index 1264ba563480bfb5b947cb1d390abaaf839837fa..93cfeeafcf6365cdbfe9af9194ab8d303a802728 100644
+--- a/jni/node_test.cpp
++++ b/jni/node_test.cpp
+@@ -253,10 +253,22 @@ TEST_F(NodeTest, TestSetDeleted) {
+     unique_node_ptr child = CreateNode(parent.get(), "subdir");
+ 
+     ASSERT_EQ(child.get(), parent->LookupChildByName("subdir", false /* acquire */));
++    ASSERT_FALSE(child->IsDeleted());
+     child->SetDeleted();
++    ASSERT_TRUE(child->IsDeleted());
+     ASSERT_EQ(nullptr, parent->LookupChildByName("subdir", false /* acquire */));
+ }
+ 
++TEST_F(NodeTest, DeletedNodeSurvivesNameReuse) {
++    auto parent = CreateNode(nullptr, "/path");
++    auto oldNode = CreateNode(parent.get(), "file");
++    parent->SetDeletedForChild("file");
++    auto newNode = CreateNode(parent.get(), "file");
++    EXPECT_TRUE(oldNode->IsDeleted());
++    EXPECT_FALSE(newNode->IsDeleted());
++    EXPECT_EQ(newNode.get(), parent->LookupChildByName("file", false /* acquire */));
++}
++
+ TEST_F(NodeTest, TestSetDeletedForChild) {
+     unique_node_ptr parent = CreateNode(nullptr, "/path");
+     unique_node_ptr child0 = CreateNode(parent.get(), "subdir", 0 /* transforms */);
+@@ -267,6 +279,8 @@ TEST_F(NodeTest, TestSetDeletedForChild) {
+     ASSERT_EQ(child1.get(),
+               parent->LookupChildByName("subdir", false /* acquire */, 1 /* transforms */));
+     parent->SetDeletedForChild("subdir");
++    EXPECT_TRUE(child0->IsDeleted());
++    EXPECT_TRUE(child1->IsDeleted());
+     ASSERT_EQ(nullptr,
+               parent->LookupChildByName("subdir", false /* acquire */, 0 /* transforms */));
+     ASSERT_EQ(nullptr,
+diff --git a/src/com/android/providers/media/MediaProvider.java b/src/com/android/providers/media/MediaProvider.java
+index f71b1430d91d28fd67e9da16692ecc89e3e28806..8b8690f70ec307abb96538d9d247d5c5e6c937f5 100644
+--- a/src/com/android/providers/media/MediaProvider.java
++++ b/src/com/android/providers/media/MediaProvider.java
+@@ -407,6 +407,7 @@ import java.util.function.UnaryOperator;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
+ import java.util.stream.Collectors;
++import org.mojito.privacy.MojitoPrivacyClient;
+ 
+ /**
+  * Media content provider. See {@link android.provider.MediaStore} for details.
+@@ -4388,6 +4389,20 @@ public class MediaProvider extends ContentProvider {
+             qb.allowColumn(FileColumns._USER_ID);
+         }
+ 
++        // Enforce privacy gate AFTER metadata/picker/grant endpoints and BEFORE legacy
++        // thumbnail shortcuts, using maybeReplaceNullProjection() so null projections still
++        // return a valid URI-specific column schema with zero rows.
++        if (!forSelf) {
++            final int mojitoAction = MojitoPrivacyClient.evaluate(
++                    mCallingIdentity.get().uid, mCallingIdentity.get().getPackageName(),
++                    "MEDIA", "READ", "media.query");
++            if (mojitoAction == MojitoPrivacyClient.ACTION_DENY
++                    || mojitoAction == MojitoPrivacyClient.ACTION_MOCK) {
++                final String[] cols = maybeReplaceNullProjection(projection, qb);
++                return new MatrixCursor(cols != null ? cols : new String[0], 0);
++            }
++        }
++
+         if (targetSdkVersion < Build.VERSION_CODES.R) {
+             // Some apps are abusing "ORDER BY" clauses to inject "LIMIT"
+             // clauses; gracefully lift them out.

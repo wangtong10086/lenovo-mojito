@@ -1,0 +1,25 @@
+diff --git a/AppKit/NSScrollView.m b/AppKit/NSScrollView.m
+index 524521c..4efe2bf 100644
+--- a/AppKit/NSScrollView.m
++++ b/AppKit/NSScrollView.m
+@@ -1813,8 +1813,18 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     motion->timer = [NSTimer timerWithTimeInterval: interval target: motion selector: @selector(tick:) userInfo: nil repeats: YES];
+     // Let a new wheel gesture reach the next composite. The first tick still
+     // integrates only elapsed time. Never restart a burst or advance a flick.
+-    if (motion->mode == 1)
+-        [motion->timer setFireDate:[NSDate dateWithTimeIntervalSinceNow:MIN(.002, interval)]];
++    if (motion->mode == 1) {
++        // On fast displays two milliseconds can miss the first compositor
++        // deadline. Keep a run-loop boundary and advance by real elapsed
++        // time only. The repeating period and destination stay unchanged.
++        static int fast = -1;
++        if (fast < 0) {
++            const char *flag = getenv("DARLING_APPKIT_EARLY_WHEEL");
++            fast = flag && !strcmp(flag, "1");
++        }
++        NSTimeInterval delay = fast && mhz >= 120000 && mhz <= 240000 ? .0005 : .002;
++        [motion->timer setFireDate:[NSDate dateWithTimeIntervalSinceNow:MIN(delay, interval)]];
++    }
+     [[NSRunLoop currentRunLoop] addTimer: motion->timer forMode: NSRunLoopCommonModes];
+ }
+ 

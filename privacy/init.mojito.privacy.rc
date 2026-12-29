@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stage 3A privacy policy directory setup (TB522FU / mojito).
+
+on post-fs-data
+    mkdir /data/system/mojito_privacy 0700 system system
+    restorecon /data/system/mojito_privacy

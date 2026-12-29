@@ -1,0 +1,197 @@
+Mojito for Lenovo TB522FU
+Copyright 2026 Mojito contributors
+
+The original build, assembly, verification and documentation work in
+this repository is available under Apache-2.0 unless a file indicates
+otherwise. See LICENSE. This grant applies only to rights held by the
+contributors. A patch modifying another project follows the applicable
+terms of the modified files. Existing copyrights remain with their holders.
+This independently maintained project is unaffiliated with Lenovo,
+LineageOS, Google, Apple, Qualcomm, Debian, KDE and the other upstream
+projects. Product and organization names identify compatibility only.
+
+Source and notices
+------------------
+
+The Git tag, signed manifest and matching source archives travel together.
+Preserve the original headers, credits, license files and the offer of
+equivalent access to corresponding source when redistributing. Consult
+docs/sources.md for revisions, build scripts, patch order and instructions
+for replacing software with a modified build. The SPDX document inventories
+component inputs. NOASSERTION leaves license determination to the original
+license texts.
+
+Android
+  AOSP, LineageOS and their contributors. See manifests/default.xml for
+  upstream projects, patches/series.json for changes, android-sources.tar.zst
+  for supplementary source and notices.tar.zst for Soong notices. Look up
+  the project in android-source-links.json inside notices.tar.zst to obtain
+  its upstream revision and applicable patch. MPL-covered source remains
+  under its original terms. The FDK AAC sources and license texts are in
+  external/aac in the Android source supplement. Licenses
+  include Apache-2.0, BSD, MIT, GPL, LGPL and MPL. The notices installed in
+  each Android partition and app also apply. The LineageOS Chromium WebView
+  source tag, build arguments and modifications are recorded in the locked
+  external/chromium-webview/patches project. See the WebView credits for
+  additional component licenses.
+
+Android virtual machines
+  See manifests/avf-sources.json for the Android guest input hashes and
+  the exact upstream source revisions. avf-kernel.tar.zst contains the
+  Microdroid kernel sources, avf-kdump.tar.zst the crash dump kernel
+  sources and avf-uboot.tar.zst the U-Boot sources for crosvm. These
+  components are covered by the GPL version 2 and individual file notices.
+  Their build targets are described in docs/sources.md.
+
+Kernel and device support
+  Android common kernel and modifications are provided under GPL-2.0-only
+  and the per-file licenses. See kernel.tar.zst, kernel/tools, the UAPI
+  headers, Linux-syscall-note and the original files. The video statistics
+  module is built from kernel/tools/video-busy. Qualcomm and Linux
+  Foundation notices for the adapted display and init configuration are
+  reproduced below. Other files retain their original headers.
+
+Workstation
+  Debian packages retain their own copyrights and licenses. See each
+  /usr/share/doc/<package>/copyright and /usr/share/common-licenses in the
+  Debian environment. Original Debian source packages, including Debian
+  patches, are in debian-sources.tar.zst. The published locks match source
+  and binary versions. The base archive is a prepared filesystem, not an
+  official Debian image.
+  KDE KWin, Qt Quick, Xwayland, FUSE, PulseAudio, Mesa, libva and btop are
+  subject to their respective upstream terms. See workstation/tools for
+  changes and build scripts and desktop-sources.tar.zst for additional
+  source. The bubblewrap files in workstation/chroot_src/bwrap retain the
+  notices of Alexander Larsson and other contributors and are licensed
+  under LGPL-2.0-or-later. The shared libraries can be replaced locally.
+  No restriction on modification or debugging granted by the applicable
+  licenses is added by these tools.
+
+Darling
+  Darling and its contributors. The main project uses GNU GPL version 3.
+  FEX, Cocotron, Apple's open source projects, LLVM, WebKit, Quesa and
+  other components carry their own notices. See darling-runtime.tar.zst,
+  darling/THIRD-PARTY-NOTICES.md, the original subproject licenses,
+  workstation/locks/runtime-repos.json and workstation/tools/darling-patches.
+  Nimbus Sans is copyright 2014 by (URW)++ Design & Development. The
+  derived font is distributed under AGPL-3.0 and the original special
+  exception for embedding. See the font sources and build script under
+  darling/src/fonts and usr/share/licenses/darling-helvetica-neue in
+  the Darling prefix. No commercial macOS installation or user applications
+  are supplied.
+  The PowerPC GCC runtime is from GCC 16.2.0, GPL-3.0-or-later with the
+  GCC Runtime Library Exception 3.1. See gcc-16.2.0.tar.xz and the
+  libstdcxx upstream GCC-RUNTIME-LICENSE.md. The runtime paths have been
+  adapted by Darling. Swift Crypto and other component notices are in
+  notices.tar.zst under upstream/ and also in the source distribution.
+
+Local-only inputs
+  Factory files are supplied and extracted by the builder. They remain
+  subject to the rights and terms of their respective owners. Neither the
+  repository license nor the assembly tools grant redistribution rights
+  to the factory archive, its contents, or assembled partition images.
+  Keep those files, private keys and device backups out of pull requests.
+
+Device notices
+--------------
+
+Adapted ueventd configuration
+
+Copyright (c) 2012-2015, 2017-2021, The Linux Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+* Neither the name of The Linux Foundation nor
+the names of its contributors may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NON-INFRINGEMENT ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+Changes from Qualcomm Innovation Center are provided under the following license:
+Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted (subject to the limitations in the
+disclaimer below) provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials provided
+with the distribution.
+
+* Neither the name of Qualcomm Innovation Center, Inc. nor the names of
+its contributors may be used to endorse or promote products derived
+from this software without specific prior written permission.
+
+NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
+GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
+HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Adapted init configuration
+
+Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
+Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause-Clear
+
+Display configuration
+
+Copyright (c) 2021, The Linux Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of The Linux Foundation nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
+ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Changes from Qualcomm Innovation Center are provided under the following license:
+Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause-Clear

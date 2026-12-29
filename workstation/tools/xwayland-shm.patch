@@ -1,0 +1,183 @@
+--- a/Xext/shmint.h
++++ b/Xext/shmint.h
+@@ -69,6 +69,7 @@
+     unsigned long size;
+ #ifdef SHM_FD_PASSING
+     Bool is_fd;
++    int display_fd;
+     struct busfault *busfault;
+     XID resource;
+ #endif
+@@ -86,6 +87,8 @@
+ extern _X_EXPORT void
+  ShmRegisterFbFuncs(ScreenPtr pScreen);
+
++int ShmGetDisplayFd(PixmapPtr pixmap);
++
+ extern _X_EXPORT RESTYPE ShmSegType;
+ extern _X_EXPORT int ShmCompletionCode;
+ extern _X_EXPORT int BadShmSegCode;
+--- a/Xext/shm.c
++++ b/Xext/shm.c
+@@ -114,6 +114,9 @@
+ int BadShmSegCode;
+ RESTYPE ShmSegType;
+ static ShmDescPtr Shmsegs;
++/* Allow at most a handful of tab-sized swapchains to retain descriptors.
++ * Further segments still work via the normal MIT-SHM copy path. */
++static unsigned display_fd_count;
+ static Bool sharedPixmaps;
+ static DevPrivateKeyRec shmScrPrivateKeyRec;
+
+@@ -243,6 +246,19 @@
+     if (!ShmRegisterPrivates())
+         return;
+     ShmInitScreenPriv(pScreen)->shmFuncs = funcs;
++}
++
++int
++ShmGetDisplayFd(PixmapPtr pixmap)
++{
++    if (dixPrivateKeyRegistered(shmPixmapPrivateKey)) {
++        ShmDescPtr desc = dixLookupPrivate(&pixmap->devPrivates, shmPixmapPrivateKey);
++        if (desc && desc->is_fd && desc->writable && desc->display_fd >= 0 &&
++            pixmap->devPrivate.ptr == desc->addr && pixmap->devKind > 0 &&
++            (size_t)pixmap->devKind * pixmap->drawable.height <= desc->size)
++            return desc->display_fd;
++    }
++    return -1;
+ }
+
+ static Bool
+@@ -438,6 +454,10 @@
+         return TRUE;
+ #if SHM_FD_PASSING
+     if (shmdesc->is_fd) {
++        if (shmdesc->display_fd >= 0) {
++            close(shmdesc->display_fd);
++            --display_fd_count;
++        }
+         if (shmdesc->busfault)
+             busfault_unregister(shmdesc->busfault);
+         munmap(shmdesc->addr, shmdesc->size);
+@@ -1177,8 +1197,8 @@
+                          MAP_SHARED,
+                          fd, 0);
+
+-    close(fd);
+     if (shmdesc->addr == ((char *) -1)) {
++        close(fd);
+         free(shmdesc);
+         return BadAccess;
+     }
+@@ -1190,11 +1210,35 @@
+
+     shmdesc->busfault = busfault_register_mmap(shmdesc->addr, shmdesc->size, ShmBusfaultNotify, shmdesc);
+     if (!shmdesc->busfault) {
++        close(fd);
+         munmap(shmdesc->addr, shmdesc->size);
+         free(shmdesc);
+         return BadAlloc;
+     }
+
++    shmdesc->display_fd = -1;
++    /* Only opt in sealed single-allocation pixmaps from the local WSI.
++     * Repeat fstat after checking the seals: the size may have changed
++     * between the client's initial attach and this point. */
++    if (shmdesc->writable && shmdesc->size <= 40u * 1024u * 1024u &&
++        display_fd_count < 16) {
++        char path[48], target[64];
++        const char name[] = "/memfd:mojito-x11 (deleted)";
++        const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
++        const int flags = fcntl(fd, F_GET_SEALS);
++        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++        if (flags >= 0 && (flags & required) == required &&
++            readlink(path, target, sizeof(target)) == (ssize_t)(sizeof(name) - 1) &&
++            !memcmp(target, name, sizeof(name) - 1) &&
++            !fstat(fd, &statb) && S_ISREG(statb.st_mode) &&
++            statb.st_size == (off_t)shmdesc->size &&
++            !fcntl(fd, F_SETFD, FD_CLOEXEC)) {
++            shmdesc->display_fd = fd;
++            ++display_fd_count;
++        }
++    }
++    if (shmdesc->display_fd < 0)
++        close(fd);
+     shmdesc->next = Shmsegs;
+     Shmsegs = shmdesc;
+
+@@ -1289,6 +1333,7 @@
+         return BadAlloc;
+     }
+     shmdesc->is_fd = TRUE;
++    shmdesc->display_fd = -1;
+     shmdesc->addr = mmap(NULL, stuff->size,
+                          stuff->readOnly ? PROT_READ : PROT_READ|PROT_WRITE,
+                          MAP_SHARED,
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -40,6 +40,7 @@
+
+ #include "fb.h"
+ #include "pixmapstr.h"
++#include "shmint.h"
+
+ #include "xwayland-pixmap.h"
+ #include "xwayland-screen.h"
+@@ -329,7 +330,9 @@
+         xwl_pixmap_del_buffer_release_cb(pixmap);
+         if (xwl_pixmap->buffer)
+             wl_buffer_destroy(xwl_pixmap->buffer);
+-        munmap(xwl_pixmap->data, xwl_pixmap->size);
++        /* Imported pixmaps borrow the mapping from ShmDesc. */
++        if (xwl_pixmap->data)
++            munmap(xwl_pixmap->data, xwl_pixmap->size);
+         free(xwl_pixmap);
+     }
+
+@@ -341,10 +344,42 @@
+ {
+     struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+
+-    if (!xwl_pixmap)
+-        return NULL;
+-
++    if (!xwl_pixmap) {
++        ScreenPtr screen = pixmap->drawable.pScreen;
++        struct xwl_screen *xs = xwl_screen_get(screen);
++        int fd;
++        size_t size;
++        struct wl_shm_pool *pool;
++
++        if ((pixmap->drawable.depth != 24 && pixmap->drawable.depth != 32) ||
++            pixmap->drawable.bitsPerPixel != 32 || !pixmap->drawable.width ||
++            !pixmap->drawable.height || pixmap->devKind != pixmap->drawable.width * 4 ||
++            (fd = ShmGetDisplayFd(pixmap)) < 0)
++            return NULL;
++
++        size = (size_t)pixmap->devKind * pixmap->drawable.height;
++        if (!xs->shm || size > 40u * 1024u * 1024u)
++            return NULL;
++
++        xwl_pixmap = calloc(1, sizeof(*xwl_pixmap));
++        if (!xwl_pixmap)
++            return NULL;
++        pool = wl_shm_create_pool(xs->shm, fd, size);
++        if (!pool)
++            goto fail;
++        xwl_pixmap->buffer = wl_shm_pool_create_buffer(
++            pool, 0, pixmap->drawable.width, pixmap->drawable.height,
++            pixmap->devKind, shm_format_for_depth(pixmap->drawable.depth));
++        wl_shm_pool_destroy(pool);
++        if (!xwl_pixmap->buffer)
++            goto fail;
++        wl_buffer_add_listener(xwl_pixmap->buffer, &xwl_shm_buffer_listener, pixmap);
++        xwl_pixmap_set_private(pixmap, xwl_pixmap);
++    }
+     return xwl_pixmap->buffer;
++fail:
++    free(xwl_pixmap);
++    return NULL;
+ }
+
+ Bool

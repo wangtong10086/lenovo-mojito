@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check a clean patched Darling tree or an assembled offline release on the host."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import mmap
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess as sp
+import tempfile
+
+SERIES = Path(__file__).resolve().parent / "darling-patches/SERIES"
+BASE = "01484cb7838f6fab88ba8626919d07864b0e505c"
+ROOT = Path("libexec/darling")
+# Upstream coretls 7f7067f4 carries an unmodified data table of bundle IDs
+# in lib/tls_metrics_bundles.inc. No selector is expected there either.
+METRICS = ROOT / "usr/lib/system/libsystem_coretls.dylib"
+REMOVED_ID = b"com.tencent.QQMusicMac"
+REMOVED_ACTIONS = (b"dockPlayMusic:", b"handlemoreButton", b"SVGKImageButton",
+                   b"_performMediaKeyToggle", b"_finishMenuMouseUp:", b"desktopToggle(")
+
+
+def require(ok, error):
+    if not ok:
+        raise ValueError(error)
+
+
+def check_kernel_imports(kernel):
+    # A locale-taking formatter in libkqueue deadlocked dispatch against
+    # setlocale -> fclose -> kqueue_closed_fd. Check every linked slice.
+    nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm")
+    require(nm, "llvm-nm is needed to check libsystem_kernel imports")
+    names = sp.check_output(
+        [nm, "--arch=all", "--undefined-only", "--just-symbol-name", kernel],
+        text=True,
+    ).splitlines()
+    forbidden = {"_snprintf", "_vsnprintf", "_sprintf", "_vsprintf",
+                 "_localeconv", "_localeconv_l"}
+    bad = {entry.split("$", 1)[0] for entry in names} & forbidden
+    require(not bad, f"locale-dependent libsystem_kernel imports: {sorted(bad)}")
+
+
+MACH = {b"\xce\xfa\xed\xfe": ("<", 28), b"\xcf\xfa\xed\xfe": ("<", 32),
+        b"\xfe\xed\xfa\xce": (">", 28), b"\xfe\xed\xfa\xcf": (">", 32)}
+
+
+def check_load_paths(data, name):
+    """Check all installed Mach-O slices. Debug strings do not affect dyld."""
+    if data[:4] in MACH:
+        ranges = [(0, len(data))]
+    elif data[:4] == b"\xca\xfe\xba\xbe" and 0 < int.from_bytes(data[4:8], "big") <= 16:
+        count = int.from_bytes(data[4:8], "big")
+        require(len(data) >= 8 + 20 * count, f"bad universal binary: {name}")
+        ranges = [struct.unpack_from(">II", data, 16 + 20 * i) for i in range(count)]
+    else:
+        return
+    for offset, length in ranges:
+        magic = data[offset:offset + 4]
+        require(magic in MACH and offset + length <= len(data), f"bad slice: {name}")
+        order, header = MACH[magic]
+        require(length >= header, f"incomplete header: {name}")
+        count, size = struct.unpack_from(order + "II", data, offset + 16)
+        pos = offset + header
+        end = pos + size
+        require(end <= offset + length and 8 * count <= size, f"bad load table: {name}")
+        for _ in range(count):
+            require(pos + 8 <= end, f"missing command: {name}")
+            cmd, width = struct.unpack_from(order + "II", data, pos)
+            require(8 <= width <= end - pos, f"bad command length: {name}")
+            # LC_RPATH and dylib install names, including weak loads and re-exports.
+            if (cmd & 0x7fffffff) in (0x1c, 0xc, 0xd, 0x18, 0x1f, 0x20, 0x23):
+                require(width >= 12, f"short path command: {name}")
+                start = struct.unpack_from(order + "I", data, pos + 8)[0]
+                require(12 <= start < width, f"bad path offset: {name}")
+                path, sep, _ = data[pos + start:pos + width].partition(b"\0")
+                require(sep and not any(p.startswith(b"/work/") for p in path.split(b":")),
+                        f"invalid or build-only loader path: {name}")
+            pos += width
+        require(pos == end, f"unparsed load table: {name}")
+
+
+def check_stage(root):
+    appkit = root / ROOT / "System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+    require(appkit.is_file() and not appkit.is_symlink(), "missing AppKit")
+    seen = size = 0
+    hits = []
+    for item in root.rglob("*"):
+        require(item.name.casefold() != "chess.app",
+                f"excluded sample bundle in staging tree: {item.relative_to(root)}")
+        info = item.lstat()
+        require(not (info.st_mode & 0o6000), f"unexpected privileged mode: {item}")
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            continue
+        key = item.relative_to(root)
+        if key == ROOT / "usr/lib/system/libsystem_kernel.dylib":
+            check_kernel_imports(item)
+        seen += 1
+        size += info.st_size
+        with item.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            check_load_paths(data, key)
+            if data[:4] == b"\x7fELF":
+                require(len(data) >= 20 and data[4:6] == b"\x02\x01" and
+                        data[18:20] == b"\xb7\x00", f"non-AArch64 ELF: {key}")
+            if ((key != METRICS and data.find(REMOVED_ID) >= 0) or
+                    any(data.find(marker) >= 0 for marker in REMOVED_ACTIONS)):
+                hits.append(str(key))
+    require(not hits, "obsolete application-specific hooks in " + ", ".join(hits[:8]))
+    ui = root / ROOT / "System/Library/Fonts/HelveticaNeue.ttc"
+    require(ui.is_file() and not ui.is_symlink(), "missing prefix UI font")
+    with ui.open("rb") as font:
+        require(font.read(4) == b"ttcf", "invalid UI font collection")
+    print(f"Checked {seen} nonempty files, {size} bytes across all installed architectures")
+
+
+def git(repo, *args):
+    return sp.check_output(["git", "-C", repo, *args])
+
+
+def inspect_repo(job):
+    path, rev = job
+    require((path / ".git").exists() and path.resolve() == path, f"missing repo {path}")
+    require(git(path, "rev-parse", "HEAD").decode().strip() == rev, f"wrong revision in {path}")
+    rows = git(path, "status", "--porcelain", "--no-renames", "--ignore-submodules=all",
+               "-uall", "-z").split(b"\0")
+    modified = {path / row[3:].decode() for row in rows if row}
+    nested = []
+    for row in git(path, "ls-tree", "-rz", "HEAD").split(b"\0"):
+        if row.startswith(b"160000 "):
+            meta, name = row.split(b"\t", 1)
+            nested.append((path / name.decode(), meta.split()[2].decode()))
+    return modified, nested
+
+
+def check_source(source):
+    pending, roots, changed = [(source, BASE)], set(), set()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while pending:
+            for path, _ in pending:
+                require(path.is_relative_to(source) and path not in roots, f"bad path {path}")
+                roots.add(path)
+            children = []
+            for modified, nested in pool.map(inspect_repo, pending):
+                changed.update(modified)
+                children.extend(nested)
+            pending = children
+
+    actions, tracked = [], set()
+    for row in SERIES.read_text().splitlines():
+        if not row or row.startswith("#"):
+            continue
+        name, sub, sig = row.split()
+        patch = SERIES.parent / name
+        require((source / sub) in roots and patch.name == name, f"bad target {row}")
+        require(hashlib.sha256(patch.read_bytes()).hexdigest() == sig, f"bad digest {name}")
+        actions.append((Path(sub), patch))
+        for line in patch.read_text().splitlines():
+            if line.startswith("diff --git "):
+                left, right = line.removeprefix("diff --git a/").split(" b/", 1)
+                require(left == right and not Path(left).is_absolute() and
+                        ".." not in Path(left).parts, f"invalid diff header {line}")
+                tracked.add(source / sub / left)
+    unexpected = changed - tracked
+    require(not unexpected, f"outside patch series: {sorted(unexpected)[:10]}")
+    # Reapply the entire series on pristine blobs. This also covers overlapping
+    # edits to the same file and the cross-repo darlingserver patch.
+    with tempfile.TemporaryDirectory(prefix="darling-source-", dir=source.parent) as tmp:
+        work = Path(tmp)
+        for file in sorted(tracked):
+            repo = next(p for p in file.parents if p in roots)
+            name = file.relative_to(repo)
+            row = git(repo, "ls-tree", "-z", "HEAD", "--", name)
+            dest = work / file.relative_to(source)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if row:
+                mode, kind, oid = row.split(b"\t", 1)[0].split()
+                require(kind == b"blob" and mode in {b"100644", b"100755"}, f"bad mode {file}")
+                dest.write_bytes(git(repo, "cat-file", "blob", oid))
+                dest.chmod(int(mode, 8) & 0o777)
+        for sub, patch in actions:
+            # Reconstruct the Git executable bits for newly added scripts even
+            # when a backup job has set umask 077. Only the child inside the
+            # private temporary tree uses the checkout mask.
+            sp.run(["git", "apply", "--whitespace=nowarn", patch], cwd=work / sub,
+                   check=True, umask=0o022)
+        for actual in sorted(tracked):
+            reference = work / actual.relative_to(source)
+            require(actual.is_file() and actual.resolve() == actual and
+                    (actual.stat().st_mode ^ reference.stat().st_mode) & 0o111 == 0 and
+                    reference.read_bytes() == actual.read_bytes(), f"source differs: {actual}")
+    print(f"Verified {len(roots)} revisions, {len(actions)} patches, {len(tracked)} paths")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group(required=True)
+    options.add_argument("--source", type=Path)
+    options.add_argument("--stage", type=Path)
+    args = parser.parse_args()
+    if args.source:
+        check_source(args.source.resolve(strict=True))
+    else:
+        check_stage(args.stage.resolve(strict=True))

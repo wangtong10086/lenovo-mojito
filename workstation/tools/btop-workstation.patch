@@ -1,0 +1,516 @@
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -34,0 +35 @@
++#include "kgsl_engines.hpp"
+@@ -108,0 +110,41 @@
++	// The tablet has one integrated GPU. KGSL supplies percentages, MHz and
++	// millidegrees directly. Never open a DRM device or poll process counters.
++	namespace Kgsl {
++		constexpr auto base = "/sys/class/kgsl/kgsl-3d0/";
++
++		bool sample(gpu_info& gpu, int busy = -1) {
++			// Keep the driver summary during warmup and on older kernels.
++			if (busy < 0 && (!(ifstream(string(base) + "gpu_busy_percentage") >> busy)
++			    || busy < 0 || busy > 100)) return false;
++			gpu.gpu_percent.at("gpu-totals").push_back(busy);
++			unsigned mhz;
++			gpu.supported_functions.gpu_clock =
++				bool(ifstream(string(base) + "clock_mhz") >> mhz) and mhz <= 10000;
++			if (gpu.supported_functions.gpu_clock) gpu.gpu_clock_speed = mhz;
++			int mc;
++			gpu.supported_functions.temp_info =
++				bool(ifstream(string(base) + "temp") >> mc) and mc >= -40000 and mc <= 150000;
++			if (gpu.supported_functions.temp_info) gpu.temp.push_back(mc / 1000);
++			// The GPU panel can be hidden for the lifetime of the process.
++			auto& history = gpu.gpu_percent.at("gpu-totals");
++			while (history.size() > 4096) history.pop_front();
++			while (gpu.temp.size() > 18) gpu.temp.pop_front();
++			return true;
++		}
++
++		void init() {
++			string model;
++			gpu_info gpu{};
++			gpu.supported_functions.mem_utilization = gpu.supported_functions.mem_clock = false;
++			gpu.supported_functions.mem_used = gpu.supported_functions.mem_total = false;
++			gpu.supported_functions.pwr_usage = gpu.supported_functions.pwr_state = false;
++			gpu.supported_functions.pcie_txrx = false;
++			if (not sample(gpu)) return;
++			if (not (ifstream(string(base) + "gpu_model") >> model)) model = "Adreno";
++			gpu.adreno830 = (model == "Adreno830v2" || model == "Adreno830");
++			gpu_names.push_back(model);
++			gpus.push_back(std::move(gpu));
++			shared_gpu_percent.at("gpu-average").push_back(gpus.front().gpu_percent.at("gpu-totals").back());
++		}
++	}
++
+@@ -274,2 +316 @@
+-		Gpu::Nvml::init();
+-		Gpu::Rsmi::init();
++		Gpu::Kgsl::init();
+@@ -277,4 +318,2 @@
+-			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
+-				Cpu::available_fields.push_back(key);
+-			for (auto const& [key, _] : Gpu::shared_gpu_percent)
+-				Cpu::available_fields.push_back(key);
++			Cpu::available_fields.push_back("gpu-totals");
++			Cpu::available_fields.push_back("gpu-average");
+@@ -1576,2 +1615,30 @@
+-		Nvml::collect<0>(gpus.data()); // raw pointer to vector data, size == Nvml::device_count
+-		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
++		if (gpus.empty()) return gpus;
++		static Adreno830::Monitor monitor;
++		static Adreno830::VideoStats last_video;
++		auto& card = gpus.front();
++		const bool show = card.adreno830 && Gpu::shown;
++		if (!show) {
++			monitor.stop();
++			last_video = {};
++		}
++		const auto values = show ? monitor.sample() : Adreno830::Sample{};
++		if (!Kgsl::sample(card, values.total)) return gpus;
++		if (show) {
++			auto append = [](auto& series, int value) {
++				series.push_back(value);
++				if (series.size() > 512) series.pop_front();
++			};
++			std::ifstream video("/sys/kernel/mojito_video_busy");
++			const auto current = Adreno830::VideoStats::read(video);
++			const auto rates = current.since(last_video);
++			last_video = current;
++			append(card.summary[0], values.graphics());
++			append(card.summary[1], rates[0]);
++			append(card.summary[2], rates[1]);
++			for (size_t i = 0; i < values.engines.size(); ++i) {
++				append(card.engines[i], values.engines[i].elapsed);
++				append(card.active_engines[i], values.engines[i].active);
++			}
++		}
++		auto& avg_history = shared_gpu_percent.at("gpu-average");
++		while (avg_history.size() >= 4096) avg_history.pop_front();
+@@ -1834 +1901,5 @@
+-						if ((not use_fstab and not only_physical)
++						// The guest is mounted by Android init, not /etc/fstab.
++						// Respect the user's explicit filter above. Both filesystems
++						// must be real mounts, not just directories under the chroot.
++						if ((mountpoint == "/" or mountpoint == "/sdcard")
++						or (not use_fstab and not only_physical)
+@@ -1948 +2018,0 @@
+-					mem.disks_order.push_back("swap");
+@@ -1962,0 +2033,2 @@
++				if (swap_disk and has_swap) mem.disks_order.push_back("swap");
++
+@@ -2271,2 +2343,6 @@
+-				if (net.at(iface).ipv4.empty() and net.at(iface).ipv6.empty())
+-					net.at(iface).ipv4 = readfile("/sys/class/net/" + iface + "/address");
++				std::error_code net_ec;
++				if (net.at(iface).ipv4.empty() and net.at(iface).ipv6.empty()) {
++					const fs::path addr_file = "/sys/class/net/" + iface + "/address";
++					if (fs::exists(addr_file, net_ec) and not net_ec)
++						net.at(iface).ipv4 = readfile(addr_file);
++				}
+@@ -2280,3 +2356,21 @@
+-					try { val = (uint64_t)stoull(readfile(sys_file, "0")); }
+-					catch (const std::invalid_argument&) {}
+-					catch (const std::out_of_range&) {}
++					net_ec.clear();
++					if (fs::exists(sys_file, net_ec) and not net_ec) {
++						try { val = (uint64_t)stoull(readfile(sys_file, "0")); }
++						catch (const std::invalid_argument&) {}
++						catch (const std::out_of_range&) {}
++					} else {
++						// Fall back to /proc/net/dev if sysfs statistics are inaccessible.
++						std::ifstream proc_dev(Shared::procPath / "net/dev");
++						string line;
++						while (std::getline(proc_dev, line)) {
++							auto colon = line.find(':');
++							if (colon == string::npos) continue;
++							auto name = trim(line.substr(0, colon));
++							if (name != iface) continue;
++							std::istringstream iss(line.substr(colon + 1));
++							uint64_t rx_b = 0, tx_b = 0, skip = 0;
++							if (iss >> rx_b >> skip >> skip >> skip >> skip >> skip >> skip >> skip >> tx_b)
++								val = (dir == "download") ? rx_b : tx_b;
++							break;
++						}
++					}
+@@ -2594,2 +2688,11 @@
+-			//? Iterate over all pids in /proc
+-			for (const auto& d: fs::directory_iterator(Shared::procPath)) {
++			// Keep aggregate statistics but never enumerate Android proc entries.
++			std::vector<fs::directory_entry> desktop;
++			for (const auto group : {"mojito_linux_gui", "mojito_linux_work", "mojito_linux_sys"}) {
++				std::ifstream members(fs::path("/sys/fs/cgroup") / group / "cgroup.procs");
++				for (unsigned int id; members >> id;) {
++					std::error_code ec;
++					fs::directory_entry entry(Shared::procPath / std::to_string(id), ec);
++					if (!ec) desktop.push_back(entry);
++				}
++			}
++			for (const auto& d : desktop) {
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -416 +416,2 @@
+-					const int clamp_min = (no_zero and horizon == height - 1 and not (mult and i == data_offset and ai == 0)) ? 1 : 0;
++					// Negative samples mark unavailable KGSL counters, not idle cycles.
++					const int clamp_min = (no_zero and value >= 0 and horizon == height - 1 and not (mult and i == data_offset and ai == 0)) ? 1 : 0;
+@@ -901,0 +903,2 @@
++					} else if (gpus[i].supported_functions.gpu_clock) {
++						out += Theme::c("main_fg") + rjust(to_string(gpus[i].gpu_clock_speed) + " MHz", 17);
+@@ -938,0 +942 @@
++	vector<array<array<Draw::Graph, 2>, 6>> engine_graphs;
+@@ -941,0 +946,95 @@
++	// The three engine charts have room for separate labels even at 41x11.
++	// The detailed view switches to inline histories in narrow terminals.
++	static string draw_adreno(const gpu_info& gpu, size_t index, bool same) {
++		const int x = x_vec[index], y = y_vec[index];
++		const bool active = Config::getB("gpu_active_cycles");
++		const bool detailed = active || Config::getB("gpu_detailed");
++		const bool grid = !detailed || width >= 98;
++		const int left = std::max(17, (width - 3) * (detailed && grid ? 34 : 42) / 100);
++		const int split = x + left + 1, right = width - left - 3;
++		const int count = detailed ? 6 : 3;
++		const int cols = detailed && grid ? 2 : 1, rows = count / cols;
++		const int inner = height - 2;
++		const bool compact = left < 32;
++		const int plot = inner - (compact ? 3 : 2);
++		// Use the native renderer for the total and every module. Graph resolves
++		// "default" via graph_symbol, including a terminal-wide TTY override.
++		const auto& symbol = Config::getS("graph_symbol_gpu");
++		const bool mirror = Config::getB("gpu_mirror_graph");
++		const bool invert = Config::getB("cpu_invert_lower");
++		const auto& total = gpu.gpu_percent.at("gpu-totals");
++		const auto& fg = Theme::c("main_fg");
++		const auto& line = Theme::c("div_line");
++		const auto& title = Theme::c("title");
++		const bool fresh = redraw[index];
++		string out;
++		auto history = [&](Draw::Graph& up, Draw::Graph& down, const deque<long long>& data,
++						   int top, int start, int columns, int lines) {
++			const int upper = mirror ? (lines + 1) / 2 : lines;
++			if (fresh) {
++				up = Draw::Graph{columns, upper, "cpu", data, symbol, false, true};
++				if (lines > upper)
++					down = Draw::Graph{columns, lines - upper, "cpu", data, symbol, invert, true};
++			}
++			auto half = [&](Draw::Graph& graph, int row, int count) {
++				out += Mv::to(row, start);
++				// One-line Graph skips blank cells using cursor movement.
++				// Clear them first so missing counter samples stay blank.
++				if (count == 1) out += string(columns, ' ') + Mv::l(columns);
++				out += graph(data, same or fresh);
++			};
++			half(up, top, upper);
++			if (lines > upper) half(down, top + upper, lines - upper);
++		};
++		if (fresh) {
++			out = box[index] + line;
++			out += Mv::to(y, split) + Symbols::div_up;
++			out += Mv::to(y + height - 1, split) + Symbols::div_down;
++			out += Mv::to(y, split + 2) + Symbols::title_left + title
++				+ (active ? "active cycles" : detailed ? "utilization" : "engines") + line + Symbols::title_right;
++			for (int j = 1; j <= inner; ++j)
++				out += Mv::to(y + j, split) + Symbols::v_line;
++			gpu_meter_vec[index] = Draw::Meter{left - 11, "cpu"};
++		}
++		const auto id = shown_panels[index];
++		auto model = Config::getS("custom_gpu_name"s + char('0' + id));
++		if (model.empty()) model = gpu_names[id];
++		string stats;
++		if (gpu.supported_functions.gpu_clock) stats = to_string(gpu.gpu_clock_speed) + " MHz";
++		if (gpu.supported_functions.temp_info and Config::getB("check_temp")) {
++			const auto [t, unit] = celsius_to(gpu.temp.back(), Config::getS("temp_scale"));
++			stats += (stats.empty() ? "" : "  "s) + to_string(t) + unit;
++		}
++		const int avail = left - 2;
++		stats = uresize(stats, avail);
++		const int name_width = compact ? avail : avail - int(ulen(stats)) - 1;
++		out += Mv::to(y + 1, x + 2) + title + Fx::b + ljust(uresize(model, name_width, true), name_width, true, true) + Fx::ub + fg;
++		if (compact) out += Mv::to(y + 2, x + 2) + ljust(stats, avail, true);
++		else out += ' ' + stats;
++		const int top = y + (compact ? 3 : 2);
++		history(graph_upper_vec[index], graph_lower_vec[index], total, top, x + 2, left - 2, plot);
++		out += Mv::to(y + inner, x + 2) + fg + Fx::b + "GPU " + Fx::ub
++			+ gpu_meter_vec[index](total.back()) + fg + rjust(to_string(total.back()), 4) + '%';
++
++		static constexpr const char* labels[] = {"Command", "Shader", "Texture", "Raster", "Render", "Cache"};
++		static constexpr const char* summary_labels[] = {"3D", "Video Decode", "Video Encode"};
++		const int cell = inner / rows;
++		const int lines = cell - int(grid) - int(cell >= (grid ? 4 : 3));
++		for (int i = 0; i < count; ++i) {
++			const auto& h = !detailed ? gpu.summary[i] : active ? gpu.active_engines[i] : gpu.engines[i];
++			auto& graphs = engine_graphs[index][i];
++			const int col = i % cols, row = i / cols;
++			const int start = split + 2 + col * right / cols;
++			const int span = (col + 1) * right / cols - col * right / cols - 2;
++			const int row_top = y + 1 + inner * row / rows;
++			const int label_y = grid ? row_top : row_top + (lines - 1) / 2;
++			const string value = h.empty() || h.back() < 0 ? "   --" : rjust(to_string(h.back()), 4) + '%';
++			out += Mv::to(label_y, start) + title + Fx::b + (detailed ? labels[i] : summary_labels[i]) + Fx::ub;
++			out += Mv::to(label_y, start + span - 5) + fg + value;
++			history(graphs[0], graphs[1], h, row_top + int(grid),
++					grid ? start : start + 8, grid ? span : span - 13, lines);
++		}
++		redraw[index] = false;
++		return out + Fx::reset;
++	}
++
+@@ -958,0 +1058 @@
++		if (gpu.adreno830) return draw_adreno(gpu, index, data_same);
+@@ -1022 +1122 @@
+-				+ Symbols::title_left + Fx::b + Theme::c("title") + clock_speed_string + " Mhz" + Fx::ub + Theme::c("div_line") + Symbols::title_right;
++				+ Symbols::title_left + Fx::b + Theme::c("title") + clock_speed_string + " MHz" + Fx::ub + Theme::c("div_line") + Symbols::title_right;
+@@ -2091,0 +2192 @@
++			engine_graphs.resize(shown);
+@@ -2101 +2202 @@
+-					else height = Cpu::height;
++					else height = max(min_height, Cpu::height);
+@@ -2111,0 +2213 @@
++				if (gpus.at(shown_panels[i]).adreno830) continue;
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -144,0 +145,3 @@
++		bool adreno830 = false;
++		deque<long long> engines[6], active_engines[6];
++		deque<long long> summary[3];
+@@ -178,0 +182,2 @@
++
++	extern vector<gpu_info> gpus;
+--- a/src/btop_config.cpp
++++ b/src/btop_config.cpp
+@@ -211,0 +212,2 @@
++		{"gpu_detailed",		"#* Show six Adreno modules in place of 3D, video decode and video encode."},
++		{"gpu_active_cycles",	"#* Force the detailed view and show activity per active GPU cycle."},
+@@ -309,0 +312,2 @@
++		{"gpu_detailed", false},
++		{"gpu_active_cycles", false},
+--- a/src/btop_menu.cpp
++++ b/src/btop_menu.cpp
+@@ -529,0 +530,12 @@
++			{"gpu_detailed",
++				"Choose the GPU panel view.",
++				"",
++				"False shows 3D and video queues.",
++				"True shows six Adreno modules.",
++				"3D estimates raster and render load."},
++			{"gpu_active_cycles",
++				"Force active-cycle module details.",
++				"",
++				"False uses the selected GPU view.",
++				"True overrides GPU Detailed.",
++				"The GPU total always includes idle time."},
+--- a/src/linux/kgsl_engines.hpp
++++ b/src/linux/kgsl_engines.hpp
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstring>
++#include <chrono>
++#include <cstdint>
++#include <fcntl.h>
++#include <fstream>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace Adreno830 {
++// KGSL UAPI, LP64. Countable numbers are specific to Gen8. Each
++// PERF_*_BUSY_CYCLES is summed over the corresponding hardware instances.
++struct Selection { uint32_t group, event, lo, hi, pad; };
++struct Release { uint32_t group, event, pad[2]; };
++struct Reading { uint32_t group, event; uint64_t value; };
++struct Batch { Reading* data; uint32_t size, pad[2]; };
++static_assert(sizeof(Batch) == 24 && sizeof(Reading) == 16 && sizeof(Selection) == 20);
++struct Block { uint32_t group, event, units; };
++constexpr Block blocks[] = {
++    {0, 1, 1}, // PERF_CP_ALWAYS_COUNT
++    {0, 3, 1}, {10, 1, 12}, {9, 1, 12}, {7, 1, 3}, {11, 1, 6}, {8, 1, 3}
++};
++constexpr size_t count = std::size(blocks);
++
++using Clock = std::chrono::steady_clock;
++
++// Gen8 KGSL accumulates busy microseconds separately at each power level.
++// Subtract before summing so that a reset of any bucket invalidates the window.
++struct ClockStats {
++    std::array<uint64_t, 32> busy{};
++    size_t levels = 0;
++    Clock::time_point at{};
++
++    static ClockStats read(std::istream& input) {
++        ClockStats result;
++        while (input >> std::ws && !input.eof()) {
++            if (result.levels == result.busy.size() || input.peek() == '-' ||
++                !(input >> result.busy[result.levels])) return {};
++            ++result.levels;
++        }
++        if (!input.eof() || input.bad()) return {};
++        result.at = Clock::now();
++        return result;
++    }
++
++    double duty_since(const ClockStats& prev) const {
++        const double us = std::chrono::duration<double, std::micro>(at - prev.at).count();
++        if (!levels || levels != prev.levels || us <= 0) return -1;
++        double total = 0;
++        for (size_t i = 0; i < levels; ++i) {
++            if (busy[i] < prev.busy[i]) return -1;
++            total += busy[i] - prev.busy[i];
++        }
++        // Sysfs and the host timestamp are not atomic. Tolerate small read skew.
++        return total > us * 1.02 ? -1 : std::min(1.0, total / us);
++    }
++};
++
++inline int percent(double fraction) {
++    return fraction < 0 ? -1 : int(100 * fraction + 0.5);
++}
++
++struct Usage {
++    int active = -1, elapsed = -1;
++};
++
++inline Usage usage(uint64_t cycles, uint64_t ticks, unsigned units, double duty) {
++    if (!ticks && cycles) return {};
++    const double ratio = ticks ? double(cycles) / ticks / units : 0;
++    if (ratio > 1.02) return {};
++    // CP and the blocks count cycles, not time. Estimate their share of
++    // measured busy time over the same interval. Round only the final result.
++    const double active = std::min(1.0, ratio);
++    return {percent(active), duty < 0 ? -1 : percent(active * duty)};
++}
++
++struct Sample {
++    int total = -1;
++    std::array<Usage, count - 1> engines{};
++
++    // Raster and the render backend overlap. Use the busier stage as a
++    // graphics proxy, never a sum or a copy of the device-wide GPU load.
++    int graphics() const {
++        return std::max(engines[3].elapsed, engines[4].elapsed);
++    }
++};
++
++// Iris is independent of KGSL. One read samples the monotonic timestamp
++// and both cumulative queue-occupancy times, all in nanoseconds.
++struct VideoStats {
++    int64_t at = 0, decode = 0, encode = 0;
++
++    static VideoStats read(std::istream& input) {
++        VideoStats current;
++        if (!(input >> current.at >> current.decode >> current.encode) ||
++            current.at <= 0 || current.decode < 0 || current.encode < 0 ||
++            current.decode > current.at || current.encode > current.at) return {};
++        input >> std::ws;
++        return input.eof() && !input.bad() ? current : VideoStats{};
++    }
++
++    std::array<int, 2> since(const VideoStats& before) const {
++        if (before.at <= 0 || at <= before.at) return {-1, -1};
++        const auto interval = at - before.at;
++        auto load = [interval](int64_t busy) {
++            return busy < 0 || busy > interval ? -1 : percent(double(busy) / interval);
++        };
++        return {load(decode - before.decode), load(encode - before.encode)};
++    }
++};
++
++class Monitor {
++    ClockStats previous{};
++    int gpu = -1, lease = -1;
++    Clock::time_point retry{};
++    bool acquired[count]{}, primed = false;
++    Reading reads[count]{};
++    uint64_t last[count]{};
++    unsigned size = 0;
++    bool start() {
++        // The system service owns the switch. No sysfs writes from btop.
++        sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        std::strcpy(addr.sun_path, "/run/mojito-hwc/gpu-monitor.sock");
++        lease = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++        if (lease >= 0 && connect(lease, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
++            close(lease);
++            lease = -1;
++        }
++        gpu = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
++        if (gpu < 0) return false;
++        for (size_t i = 0; i < count; ++i) {
++            auto b = blocks[i];
++            Selection req{b.group, b.event, 0, 0, 0};
++            if (ioctl(gpu, _IOWR(0x09, 0x38, Selection), &req) == 0) {
++                acquired[i] = true;
++                reads[size++] = {b.group, b.event, 0};
++            } else if (i == 0) return false;
++        }
++        return size > 1;
++    }
++public:
++    Monitor() = default;
++    Monitor(const Monitor&) = delete;
++    Monitor& operator=(const Monitor&) = delete;
++    ~Monitor() { stop(); }
++    void stop() {
++        for (size_t i = 0; i < count; ++i) {
++            if (!acquired[i]) continue;
++            Release req{blocks[i].group, blocks[i].event, {}};
++            ioctl(gpu, _IOW(0x09, 0x39, Release), &req);
++            acquired[i] = false;
++        }
++        if (gpu >= 0) close(gpu);
++        if (lease >= 0) close(lease);
++        gpu = lease = -1;
++        size = 0;
++        primed = false;
++        previous = {};
++    }
++
++    Sample sample() {
++        Sample values;
++        std::ifstream stats("/sys/class/kgsl/kgsl-3d0/gpu_clock_stats");
++        const auto current = ClockStats::read(stats);
++        const auto duty = current.duty_since(previous);
++        previous = current;
++        values.total = percent(duty);
++        auto now = Clock::now();
++        if (now < retry) return values;
++        if (gpu < 0 && !start()) {
++            stop();
++            retry = now + std::chrono::seconds(10);
++            return values;
++        }
++        if (lease >= 0) {
++            // Heartbeats only while the panel collects data. Never block the UI.
++            char reply[32];
++            if (send(lease, "G", 1, MSG_NOSIGNAL) != 1 ||
++                recv(lease, reply, sizeof(reply), MSG_DONTWAIT) == 0) {
++                stop();
++                return values;
++            }
++        }
++        Batch data{reads, size, {}};
++        if (ioctl(gpu, _IOWR(0x09, 0x3b, Batch), &data) != 0) {
++            // The initial request can race enabling the gate.
++            if (lease >= 0 && !primed && errno == EPERM) return values;
++            stop();
++            retry = now + std::chrono::seconds(5);
++            return values;
++        }
++        const bool valid = primed && reads[0].value >= last[0];
++        const auto ticks = reads[0].value - last[0];
++        for (size_t i = 0, j = 0; i < count; ++i) {
++            if (!acquired[i]) continue;
++            const auto value = reads[j++].value;
++            if (i && valid && value >= last[i])
++                values.engines[i - 1] = usage(value - last[i], ticks, blocks[i].units, duty);
++            last[i] = value;
++        }
++        primed = true;
++        return values;
++    }
++};
++} // namespace Adreno830

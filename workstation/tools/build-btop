@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the Debian process monitor with KGSL and the workstation process list.
+set -euo pipefail
+# Run from an Android checkout with a disposable Debian builder.
+source "$(cd "$(dirname "$0")" && pwd -P)/desktop-container/environment"
+out=${BTOP_OUTPUT:-vendor/mojito/workstation/prebuilt/btop}
+archive=out/devloop/btop/btop_1.3.2.orig.tar.gz
+mkdir -p "$(dirname "$archive")"
+if [[ ! -e $archive ]]; then
+    curl -fsSL "https://deb.debian.org/debian/pool/main/b/btop/${archive##*/}" -o "$archive"
+fi
+echo "331d18488b1dc7f06cfa12cff909230816a24c57790ba3e8224b117e3f0ae03e  $archive" | sha256sum -c -
+dir=$(guest 'mkdir -p /opt/mojito-build; mktemp -d /opt/mojito-build/btop.XXXXXX')
+[[ $dir =~ ^/opt/mojito-build/btop\.[a-zA-Z0-9]{6}$ ]]
+trap 'guest "rm -rf -- $dir"' EXIT
+guest "tar -xz --strip-components=1 -C $dir" < "$archive"
+guest "cd $dir; patch --fuzz=0 -p1" < vendor/mojito/workstation/tools/btop-workstation.patch
+guest "cd $dir; nice -n 15 make -j2 GPU_SUPPORT=true STRIP=true; bin/btop --version"
+guest_file "$dir/bin/btop" > "$out"
+chmod 755 "$out"
+tar -xOf "$archive" --wildcards '*/LICENSE' > "$w/prebuilt/btop.LICENSE"

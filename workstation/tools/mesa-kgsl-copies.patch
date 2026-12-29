@@ -1,0 +1,180 @@
+turnip: preserve compressed descriptors and packed float copies
+
+Updating a texture's UBWC address also cleared the A8xx flag pitch and
+MUTABLEEN, and included SRGB in the address. Use generated field masks
+for all 49 address bits. This fixes region copies before MSAA resolve.
+
+Copy B10G11R11 as raw bits where compatible, including internal compressed
+images on devices supporting mutable UBWC. Do not change external layouts.
+Check the destination's own mutable flag in the format selection paths.
+
+Regression suite: tools/run-gpu-check vk-cts --group copy-and-blit
+
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1976,8 +1976,9 @@
+  * everything.
+  */
+ static enum pipe_format
+-copy_format(VkFormat vk_format, VkImageAspectFlags aspect_mask)
++copy_format(const struct tu_image *image, VkImageAspectFlags aspect_mask)
+ {
++   const VkFormat vk_format = image->vk.format;
+    if (vk_format_is_compressed(vk_format)) {
+       switch (vk_format_get_blocksize(vk_format)) {
+       case 1: return PIPE_FORMAT_R8_UINT;
+@@ -1999,7 +2000,13 @@
+     */
+    format = util_format_snorm_to_unorm(format);
+
+-   if (vk_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
++   /* Copies reinterpret bits. A floating-point transfer can change the bits of
++    * packed unsigned floats (e.g. NaN payloads). Use an integer view when
++    * the image layout supports one.
++    */
++   if (vk_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
++       (vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
++        (!image->layout[0].ubwc || image->layout[0].is_mutable)))
+       return PIPE_FORMAT_R32_UINT;
+
+    /* For VK_FORMAT_D32_SFLOAT_S8_UINT and YCbCr formats use our existing helpers */
+@@ -2614,9 +2621,9 @@
+                           vk_image_subresource_layer_count(&dst_image->vk,
+                                                            &info->imageSubresource));
+    enum pipe_format src_format =
+-      copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
++      copy_format(dst_image, info->imageSubresource.aspectMask);
+    enum pipe_format dst_format =
+-      copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
++      copy_format(dst_image, info->imageSubresource.aspectMask);
+    const struct blit_ops *ops = &r2d_ops<CHIP>;
+
+    /* special case for buffer to stencil */
+@@ -2835,9 +2842,9 @@
+                           vk_image_subresource_layer_count(&src_image->vk,
+                                                            &info->imageSubresource));
+    enum pipe_format dst_format =
+-      copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
++      copy_format(src_image, info->imageSubresource.aspectMask);
+    enum pipe_format src_format =
+-      copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
++      copy_format(src_image, info->imageSubresource.aspectMask);
+    const struct blit_ops *ops = &r2d_ops<CHIP>;
+
+    if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+@@ -3092,8 +3099,8 @@
+    copy_compressed(src_image->vk.format, &src_offset, &extent, NULL, NULL);
+    copy_compressed(dst_image->vk.format, &dst_offset, NULL, NULL, NULL);
+
+-   enum pipe_format dst_format = copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
+-   enum pipe_format src_format = copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
++   enum pipe_format dst_format = copy_format(dst_image, info->dstSubresource.aspectMask);
++   enum pipe_format src_format = copy_format(src_image, info->srcSubresource.aspectMask);
+
+    /* note: could use "R8_UNORM" when no UBWC */
+    unsigned blit_param = 0;
+@@ -3138,14 +3145,14 @@
+    } else if (is_swapped_format<CHIP>(src_format,
+                                       src_image->layout[0].is_mutable) ||
+               is_swapped_format<CHIP>(dst_format,
+-                                      src_image->layout[0].is_mutable)) {
++                                      dst_image->layout[0].is_mutable)) {
+       /* If either format has a non-identity swap, then we can't copy
+        * to/from it.
+        */
+       use_staging_blit = true;
+    } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
+       src_format = dst_format;
+-   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
++   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
+       dst_format = src_format;
+    } else {
+       /* Both formats use UBWC and so neither can be reinterpreted.
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -835,6 +835,18 @@
+       image->ubwc_enabled = false;
+    }
+
++   /* Allow copy_format() to use a bit-exact R32_UINT view on compressed
++    * 11:11:10 images. Keep external image layouts unchanged.
++    */
++   if (image->vk.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
++       (image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                           VK_IMAGE_USAGE_TRANSFER_DST_BIT)) &&
++       image->ubwc_enabled && !image->force_linear_tile &&
++       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++       !image->vk.external_handle_types &&
++       device->physical_device->info->props.ubwc_all_formats_compatible)
++      image->is_mutable = true;
++
+    return VK_SUCCESS;
+ }
+
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -452,7 +452,9 @@
+ {
+    const int idx = (CHIP >= A8XX) ? 0 : 4;
+    uint64_t addr = desc[idx];
+-   addr |= (uint64_t)(desc[idx+1] & 0xffff) << 32;
++   const uint32_t mask = CHIP >= A8XX ? A8XX_TEX_MEMOBJ_1_BASE_HI__MASK
++                                      : A6XX_TEX_MEMOBJ_5_BASE_HI__MASK;
++   addr |= (uint64_t)(desc[idx + 1] & mask) << 32;
+    return addr;
+ }
+
+@@ -462,7 +464,10 @@
+ {
+    const int idx = (CHIP >= A8XX) ? 0 : 4;
+    desc[idx] = addr;
+-   desc[idx+1] = (desc[idx+1] & ~0xffff) | addr >> 32;
++   if (CHIP >= A8XX)
++      desc[1] = pkt_field_set(A8XX_TEX_MEMOBJ_1_BASE_HI, desc[1], addr >> 32);
++   else
++      desc[5] = pkt_field_set(A6XX_TEX_MEMOBJ_5_BASE_HI, desc[5], addr >> 32);
+ }
+
+ template <chip CHIP>
+@@ -470,12 +475,12 @@
+ tu_desc_get_ubwc(uint32_t *desc)
+ {
+    if ((CHIP >= A8XX) && (desc[4] & A8XX_TEX_MEMOBJ_4_FLAG)) {
+-      uint64_t addr = desc[4] & ~0x1f;
+-      addr |= (uint64_t)(desc[5] & 0xffff) << 32;
++      uint64_t addr = desc[4] & A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK;
++      addr |= (uint64_t)pkt_field_get(A8XX_TEX_MEMOBJ_5_FLAG_HI, desc[5]) << 32;
+       return addr;
+    } else if ((CHIP <= A7XX) && (desc[3] & A6XX_TEX_MEMOBJ_3_FLAG)) {
+       uint64_t addr = desc[7];
+-      addr |= (uint64_t)(desc[8] & 0xffff) << 32;
++      addr |= (uint64_t)pkt_field_get(A6XX_TEX_MEMOBJ_8_FLAG_HI, desc[8]) << 32;
+       return addr;
+    } else {
+       return 0;
+@@ -487,10 +492,13 @@
+ tu_desc_set_ubwc(uint32_t *desc, uint64_t addr)
+ {
+    if (CHIP >= A8XX) {
+-      assert(!(addr & 0x1f));
++      assert(!((uint32_t)addr & ~A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK));
+       if (addr) {
+-         desc[4] = (desc[4] & 0x1f) | addr;
+-         desc[5] = (desc[5] & 0xffff) | addr >> 32;
++         /* The flag plane shares its address words with SRGB, the flag
++          * buffer pitch and MUTABLEEN. Preserve them across layer changes.
++          */
++         desc[4] = pkt_field_set(A8XX_TEX_MEMOBJ_4_FLAG_LO, desc[4], addr);
++         desc[5] = pkt_field_set(A8XX_TEX_MEMOBJ_5_FLAG_HI, desc[5], addr >> 32);
+          desc[4] |= A8XX_TEX_MEMOBJ_4_FLAG;
+       } else {
+          desc[4] &= ~A8XX_TEX_MEMOBJ_4_FLAG;
+@@ -498,7 +506,7 @@
+    } else {
+       if (addr) {
+          desc[7] = addr;
+-         desc[8] = (desc[8] & 0xffff) | addr >> 32;
++         desc[8] = pkt_field_set(A6XX_TEX_MEMOBJ_8_FLAG_HI, desc[8], addr >> 32);
+          desc[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+       } else {
+          desc[3] &= ~A6XX_TEX_MEMOBJ_3_FLAG;

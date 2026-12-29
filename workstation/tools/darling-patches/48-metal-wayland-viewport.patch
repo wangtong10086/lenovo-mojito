@@ -1,0 +1,115 @@
+diff --git a/AppKit/Wayland.backend/WaylandSubWindow.m b/AppKit/Wayland.backend/WaylandSubWindow.m
+index e2ae923..c318a99 100644
+--- a/AppKit/Wayland.backend/WaylandSubWindow.m
++++ b/AppKit/Wayland.backend/WaylandSubWindow.m
+@@ -538,6 +538,23 @@ static CGColorSpaceRef ExtendedSpaceForEDR(CGColorSpaceRef space, BOOL wantsEDR)
+     return CGSizeMake(width, height);
+ }
+ 
++- (BOOL) canScaleMetalSurfaceForLayer: (CAMetalLayer *) layer
++                         drawableSize: (CGSize) size
++                                frame: (CGRect) frame {
++    // placeMetalSurface already sets the viewport destination in points.
++    // The Vulkan WSI supplies the full buffer as the source. Be conservative
++    // about transforms, cropping, and non-proportional stretches.
++    if (!_parent || _clipped || !validFrame(frame) || !validFrame((CGRect){CGPointZero, size}) ||
++        floor(size.width) != size.width || floor(size.height) != size.height ||
++        size.width * ceil(frame.size.height) != size.height * ceil(frame.size.width))
++        return NO;
++    CGRect inParent = CGRectOffset(frame, _frame.origin.x, _frame.origin.y);
++    if (!CGRectIsInfinite(_clipRect) && !CGRectContainsRect(_clipRect, inParent))
++        return NO;
++    WaylandMetalSurface *metal = [_metalSurfaces objectForKey: layer];
++    return metal ? metal->viewport != NULL : [_parent waylandDisplay]->_viewporter != NULL;
++}
++
+ - (void) placeMetalSurface: (WaylandMetalSurface *) metal frame: (CGRect) frame {
+     metal->frame = frame;
+     if (metal->subsurface) {
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 49e8adc..6b884a9 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -512,6 +512,16 @@ static BOOL forcesOpenGLPresentation(void) {
+ 	return value;
+ }
+ 
++static bool permitsViewport(id<CAMetalLayerSurfaceProvider> provider, CAMetalLayer* layer,
++		CGSize size, CGRect frame) {
++	static const bool enabled = [] {
++		auto flag = std::getenv("DARLING_METAL_WAYLAND_VIEWPORT");
++		return flag && !std::strcmp(flag, "1");
++	}();
++	return enabled && [provider respondsToSelector:@selector(canScaleMetalSurfaceForLayer:drawableSize:frame:)] &&
++		[provider canScaleMetalSurfaceForLayer:layer drawableSize:size frame:frame];
++}
++
+ #endif
+ 
+ @implementation CAMetalLayerInternal
+@@ -985,10 +995,11 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 
+ 	CGRect frame = [self frameInContext];
+ 
+-	// A swapchain cannot give drawables of any other size than its window's, so a layer that asks for
+-	// another (a drawableSize that differs from the view's size in pixels) is left to the OpenGL path.
++	// A viewporter destination decouples the Wayland surface size from
++	// its buffers. Keep the exact dimensions the client requested.
+ 	CGSize pixelSize = [subwindow pixelSizeForMetalSurfaceFrame: frame];
+-	if (fabs(pixelSize.width - _drawableSize.width) >= 1 || fabs(pixelSize.height - _drawableSize.height) >= 1) {
++	bool scaled = fabs(pixelSize.width - _drawableSize.width) >= 1 || fabs(pixelSize.height - _drawableSize.height) >= 1;
++	if (scaled && !permitsViewport(subwindow, self, _drawableSize, frame)) {
+ 		if (auto* stats = CAMetalPresentationStats::get()) ++stats->sizeMismatch;
+ 		if (swapchain) {
+ 			swapchain.reset();
+@@ -1024,6 +1035,11 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 			_refusedDevice = _device;
+ 			return NO;
+ 		}
++		if (scaled && (surface.kind != CANativeSurfaceKindWayland ||
++		               !permitsViewport(subwindow, self, _drawableSize, frame))) {
++			[subwindow destroyMetalSurfaceForLayer: self];
++			return NO;
++		}
+ 
+ 		VkSurfaceKHR vulkanSurface = VK_NULL_HANDLE;
+ 		auto device = ((MTLDeviceInternal*)_device).device;
+@@ -1040,7 +1056,8 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		}
+ 
+ 		if (vulkanSurface != VK_NULL_HANDLE) {
+-			swapchain = IndiumKit::Layer::make(vulkanSurface, device, surface.pixelSize.width, surface.pixelSize.height);
++			CGSize size = scaled ? _drawableSize : surface.pixelSize;
++			swapchain = IndiumKit::Layer::make(vulkanSurface, device, size.width, size.height);
+ 			if (!swapchain) {
+ 				// the layer takes the surface only when it succeeds
+ 				IndiumKit::destroySurface(vulkanSurface);
+@@ -1079,7 +1096,8 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 		}
+ 	}
+ 
+-	swapchain->setFramebufferSize(surface.pixelSize.width, surface.pixelSize.height);
++	CGSize size = scaled ? _drawableSize : surface.pixelSize;
++	swapchain->setFramebufferSize(size.width, size.height);
+ 	swapchain->setImageCount(_maximumDrawableCount);
+ 	swapchain->setFramebufferOnly(_framebufferOnly);
+ 	swapchain->setDisplaySyncEnabled(_displaySyncEnabled);
+diff --git a/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h b/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
+index 619a206..dbb7921 100644
+--- a/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
++++ b/QuartzCore/include/QuartzCore/CAMetalLayerSurface.h
+@@ -76,6 +76,14 @@ typedef struct CANativeSurface {
+ // thread that created it, only after the swapchain on it is gone.
+ - (void) destroyMetalSurfaceForLayer: (CAMetalLayer *) layer;
+ 
++@optional
++// Only a provider able to set an independent destination size can take
++// a swapchain at the layer's requested resolution. Check before and
++// after creating the surface, as viewport creation can fail.
++- (BOOL) canScaleMetalSurfaceForLayer: (CAMetalLayer *) layer
++                         drawableSize: (CGSize) size
++                                frame: (CGRect) frame;
++
+ @end
+ 
+ #endif

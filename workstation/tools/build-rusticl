@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Isolated Rusticl + Zink, native Debian arm64 build. Never replace Debian Mesa.
+set -euo pipefail
+# Run from an Android checkout with a disposable Debian builder.
+source "$(cd "$(dirname "$0")" && pwd -P)/desktop-container/environment"
+rev=875160ed32cc5bc32777fa04870a0a57ed38c987
+dir=/opt/mojito-build/rusticl-${rev:0:12}
+# compile the TB522FU Adreno 830 profile using the installed, offline toolchain
+guest "mkdir -p $dir/src && test -x /usr/bin/llvm-config-19 && test -r /usr/include/va/va.h"
+# Resolve the whole patch series locally. Only send a complete source tree,
+# so a failed hunk never leaves a partially patched guest build.
+mkdir -p out/mojito-gpu
+work=$(mktemp -d out/mojito-gpu/rusticl.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+python3 -IB "$w/tools/prepare-mesa" external/mesa3d "$work" rusticl
+guest "tar --no-same-owner -xf - -C $dir/src" < "$work/src.tar"
+guest "cd $dir; exec /bin/bash -euo pipefail" <<'GUEST'
+export PATH=/usr/lib/llvm-19/bin:$PATH
+export LIBCLANG_PATH=/usr/lib/llvm-19/lib
+export LLVM_CONFIG=/usr/bin/llvm-config-19
+export TMPDIR=$PWD/temp
+mkdir -p "$TMPDIR"
+reload=
+if test -f build/meson-private/coredata.dat; then reload=--reconfigure; fi
+meson setup $reload build src --wrap-mode=nofallback --buildtype=release \
+    -Dplatforms=x11 -Degl=disabled -Dglx=disabled -Dgbm=disabled -Dgles1=disabled \
+    -Dgles2=disabled -Dopengl=false -Dgallium-drivers=zink -Dgallium-rusticl=true \
+    -Dvulkan-drivers= -Dllvm=enabled -Dshared-llvm=enabled -Dlibunwind=disabled \
+    -Dvalgrind=disabled -Dmicrosoft-clc=disabled -Dvideo-codecs= -Dgallium-va=disabled \
+    -Dmesa-clc-bundle-headers=enabled
+target=libRusticlOpenCL.so.1.0.0
+# An X11-enabled Mesa install also stages the DRI loader. Only copy the ICD out.
+nice -n 16 ninja -C build -j3 "src/gallium/targets/rusticl/$target" src/gallium/targets/dril/libdril_dri.so
+meson install -C build --no-rebuild --destdir "$PWD/stage"
+strip --strip-unneeded -o rusticl.new "stage/usr/local/lib/aarch64-linux-gnu/$target"
+chmod 0644 rusticl.new
+unset LD_LIBRARY_PATH
+ldd rusticl.new | tee runtime-deps
+if grep -q 'not found' runtime-deps; then exit 1; fi
+mv rusticl.new libmojito_rusticl.so
+GUEST
+tmp=$work/rusticl.so
+name=libmojito_rusticl.so
+guest_file "$dir/$name" >"$tmp"
+digest=$(guest "sha256sum $dir/$name" | cut -d' ' -f1)
+echo "$digest  $tmp" | sha256sum -c
+readelf -h "$tmp" | grep -q AArch64
+if readelf -d "$tmp" | grep -E 'RUNPATH|RPATH'; then exit 1; fi
+install -m644 "$tmp" "$w/prebuilt/$name"
+install -m644 external/mesa3d/LICENSE "$w/prebuilt/mojito-rusticl.LICENSE"
+(cd "$w/prebuilt"; sha256sum "$name" >mojito-rusticl.sha256)

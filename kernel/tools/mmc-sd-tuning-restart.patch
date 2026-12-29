@@ -1,0 +1,181 @@
+Subject: [PATCH] mmc: sd: keep host mode reductions across tuning restarts
+
+A removable SD host can request a fresh initialization after tuning.
+Its init_card callback may undo a mode reduction before the next CMD6.
+Retry in the same claimed-host negotiation, carrying forward the
+intersection of the allowed modes. Recheck presence and retain the CID
+comparison on resume. Do not change persistent caps or live I/O.
+When the host has withdrawn all UHS modes, make one final non-UHS
+negotiation even if both tuning restarts were used. The normal CID
+comparison still applies. Never add another high-speed tuning pass.
+
+---
+diff --git a/drivers/mmc/core/sd.c b/drivers/mmc/core/sd.c
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -451,36 +451,38 @@
+ 	return 0;
+ }
+
+-static void sd_update_bus_speed_mode(struct mmc_card *card)
+-{
++static void sd_update_bus_speed_mode(struct mmc_card *card, u32 limit)
++{
++	u32 caps = card->host->caps & limit;
++
+ 	/*
+ 	 * If the host doesn't support any of the UHS-I modes, fallback on
+ 	 * default speed.
+ 	 */
+-	if (!mmc_host_uhs(card->host)) {
++	if (!mmc_host_uhs(card->host) || !(caps & MMC_CAP_UHS)) {
+ 		card->sd_bus_speed = 0;
+ 		return;
+ 	}
+
+-	if ((card->host->caps & MMC_CAP_UHS_SDR104) &&
++	if ((caps & MMC_CAP_UHS_SDR104) &&
+ 	    (card->sw_caps.sd3_bus_mode & SD_MODE_UHS_SDR104)) {
+-			card->sd_bus_speed = UHS_SDR104_BUS_SPEED;
+-	} else if ((card->host->caps & MMC_CAP_UHS_DDR50) &&
++		card->sd_bus_speed = UHS_SDR104_BUS_SPEED;
++	} else if ((caps & MMC_CAP_UHS_DDR50) &&
+ 		   (card->sw_caps.sd3_bus_mode & SD_MODE_UHS_DDR50)) {
+-			card->sd_bus_speed = UHS_DDR50_BUS_SPEED;
+-	} else if ((card->host->caps & (MMC_CAP_UHS_SDR104 |
++		card->sd_bus_speed = UHS_DDR50_BUS_SPEED;
++	} else if ((caps & (MMC_CAP_UHS_SDR104 |
+ 		    MMC_CAP_UHS_SDR50)) && (card->sw_caps.sd3_bus_mode &
+ 		    SD_MODE_UHS_SDR50)) {
+-			card->sd_bus_speed = UHS_SDR50_BUS_SPEED;
+-	} else if ((card->host->caps & (MMC_CAP_UHS_SDR104 |
++		card->sd_bus_speed = UHS_SDR50_BUS_SPEED;
++	} else if ((caps & (MMC_CAP_UHS_SDR104 |
+ 		    MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR25)) &&
+ 		   (card->sw_caps.sd3_bus_mode & SD_MODE_UHS_SDR25)) {
+-			card->sd_bus_speed = UHS_SDR25_BUS_SPEED;
+-	} else if ((card->host->caps & (MMC_CAP_UHS_SDR104 |
++		card->sd_bus_speed = UHS_SDR25_BUS_SPEED;
++	} else if ((caps & (MMC_CAP_UHS_SDR104 |
+ 		    MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR25 |
+ 		    MMC_CAP_UHS_SDR12)) && (card->sw_caps.sd3_bus_mode &
+ 		    SD_MODE_UHS_SDR12)) {
+-			card->sd_bus_speed = UHS_SDR12_BUS_SPEED;
++		card->sd_bus_speed = UHS_SDR12_BUS_SPEED;
+ 	}
+ }
+
+@@ -644,7 +646,7 @@
+ /*
+  * UHS-I specific initialization procedure
+  */
+-static int mmc_sd_init_uhs_card(struct mmc_card *card)
++static int mmc_sd_init_uhs_card(struct mmc_card *card, u32 limit)
+ {
+ 	int err;
+ 	u8 *status;
+@@ -667,7 +669,7 @@
+ 	 * Select the bus speed mode depending on host
+ 	 * and card capability.
+ 	 */
+-	sd_update_bus_speed_mode(card);
++	sd_update_bus_speed_mode(card, limit);
+
+ 	/* Set the driver strength for the card */
+ 	err = sd_select_driver_type(card, status);
+@@ -829,11 +831,12 @@
+ /*
+  * Fetch CID from card.
+  */
+-int mmc_sd_get_cid(struct mmc_host *host, u32 ocr, u32 *cid, u32 *rocr)
++static int mmc_sd_get_cid_uhs(struct mmc_host *host, u32 ocr, u32 *cid,
++			      u32 *rocr, bool allow_uhs)
+ {
+ 	int err;
+ 	u32 max_current;
+-	int retries = 10;
++	int retries = allow_uhs ? 10 : 0;
+ 	u32 pocr = ocr;
+
+ try_again:
+@@ -903,6 +906,11 @@
+ 	return err;
+ }
+
++int mmc_sd_get_cid(struct mmc_host *host, u32 ocr, u32 *cid, u32 *rocr)
++{
++	return mmc_sd_get_cid_uhs(host, ocr, cid, rocr, true);
++}
++
+ int mmc_sd_get_csd(struct mmc_card *card)
+ {
+ 	int err;
+@@ -1426,10 +1434,13 @@
+ 	u32 rocr = 0;
+ 	bool v18_fixup_failed = false;
+ 	unsigned int ext_crc_retries = 0;
++	unsigned int tune_retries = 0;
++	u32 uhs_limit = MMC_CAP_UHS;
+
+ 	WARN_ON(!host->claimed);
+ retry:
+-	err = mmc_sd_get_cid(host, ocr, cid, &rocr);
++	/* A power cycle can restore host capabilities before ACMD41. */
++	err = mmc_sd_get_cid_uhs(host, ocr, cid, &rocr, uhs_limit != 0);
+ 	if (err)
+ 		return err;
+
+@@ -1509,7 +1520,7 @@
+ 	    mmc_sd_card_using_v18(card) &&
+ 	    host->ios.signal_voltage != MMC_SIGNAL_VOLTAGE_180) {
+ 		if (mmc_host_set_uhs_voltage(host) ||
+-		    mmc_sd_init_uhs_card(card)) {
++		    mmc_sd_init_uhs_card(card, uhs_limit)) {
+ 			v18_fixup_failed = true;
+ 			mmc_power_cycle(host, ocr);
+ 			if (!oldcard)
+@@ -1521,7 +1532,43 @@
+
+ 	/* Initialization sequence for UHS-I cards */
+ 	if (rocr & SD_ROCR_S18A && mmc_host_uhs(host)) {
+-		err = mmc_sd_init_uhs_card(card);
++		err = mmc_sd_init_uhs_card(card, uhs_limit);
++		/*
++		 * Some tuners return a positive restart request and drop
++		 * unsupported modes. The host's init_card() callback may
++		 * restore its original caps before bus-speed selection.
++		 * Remember the reduced set for this negotiation only.
++		 *
++		 * Retry before publishing a new card or completing resume.
++		 * A resumed card must still match its original CID above.
++		 * Do not retry normal I/O, reset recovery or negative errors.
++		 */
++		if (err == 1 && uhs_limit && mmc_sd_use_tuning(card) &&
++		    (!oldcard || mmc_card_suspended(oldcard)) &&
++		    mmc_card_is_removable(host) && host->ops->get_cd &&
++		    host->ops->get_cd(host) > 0) {
++			uhs_limit &= host->caps;
++			/*
++			 * The host can withdraw its last UHS mode after
++			 * both tuning restarts. Finish negotiation once
++			 * without S18R. This cannot restart tuning again,
++			 * even if set_ios() restores the original modes.
++			 */
++			if (!uhs_limit) {
++				pr_warn("%s: SD tuning fallback to non-UHS\n",
++					mmc_hostname(host));
++			} else {
++				if (tune_retries >= 2)
++					goto free_card;
++				tune_retries++;
++				pr_warn("%s: SD tuning restart (%u/2), UHS mask %#x\n",
++					mmc_hostname(host), tune_retries, uhs_limit);
++			}
++			if (!oldcard)
++				mmc_remove_card(card);
++			mmc_power_cycle(host, ocr);
++			goto retry;
++		}
+ 		if (err)
+ 			goto free_card;
+ 	} else {

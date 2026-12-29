@@ -1,0 +1,373 @@
+diff --git a/src/MetalKit/MTKModel.m b/src/MetalKit/MTKModel.m
+index 799964b..7e5cfbe 100644
+--- a/src/MetalKit/MTKModel.m
++++ b/src/MetalKit/MTKModel.m
+@@ -102,40 +102,21 @@ MDLVertexDescriptor* MTKModelIOVertexDescriptorFromMetal(MTLVertexDescriptor* me
+ 	if (metalDescriptor == nil)
+ 		return descriptor;
+
++	// ModelIO preallocates both tables. Callers name the returned attributes
++	// by Metal slot before relaying out a mesh. Appending would put the data
++	// beyond the slots they name and silently zero every unmatched attribute.
+ 	for (NSUInteger i = 0; i < kMaxVertexSlots; i++)
+ 	{
++		descriptor.layouts[i].stride = metalDescriptor.layouts[i].stride;
+ 		MTLVertexAttributeDescriptor* attribute = metalDescriptor.attributes[i];
+ 		MDLVertexFormat format = MTKModelIOVertexFormatFromMetal(attribute.format);
+-		// Unused slots in between stay as invalid attributes, so that an attribute keeps its index
+-		if (format == MDLVertexFormatInvalid && descriptor.attributes.count <= i)
+-		{
+-			bool laterUsed = false;
+-			for (NSUInteger j = i + 1; j < kMaxVertexSlots; j++)
+-				laterUsed = laterUsed || MTKModelIOVertexFormatFromMetal(metalDescriptor.attributes[j].format) != MDLVertexFormatInvalid;
+-			if (!laterUsed)
+-				break;
+-		}
+-		// The names are placeholders that the caller replaces with the names of the mesh's attributes
+-		MDLVertexAttribute* modelIOAttribute = [[MDLVertexAttribute alloc]
+-			initWithName: [NSString stringWithFormat: @"attribute%lu", (unsigned long) i]
+-			format: format
+-			offset: attribute.offset
+-			bufferIndex: attribute.bufferIndex];
+-		[descriptor.attributes addObject: modelIOAttribute];
+-		[modelIOAttribute release];
+-	}
+-
+-	NSUInteger layoutCount = 0;
+-	for (NSUInteger i = 0; i < kMaxVertexSlots; i++)
+-	{
+-		if (metalDescriptor.layouts[i].stride != 0)
+-			layoutCount = i + 1;
+-	}
+-	for (NSUInteger i = 0; i < layoutCount; i++)
+-	{
+-		MDLVertexBufferLayout* layout = [[MDLVertexBufferLayout alloc] initWithStride: metalDescriptor.layouts[i].stride];
+-		[descriptor.layouts addObject: layout];
+-		[layout release];
++		if (format == MDLVertexFormatInvalid)
++			continue;
++		MDLVertexAttribute* output = descriptor.attributes[i];
++		output.name = [NSString stringWithFormat: @"attribute%lu", (unsigned long) i];
++		output.format = format;
++		output.offset = attribute.offset;
++		output.bufferIndex = attribute.bufferIndex;
+ 	}
+ 	return descriptor;
+ }
+diff --git a/src/MetalKit/MTKView.m b/src/MetalKit/MTKView.m
+index f03016e..549c05c 100644
+--- a/src/MetalKit/MTKView.m
++++ b/src/MetalKit/MTKView.m
+@@ -120,8 +120,10 @@
+
+ - (CGSize)preferredDrawableSize
+ {
+-	// TODO: multiply by contentsScale
+-	return self.bounds.size;
++	// Metal textures are in pixels. The layer can still have its old scale
++	// during attachment, so use the same conversion as mouse hit testing.
++	NSSize size = [self convertSizeToBacking: self.bounds.size];
++	return CGSizeMake(round(size.width), round(size.height));
+ }
+
+ - (MTLRenderPassDescriptor*)currentRenderPassDescriptor
+@@ -454,29 +456,53 @@
+ // The drawable follows the size of the view whichever way the size changes: -setFrame: (which sends -setFrameSize:),
+ // -setFrameSize: itself, which is what a superview's autoresizing and a window's resize call, and the bounds. The delegate
+ // hears about a size that is new only.
+-- (void)_followSize: (CGSize)size
++- (void)_followDrawableSize
+ {
+-	if (_autoResizeDrawable && !CGSizeEqualToSize(size, _reportedDrawableSize)) {
++	if (!_autoResizeDrawable)
++		return;
++	CGSize size = self.preferredDrawableSize;
++	if (!CGSizeEqualToSize(size, _reportedDrawableSize)) {
+ 		self.drawableSize = size;
+ 	}
+ }
+
++- (void)setAutoResizeDrawable: (BOOL)enabled
++{
++	if (_autoResizeDrawable == enabled)
++		return;
++	_autoResizeDrawable = enabled;
++	[self _followDrawableSize];
++}
++
++- (void)viewDidMoveToWindow
++{
++	[super viewDidMoveToWindow];
++	if (self.window)
++		[self _followDrawableSize];
++}
++
++- (void)viewDidChangeBackingProperties
++{
++	[super viewDidChangeBackingProperties];
++	[self _followDrawableSize];
++}
++
+ - (void)setFrame: (NSRect)frame
+ {
+ 	[super setFrame: frame];
+-	[self _followSize: _bounds.size];
++	[self _followDrawableSize];
+ }
+
+ - (void)setFrameSize: (NSSize)size
+ {
+ 	[super setFrameSize: size];
+-	[self _followSize: _bounds.size];
++	[self _followDrawableSize];
+ }
+
+ - (void)setBounds: (NSRect)bounds
+ {
+ 	[super setBounds: bounds];
+-	[self _followSize: _bounds.size];
++	[self _followDrawableSize];
+ }
+
+ #else
+diff --git a/test/guest/metalkit_mesh_buffers.m b/test/guest/metalkit_mesh_buffers.m
+index da4c3ad..b223e86 100644
+--- a/test/guest/metalkit_mesh_buffers.m
++++ b/test/guest/metalkit_mesh_buffers.m
+@@ -33,9 +33,9 @@ static MDLMesh *makeTriangle(id<MDLMeshBufferAllocator> allocator, MDLIndexBitDe
+                                                geometryType:geometry material:nil] autorelease];
+
+     MDLVertexDescriptor *descriptor = [[[MDLVertexDescriptor alloc] init] autorelease];
+-    [descriptor.attributes addObject:[[[MDLVertexAttribute alloc] initWithName:MDLVertexAttributePosition format:MDLVertexFormatFloat3 offset:0 bufferIndex:0] autorelease]];
+-    [descriptor.attributes addObject:[[[MDLVertexAttribute alloc] initWithName:MDLVertexAttributeTextureCoordinate format:MDLVertexFormatFloat2 offset:12 bufferIndex:0] autorelease]];
+-    [descriptor.layouts addObject:[[[MDLVertexBufferLayout alloc] initWithStride:20] autorelease]];
++    [descriptor.attributes replaceObjectAtIndex:0 withObject:[[[MDLVertexAttribute alloc] initWithName:MDLVertexAttributePosition format:MDLVertexFormatFloat3 offset:0 bufferIndex:0] autorelease]];
++    [descriptor.attributes replaceObjectAtIndex:1 withObject:[[[MDLVertexAttribute alloc] initWithName:MDLVertexAttributeTextureCoordinate format:MDLVertexFormatFloat2 offset:12 bufferIndex:0] autorelease]];
++    descriptor.layouts[0].stride = 20;
+     MDLMesh *mesh = [[[MDLMesh alloc] initWithVertexBuffer:vertexBuffer vertexCount:3 descriptor:descriptor submeshes:@[submesh]] autorelease];
+     mesh.name = @"triangle mesh";
+     [vertexBuffer release];
+@@ -186,7 +186,7 @@ static void testDescriptors(void)
+
+     // a format that Metal cannot take
+     MDLVertexDescriptor *odd = [[[MDLVertexDescriptor alloc] init] autorelease];
+-    [odd.attributes addObject:[[[MDLVertexAttribute alloc] initWithName:@"x" format:MDLVertexFormatFloatBits offset:0 bufferIndex:0] autorelease]];
++    [odd.attributes replaceObjectAtIndex:0 withObject:[[[MDLVertexAttribute alloc] initWithName:@"x" format:MDLVertexFormatFloatBits offset:0 bufferIndex:0] autorelease]];
+     error = nil;
+     CHECK(MTKMetalVertexDescriptorFromModelIOWithError(odd, &error) == nil && error != nil, "a format without a Metal counterpart gives an error");
+ }
+diff --git a/test/guest/metalkit_vertex_descriptor.m b/test/guest/metalkit_vertex_descriptor.m
+new file mode 100644
+index 0000000..303e313
+--- /dev/null
++++ b/test/guest/metalkit_vertex_descriptor.m
+@@ -0,0 +1,128 @@
++// SPDX-FileCopyrightText: 2026 Darling Developers
++// SPDX-License-Identifier: MPL-2.0
++//
++// MTKModelIOVertexDescriptorFromMetal converts an MTLVertexDescriptor into an MDLVertexDescriptor in which attribute
++// i and layout i carry the Metal attribute i and layout i. A new MDLVertexDescriptor already holds 31 attribute and
++// 31 layout slots (unused while the attribute format is invalid), as on macOS, so the conversion must fill those slots
++// and not append behind them. Assigning the result to MDLMesh.vertexDescriptor re-lays out the vertex data, which must
++// then be non-zero. Spec: public MetalKit/MTKModel.h and ModelIO MDLMesh.vertexDescriptor documentation.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <MetalKit/MetalKit.h>
++#import <ModelIO/ModelIO.h>
++#include <stdio.h>
++
++static int failures;
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
++
++static MTLVertexDescriptor *chessLikeDescriptor(void)
++{
++    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
++    v.attributes[0].format = MTLVertexFormatFloat3; v.attributes[0].offset = 0;  v.attributes[0].bufferIndex = 0;
++    v.attributes[1].format = MTLVertexFormatFloat2; v.attributes[1].offset = 0;  v.attributes[1].bufferIndex = 1;
++    v.attributes[2].format = MTLVertexFormatFloat3; v.attributes[2].offset = 8;  v.attributes[2].bufferIndex = 1;
++    v.attributes[3].format = MTLVertexFormatFloat3; v.attributes[3].offset = 20; v.attributes[3].bufferIndex = 1;
++    v.attributes[4].format = MTLVertexFormatFloat3; v.attributes[4].offset = 32; v.attributes[4].bufferIndex = 1;
++    v.layouts[0].stride = 12;
++    v.layouts[1].stride = 44;
++    return v;
++}
++
++static void testConversion(void)
++{
++    MDLVertexDescriptor *d = MTKModelIOVertexDescriptorFromMetal(chessLikeDescriptor());
++    CHECK(d.attributes.count == 31, "31 attribute slots, got %lu", (unsigned long) d.attributes.count);
++    CHECK(d.layouts.count == 31, "31 layout slots, got %lu", (unsigned long) d.layouts.count);
++    const MDLVertexFormat formats[5] = { MDLVertexFormatFloat3, MDLVertexFormatFloat2, MDLVertexFormatFloat3, MDLVertexFormatFloat3, MDLVertexFormatFloat3 };
++    const NSUInteger offsets[5] = { 0, 0, 8, 20, 32 }, buffers[5] = { 0, 1, 1, 1, 1 };
++    for (NSUInteger i = 0; i < 5; i++) {
++        MDLVertexAttribute *a = d.attributes[i];
++        CHECK(a.format == formats[i] && a.offset == offsets[i] && a.bufferIndex == buffers[i],
++              "attribute %lu: format %lu offset %lu buffer %lu", (unsigned long) i, (unsigned long) a.format, (unsigned long) a.offset, (unsigned long) a.bufferIndex);
++    }
++    for (NSUInteger i = 5; i < 31; i++)
++        CHECK(d.attributes[i].format == MDLVertexFormatInvalid, "attribute %lu is unused", (unsigned long) i);
++    CHECK(d.layouts[0].stride == 12 && d.layouts[1].stride == 44, "strides %lu and %lu", (unsigned long) d.layouts[0].stride, (unsigned long) d.layouts[1].stride);
++    CHECK(d.layouts[2].stride == 0, "layout 2 is unused");
++
++    MDLVertexDescriptor *empty = MTKModelIOVertexDescriptorFromMetal([MTLVertexDescriptor vertexDescriptor]);
++    CHECK(empty.attributes.count == 31 && empty.attributes[0].format == MDLVertexFormatInvalid, "an empty Metal descriptor stays empty");
++
++    MTLVertexDescriptor *back = MTKMetalVertexDescriptorFromModelIO(d);
++    CHECK(back.attributes[4].format == MTLVertexFormatFloat3 && back.attributes[4].offset == 32 && back.attributes[4].bufferIndex == 1 && back.layouts[1].stride == 44,
++          "the descriptor converts back");
++}
++
++static void testRelayout(id<MTLDevice> device)
++{
++    MTKMeshBufferAllocator *allocator = [[[MTKMeshBufferAllocator alloc] initWithDevice:device] autorelease];
++    // Three vertices of 32 bytes in one buffer: position (3 floats), normal (3 floats), texture coordinate (2 floats)
++    float vertices[3][8];
++    for (int v = 0; v < 3; v++) {
++        const float row[8] = { 1.0f + v, 2.0f + v, 3.0f + v, 0, 1, 0, 0.25f * (v + 1), 0.5f };
++        memcpy(vertices[v], row, sizeof row);
++    }
++    id<MDLMeshBuffer> vertexBuffer = [allocator newBufferWithData:[NSData dataWithBytes:vertices length:sizeof vertices] type:MDLMeshBufferTypeVertex];
++    uint16_t indices[3] = { 0, 1, 2 };
++    id<MDLMeshBuffer> indexBuffer = [allocator newBufferWithData:[NSData dataWithBytes:indices length:sizeof indices] type:MDLMeshBufferTypeIndex];
++    MDLSubmesh *submesh = [[[MDLSubmesh alloc] initWithName:@"s" indexBuffer:indexBuffer indexCount:3 indexType:MDLIndexBitDepthUInt16
++                                               geometryType:MDLGeometryTypeTriangles material:nil] autorelease];
++    MDLVertexDescriptor *source = [[[MDLVertexDescriptor alloc] init] autorelease];
++    const struct { NSString *name; MDLVertexFormat format; NSUInteger offset; } layout[3] = {
++        { MDLVertexAttributePosition, MDLVertexFormatFloat3, 0 },
++        { MDLVertexAttributeNormal, MDLVertexFormatFloat3, 12 },
++        { MDLVertexAttributeTextureCoordinate, MDLVertexFormatFloat2, 24 },
++    };
++    for (NSUInteger i = 0; i < 3; i++) {
++        source.attributes[i].name = layout[i].name;
++        source.attributes[i].format = layout[i].format;
++        source.attributes[i].offset = layout[i].offset;
++        source.attributes[i].bufferIndex = 0;
++    }
++    source.layouts[0].stride = 32;
++    MDLMesh *mesh = [[[MDLMesh alloc] initWithVertexBuffer:vertexBuffer vertexCount:3 descriptor:source submeshes:@[submesh]] autorelease];
++    [vertexBuffer release];
++    [indexBuffer release];
++
++    // Position alone in buffer 0, texture coordinate and normal in buffer 1
++    MTLVertexDescriptor *metal = [MTLVertexDescriptor vertexDescriptor];
++    metal.attributes[0].format = MTLVertexFormatFloat3; metal.attributes[0].offset = 0; metal.attributes[0].bufferIndex = 0;
++    metal.attributes[1].format = MTLVertexFormatFloat2; metal.attributes[1].offset = 0; metal.attributes[1].bufferIndex = 1;
++    metal.attributes[2].format = MTLVertexFormatFloat3; metal.attributes[2].offset = 8; metal.attributes[2].bufferIndex = 1;
++    metal.layouts[0].stride = 12;
++    metal.layouts[1].stride = 20;
++    MDLVertexDescriptor *target = MTKModelIOVertexDescriptorFromMetal(metal);
++    target.attributes[0].name = MDLVertexAttributePosition;
++    target.attributes[1].name = MDLVertexAttributeTextureCoordinate;
++    target.attributes[2].name = MDLVertexAttributeNormal;
++    mesh.vertexDescriptor = target;
++
++    CHECK(mesh.vertexBuffers.count >= 2, "two vertex buffers, got %lu", (unsigned long) mesh.vertexBuffers.count);
++    if (mesh.vertexBuffers.count < 2)
++        return;
++    MTKMeshBuffer *b0 = (MTKMeshBuffer *) mesh.vertexBuffers[0], *b1 = (MTKMeshBuffer *) mesh.vertexBuffers[1];
++    const float *p = (const float *) ((const char *) b0.buffer.contents + b0.offset);
++    const float *u = (const float *) ((const char *) b1.buffer.contents + b1.offset);
++    for (int v = 0; v < 3; v++) {
++        CHECK(p[3 * v] == 1.0f + v && p[3 * v + 1] == 2.0f + v && p[3 * v + 2] == 3.0f + v, "vertex %d position %g %g %g", v, p[3 * v], p[3 * v + 1], p[3 * v + 2]);
++        const float *e = u + 5 * v;
++        CHECK(e[0] == 0.25f * (v + 1) && e[1] == 0.5f && e[2] == 0 && e[3] == 1 && e[4] == 0, "vertex %d uv and normal %g %g | %g %g %g", v, e[0], e[1], e[2], e[3], e[4]);
++    }
++}
++
++int main(void)
++{
++    @autoreleasepool {
++        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++        if (device == nil)
++        {
++            printf("no Metal device\n");
++            return 77;
++        }
++        testConversion();
++        testRelayout(device);
++    }
++    if (failures == 0)
++        printf("PASS\n");
++    return failures != 0;
++}
+diff --git a/test/guest/metalkit_view_depth_storage.m b/test/guest/metalkit_view_depth_storage.m
+index cc07ec3..12c291f 100644
+--- a/test/guest/metalkit_view_depth_storage.m
++++ b/test/guest/metalkit_view_depth_storage.m
+@@ -77,6 +77,22 @@ int main(void) {
+ 				CHECK(samples[s] == 0.25f, "format %d: sample %d reads %g, not the cleared 0.25", i, s, samples[s]);
+ 			}
+
++			// A picker may pass the stride of the whole texture to read one pixel.
++			// A single row still writes exactly four samples. Two rows honor a padded stride.
++			float rows[18];
++			for (int s = 0; s < 18; s++)
++				rows[s] = -7.0f;
++			[depth getBytes:rows + 1 bytesPerRow:depth.width * depth.sampleCount * sizeof(float)
++				fromRegion:MTLRegionMake2D(depth.width - 1, depth.height - 1, 1, 1) mipmapLevel:0];
++			for (int s = 0; s < 18; s++)
++				CHECK(rows[s] == (s >= 1 && s <= 4 ? 0.25f : -7.0f), "single pixel, offset %d", s);
++			[depth getBytes:rows + 1 bytesPerRow:8 * sizeof(float)
++				fromRegion:MTLRegionMake2D(0, 0, 1, 2) mipmapLevel:0];
++			for (int s = 0; s < 18; s++) {
++				BOOL filled = (s >= 1 && s <= 4) || (s >= 9 && s <= 12);
++				CHECK(rows[s] == (filled ? 0.25f : -7.0f), "padded rows, offset %d", s);
++			}
++
+ 			CHECK(view.depthStencilTexture == depth, "format %d: the texture is kept", i);
+
+ 			// back to Private: the texture is made again
+diff --git a/test/guest/metalkit_view_resize.m b/test/guest/metalkit_view_resize.m
+index ad8e095..67a368e 100644
+--- a/test/guest/metalkit_view_resize.m
++++ b/test/guest/metalkit_view_resize.m
+@@ -46,24 +46,27 @@ int main(void) {
+ 		view.enableSetNeedsDisplay = NO;
+ 		[[window contentView] addSubview:view];
+ 		[window makeKeyAndOrderFront:nil];
++		CGFloat scale = window.backingScaleFactor;
++		CHECK(scale > 0, "the window reports a positive backing scale");
++		printf("window scale %g\n", scale);
+ 		CHECK(view.autoResizeDrawable, "autoResizeDrawable is YES by default");
+-		CHECK(view.drawableSize.width == 200 && view.drawableSize.height == 100, "the drawable starts at the size of the view: %gx%g", view.drawableSize.width, view.drawableSize.height);
++		CHECK(view.drawableSize.width == 200 * scale && view.drawableSize.height == 100 * scale, "the drawable starts at the size of the view: %gx%g", view.drawableSize.width, view.drawableSize.height);
+
+ 		[view setFrame:NSMakeRect(0, 0, 160, 90)];
+-		CHECK(view.drawableSize.width == 160 && view.drawableSize.height == 90, "-setFrame: moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
+-		CHECK(delegate->lastSize.width == 160 && delegate->lastSize.height == 90, "the delegate heard the size of -setFrame:");
++		CHECK(view.drawableSize.width == 160 * scale && view.drawableSize.height == 90 * scale, "-setFrame: moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
++		CHECK(delegate->lastSize.width == 160 * scale && delegate->lastSize.height == 90 * scale, "the delegate heard the size of -setFrame:");
+
+ 		[view setFrameSize:NSMakeSize(120, 70)];
+-		CHECK(view.drawableSize.width == 120 && view.drawableSize.height == 70, "-setFrameSize: moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
+-		CHECK(delegate->lastSize.width == 120 && delegate->lastSize.height == 70, "the delegate heard the size of -setFrameSize:");
++		CHECK(view.drawableSize.width == 120 * scale && view.drawableSize.height == 70 * scale, "-setFrameSize: moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
++		CHECK(delegate->lastSize.width == 120 * scale && delegate->lastSize.height == 70 * scale, "the delegate heard the size of -setFrameSize:");
+
+ 		// the window grows, and the view with it
+ 		[view setFrame:[[window contentView] bounds]];
+ 		int before = delegate->changes;
+ 		[window setContentSize:NSMakeSize(300, 180)];
+ 		CHECK(view.bounds.size.width == 300 && view.bounds.size.height == 180, "the autoresizing view follows the window: %gx%g", view.bounds.size.width, view.bounds.size.height);
+-		CHECK(view.drawableSize.width == 300 && view.drawableSize.height == 180, "the window resize moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
+-		CHECK(delegate->changes > before && delegate->lastSize.width == 300 && delegate->lastSize.height == 180, "the delegate heard the window resize");
++		CHECK(view.drawableSize.width == 300 * scale && view.drawableSize.height == 180 * scale, "the window resize moves the drawable: %gx%g", view.drawableSize.width, view.drawableSize.height);
++		CHECK(delegate->changes > before && delegate->lastSize.width == 300 * scale && delegate->lastSize.height == 180 * scale, "the delegate heard the window resize");
+
+ 		// the same size again is not news
+ 		before = delegate->changes;
+@@ -75,6 +78,14 @@ int main(void) {
+ 		view.drawableSize = CGSizeMake(64, 32);
+ 		[view setFrameSize:NSMakeSize(250, 150)];
+ 		CHECK(view.drawableSize.width == 64 && view.drawableSize.height == 32, "with autoResizeDrawable NO the drawable keeps its size: %gx%g", view.drawableSize.width, view.drawableSize.height);
++		CHECK(view.preferredDrawableSize.width == 250 * scale && view.preferredDrawableSize.height == 150 * scale, "preferred size follows the backing while manual");
++		before = delegate->changes;
++		view.autoResizeDrawable = YES;
++		CHECK(view.drawableSize.width == 250 * scale && view.drawableSize.height == 150 * scale, "reenabling follows the backing");
++		CHECK(delegate->changes == before + 1, "reenabling emits one new size");
++		before = delegate->changes;
++		[view viewDidChangeBackingProperties];
++		CHECK(delegate->changes == before, "same backing is not reported twice");
+ 		[window close];
+ 	}
+ 	if (failures == 0)

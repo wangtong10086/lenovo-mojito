@@ -1,0 +1,560 @@
+Keep Vulkan source access and pipeline stage masks together across contexts. (Mesa MIT)
+A shared resource may be cleared or rebound while another command queue
+is preparing a barrier. Do not combine the masks of two different commands.
+
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1189,16 +1189,42 @@
+ };
+
+ /** resource types */
++/* A resource can be shared by multiple pipe contexts. Flags and stages
++ * describe one Vulkan scope. Even a reset must publish both together.
++ * These are only metadata snapshots, not GPU synchronization primitives. */
++struct zink_access_scope {
++   VkAccessFlags flags;
++   VkPipelineStageFlags stages;
++};
++
++static inline struct zink_access_scope
++zink_scope_load(const uint64_t *ptr)
++{
++   const uint64_t v = __atomic_load_n(ptr, __ATOMIC_RELAXED);
++   const struct zink_access_scope scope = { (VkAccessFlags)v, (VkPipelineStageFlags)(v >> 32) };
++   return scope;
++}
++
++static inline void
++zink_scope_store(uint64_t *ptr, VkAccessFlags flags, VkPipelineStageFlags stages)
++{
++   __atomic_store_n(ptr, ((uint64_t)stages << 32) | flags, __ATOMIC_RELAXED);
++}
++
++static inline void
++zink_scope_add(uint64_t *ptr, VkAccessFlags flags, VkPipelineStageFlags stages)
++{
++   __atomic_fetch_or(ptr, ((uint64_t)stages << 32) | flags, __ATOMIC_RELAXED);
++}
++
+ struct zink_resource_object {
+    struct pipe_reference reference;
+
+-   VkPipelineStageFlags access_stage;
+-   VkAccessFlags access;
+-   VkPipelineStageFlags unordered_access_stage;
+-   VkAccessFlags unordered_access;
++   uint64_t ordered_scope;
++   uint64_t unordered_scope;
+    VkAccessFlags last_write;
+
+-   /* 'access' is propagated from unordered_access to handle ops occurring
++   /* The ordered scope is copied from the unordered one to handle ops occurring
+     * in the ordered cmdbuf which can promote barriers to unordered
+     */
+    bool ordered_access_is_copied;
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -29,11 +29,9 @@
+       /* the resource is idle, so reset all access/reordering info */
+       obj->unordered_read = true;
+       obj->unordered_write = true;
+-      obj->access = 0;
+-      obj->unordered_access = 0;
+-      obj->last_write = 0;
+-      obj->access_stage = 0;
+-      obj->unordered_access_stage = 0;
++      zink_scope_store(&obj->ordered_scope, 0, 0);
++      zink_scope_store(&obj->unordered_scope, 0, 0);
++      __atomic_store_n(&obj->last_write, 0, __ATOMIC_RELAXED);
+       obj->copies_need_reset = true;
+       obj->unsync_access = true;
+       if (obj->dt)
+@@ -920,12 +918,13 @@
+          VKCTX(CmdPipelineBarrier2)(bs->cmdbuf, &dep);
+       } else {
+          VkImageMemoryBarrier imb;
+-         zink_resource_image_barrier_init(&imb, res, res->layout, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++         VkPipelineStageFlags src_stages =
++            zink_resource_image_barrier_init(&imb, res, res->layout, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+          imb.srcQueueFamilyIndex = screen->gfx_queue;
+          imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+          VKCTX(CmdPipelineBarrier)(
+             bs->cmdbuf,
+-            res->obj->access_stage,
++            src_stages,
+             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+             0,
+             0, NULL,
+--- a/src/gallium/drivers/zink/zink_context.h
++++ b/src/gallium/drivers/zink/zink_context.h
+@@ -148,15 +148,15 @@
+ static ALWAYS_INLINE void
+ zink_buffer_barrier(struct zink_context *ctx, struct zink_resource *res, VkAccessFlags flags, VkPipelineStageFlags pipeline)
+ {
+-   if (res->obj->access) {
++   if (zink_scope_load(&res->obj->ordered_scope).flags) {
+       zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, flags, pipeline);
+    } else {
+-      res->obj->access = res->obj->unordered_access = flags;
+-      res->obj->access_stage = res->obj->unordered_access_stage = pipeline;
++      zink_scope_store(&res->obj->ordered_scope, flags, pipeline);
++      zink_scope_store(&res->obj->unordered_scope, flags, pipeline);
+    }
+ }
+
+-void
++VkPipelineStageFlags
+ zink_resource_image_barrier_init(VkImageMemoryBarrier *imb, struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline);
+ void
+ zink_resource_image_barrier2_init(VkImageMemoryBarrier2 *imb, struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline);
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -1524,7 +1524,8 @@
+          res->barrier_access[0] |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+          update_buf_bind_count(ctx, res, false, false);
+          /* fastpath for viewperf */
+-         if (res->obj->access != VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT || res->obj->access_stage != VK_PIPELINE_STAGE_VERTEX_INPUT_BIT)
++         const struct zink_access_scope scope = zink_scope_load(&res->obj->ordered_scope);
++         if (scope.flags != VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT || scope.stages != VK_PIPELINE_STAGE_VERTEX_INPUT_BIT)
+             /* always barrier before possible rebind */
+             zink_buffer_barrier(ctx, res, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+          zink_batch_resource_usage_set(ctx->bs, res, false, true);
+@@ -3980,7 +3981,7 @@
+    batch_ref_fb_surface(ctx, surf);
+    /* this is called just before the resource loses a reference, so a refcount==1 means the resource will be destroyed */
+    if (!res->fb_bind_count && res->base.b.reference.count > 1) {
+-      if (ctx->track_renderpasses && !ctx->blitting && res->obj->access & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) {
++      if (ctx->track_renderpasses && !ctx->blitting && zink_scope_load(&res->obj->ordered_scope).flags & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) {
+          pre_sync_transfer_barrier(ctx, res, false);
+       }
+       if (!general_layout && res->sampler_bind_count[0]) {
+@@ -4719,8 +4720,7 @@
+    }
+    if (res) {
+       res->obj->unordered_read = false;
+-      res->obj->access |= VK_ACCESS_SHADER_READ_BIT;
+-      res->obj->access_stage |= mesa_to_vk_shader_stage(shader);
++      zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_READ_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+    }
+    ctx->invalidate_descriptor_state(ctx, shader, ZINK_DESCRIPTOR_TYPE_UBO, slot, 1);
+    return res;
+@@ -4742,11 +4742,10 @@
+    }
+    if (res) {
+       res->obj->unordered_read = false;
+-      res->obj->access |= VK_ACCESS_SHADER_READ_BIT;
+-      res->obj->access_stage |= mesa_to_vk_shader_stage(shader);
++      zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_READ_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+       if (ctx->writable_ssbos[shader] & BITFIELD_BIT(slot)) {
+          res->obj->unordered_write = false;
+-         res->obj->access |= VK_ACCESS_SHADER_WRITE_BIT;
++         zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_WRITE_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+       }
+    }
+    ctx->invalidate_descriptor_state(ctx, shader, ZINK_DESCRIPTOR_TYPE_SSBO, slot, 1);
+@@ -4766,8 +4765,7 @@
+    update_descriptor_state_sampler(ctx, shader, slot, res);
+    if (res) {
+       res->obj->unordered_read = false;
+-      res->obj->access |= VK_ACCESS_SHADER_READ_BIT;
+-      res->obj->access_stage |= mesa_to_vk_shader_stage(shader);
++      zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_READ_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+    }
+    ctx->invalidate_descriptor_state(ctx, shader, ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW, slot, 1);
+    return res;
+@@ -4789,11 +4787,10 @@
+    }
+    if (res) {
+       res->obj->unordered_read = false;
+-      res->obj->access |= VK_ACCESS_SHADER_READ_BIT;
+-      res->obj->access_stage |= mesa_to_vk_shader_stage(shader);
++      zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_READ_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+       if (image_view->base.access & PIPE_IMAGE_ACCESS_WRITE) {
+          res->obj->unordered_write = false;
+-         res->obj->access |= VK_ACCESS_SHADER_WRITE_BIT;
++         zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_SHADER_WRITE_BIT, zink_pipeline_flags_from_pipe_stage(shader));
+       }
+    }
+    util_range_add(&res->base.b, &res->valid_buffer_range, image_view->base.u.buf.offset,
+@@ -4832,8 +4829,7 @@
+       u_foreach_bit(slot, res->vbo_bind_mask) {
+          if (ctx->vertex_buffers[slot].buffer.resource != &res->base.b) //wrong context
+             goto end;
+-         res->obj->access |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+-         res->obj->access_stage |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++         zink_scope_add(&res->obj->ordered_scope, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+          res->obj->unordered_read = false;
+          num_rebinds++;
+       }
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -74,8 +74,7 @@
+       res->so_valid = true;
+       if (!ctx->unordered_blitting) {
+          res->obj->unordered_read = res->obj->unordered_write = false;
+-         res->obj->access = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+-         res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
++         zink_scope_store(&res->obj->ordered_scope, VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT);
+       }
+       util_range_add(t->base.buffer, &res->valid_buffer_range, t->base.buffer_offset,
+                      t->base.buffer_offset + t->base.buffer_size);
+@@ -92,7 +91,8 @@
+ {
+    struct zink_resource *res = zink_resource(pres);
+    /* fastpath for viewperf */
+-   if (res->obj->access != flags || res->obj->access_stage != pipeline)
++   const struct zink_access_scope scope = zink_scope_load(&res->obj->ordered_scope);
++   if (scope.flags != flags || scope.stages != pipeline)
+       zink_buffer_barrier(ctx, res, flags, pipeline);
+    if (!ctx->unordered_blitting)
+       res->obj->unordered_read = false;
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -578,4 +578,3 @@
+          res->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-         res->obj->access = 0;
+-         res->obj->access_stage = 0;
++         zink_scope_store(&res->obj->ordered_scope, 0, 0);
+       }
+@@ -647,7 +646,5 @@
+    res->obj->unordered_write = true;
+-   res->obj->access = 0;
+-   res->obj->unordered_access = 0;
+-   /* this is the stage used by the acquire semaphore */
+-   res->obj->unordered_access_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+-   res->obj->access_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++   /* This is the stage used by the acquire semaphore. */
++   zink_scope_store(&res->obj->ordered_scope, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
++   zink_scope_store(&res->obj->unordered_scope, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    res->obj->ordered_access_is_copied = true;
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2603,9 +2603,8 @@
+       } else
+          zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
+       if (!res->real_buffer_range) {
+-         res->obj->access = 0;
+-         res->obj->access_stage = 0;
+-         res->obj->last_write = 0;
++         zink_scope_store(&res->obj->ordered_scope, 0, 0);
++         __atomic_store_n(&res->obj->last_write, 0, __ATOMIC_RELAXED);
+          zink_resource_copies_reset(res);
+       }
+    }
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -34,13 +34,24 @@
+ static bool
+ zink_resource_image_needs_barrier(struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline)
+ {
+-   return res->layout != new_layout || (res->obj->access_stage & pipeline) != pipeline ||
+-          (res->obj->access & flags) != flags ||
+-          zink_resource_access_is_write(res->obj->access) ||
++   const auto scope = zink_scope_load(&res->obj->ordered_scope);
++   return res->layout != new_layout || (scope.stages & pipeline) != pipeline ||
++          (scope.flags & flags) != flags ||
++          zink_resource_access_is_write(scope.flags) ||
+           zink_resource_access_is_write(flags);
+ }
+
+-void
++static inline struct zink_access_scope
++image_source_scope(const struct zink_resource_object *obj)
++{
++   const auto unordered = zink_scope_load(&obj->unordered_scope);
++   if (unordered.flags)
++      return unordered;
++   const auto ordered = zink_scope_load(&obj->ordered_scope);
++   return ordered.flags || !unordered.stages ? ordered : unordered;
++}
++
++VkPipelineStageFlags
+ zink_resource_image_barrier_init(VkImageMemoryBarrier *imb, struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline)
+ {
+    VkImageSubresourceRange isr = {
+@@ -48,10 +59,11 @@
+       0, VK_REMAINING_MIP_LEVELS,
+       0, VK_REMAINING_ARRAY_LAYERS
+    };
++   const auto src = image_source_scope(res->obj);
+    *imb = VkImageMemoryBarrier {
+       VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+       NULL,
+-      res->obj->access,
++      src.flags,
+       flags,
+       res->layout,
+       new_layout,
+@@ -60,6 +72,7 @@
+       res->obj->image,
+       isr
+    };
++   return src.stages ? src.stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+ }
+
+ void
+@@ -70,11 +83,12 @@
+       0, VK_REMAINING_MIP_LEVELS,
+       0, VK_REMAINING_ARRAY_LAYERS
+    };
++   const auto src = image_source_scope(res->obj);
+    *imb = VkImageMemoryBarrier2 {
+       VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+       NULL,
+-      res->obj->unordered_access_stage ? res->obj->unordered_access_stage : res->obj->access_stage ? res->obj->access_stage : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-      res->obj->unordered_access ? res->obj->unordered_access : res->obj->access,
++      src.stages ? src.stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++      src.flags,
+       pipeline,
+       flags,
+       res->layout,
+@@ -211,7 +225,7 @@
+                          bool *queue_import)
+    {
+       VkImageMemoryBarrier imb;
+-      zink_resource_image_barrier_init(&imb, res, new_layout, flags, pipeline);
++      const auto src_stages = zink_resource_image_barrier_init(&imb, res, new_layout, flags, pipeline);
+       if (res->obj->needs_zs_evaluate)
+          imb.pNext = &res->obj->zs_evaluate;
+       res->obj->needs_zs_evaluate = false;
+@@ -221,10 +235,9 @@
+          res->queue = VK_QUEUE_FAMILY_IGNORED;
+          *queue_import = true;
+       }
+-      VkAccessFlags src_flags = res->obj->unordered_access_stage ? res->obj->unordered_access_stage : res->obj->access_stage;
+       VKCTX(CmdPipelineBarrier)(
+           cmdbuf,
+-          src_flags ? src_flags : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++          src_stages,
+           pipeline,
+           0,
+           0, NULL,
+@@ -378,34 +391,27 @@
+ {
+    if (unordered) {
+       if (is_write) {
+-         res->obj->unordered_access = flags;
+-         res->obj->unordered_access_stage = pipeline;
++         zink_scope_store(&res->obj->unordered_scope, flags, pipeline);
+          /* these should get automatically emitted during submission */
+          ctx->bs->unordered_write_access |= flags;
+          ctx->bs->unordered_write_stages |= pipeline;
+       } else {
+-         if (zink_resource_access_is_write(res->obj->unordered_access)) {
+-            res->obj->unordered_access = 0;
+-            res->obj->unordered_access_stage = 0;
++         if (zink_resource_access_is_write(zink_scope_load(&res->obj->unordered_scope).flags)) {
++            zink_scope_store(&res->obj->unordered_scope, 0, 0);
+          }
+-         res->obj->unordered_access |= flags;
+-         res->obj->unordered_access_stage |= pipeline;
++         zink_scope_add(&res->obj->unordered_scope, flags, pipeline);
+       }
+    } else {
+-      res->obj->unordered_access = 0;
+-      res->obj->unordered_access_stage = 0;
++      zink_scope_store(&res->obj->unordered_scope, 0, 0);
+    }
+    if (!unordered || !usage_matches || res->obj->ordered_access_is_copied) {
+-      if (zink_resource_access_is_write(res->obj->unordered_access | res->obj->access)) {
+-         res->obj->access = 0;
+-         res->obj->access_stage = 0;
++      if (zink_resource_access_is_write(zink_scope_load(&res->obj->unordered_scope).flags | zink_scope_load(&res->obj->ordered_scope).flags)) {
++         zink_scope_store(&res->obj->ordered_scope, 0, 0);
+       }
+       if (is_write) {
+-         res->obj->access = flags;
+-         res->obj->access_stage = pipeline;
++         zink_scope_store(&res->obj->ordered_scope, flags, pipeline);
+       } else {
+-         res->obj->access |= flags;
+-         res->obj->access_stage |= pipeline;
++         zink_scope_add(&res->obj->ordered_scope, flags, pipeline);
+       }
+       res->obj->ordered_access_is_copied = unordered;
+    }
+@@ -440,15 +446,13 @@
+    res->layout = new_layout;
+
+    if (is_write)
+-      res->obj->last_write = flags;
++      __atomic_store_n(&res->obj->last_write, flags, __ATOMIC_RELAXED);
+    if (GENERAL) {
+       bool unordered = ctx->unordered_blitting || cmdbuf == ctx->bs->reordered_cmdbuf;
+       apply_new_access(ctx, res, flags, pipeline, unordered, usage_matches, is_write);
+    } else {
+-      res->obj->access = flags;
+-      res->obj->access_stage = pipeline;
+-      res->obj->unordered_access = 0;
+-      res->obj->unordered_access_stage = 0;
++      zink_scope_store(&res->obj->ordered_scope, flags, pipeline);
++      zink_scope_store(&res->obj->unordered_scope, 0, 0);
+       res->obj->ordered_access_is_copied = false;
+    }
+
+@@ -480,16 +484,17 @@
+ zink_check_unordered_transfer_access(struct zink_resource *res, unsigned level, const struct pipe_box *box)
+ {
+    /* always barrier against previous non-transfer writes */
+-   bool non_transfer_write = res->obj->last_write && res->obj->last_write != VK_ACCESS_TRANSFER_WRITE_BIT;
++   const auto last_write = __atomic_load_n(&res->obj->last_write, __ATOMIC_RELAXED);
++   bool non_transfer_write = last_write && last_write != VK_ACCESS_TRANSFER_WRITE_BIT;
+    /* must barrier if clobbering a previous write */
+-   bool transfer_clobber = res->obj->last_write == VK_ACCESS_TRANSFER_WRITE_BIT && zink_resource_copy_box_intersects(res, level, box);
++   bool transfer_clobber = last_write == VK_ACCESS_TRANSFER_WRITE_BIT && zink_resource_copy_box_intersects(res, level, box);
+    return non_transfer_write || transfer_clobber;
+ }
+
+ bool
+ zink_check_valid_buffer_src_access(struct zink_context *ctx, struct zink_resource *res, unsigned offset, unsigned size)
+ {
+-   return res->obj->access && util_ranges_intersect(&res->valid_buffer_range, offset, offset + size) && !unordered_res_exec(ctx, res, false);
++   return zink_scope_load(&res->obj->ordered_scope).flags && util_ranges_intersect(&res->valid_buffer_range, offset, offset + size) && !unordered_res_exec(ctx, res, false);
+ }
+
+ void
+@@ -499,7 +504,7 @@
+       zink_resource_copies_reset(res);
+    /* skip TRANSFER_DST barrier if no intersection from previous copies */
+    VkImageLayout layout = zink_screen(ctx->base.screen)->driver_workarounds.general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+-   VkAccessFlags flags = res->obj->access | res->obj->unordered_access;
++   VkAccessFlags flags = zink_scope_load(&res->obj->ordered_scope).flags | zink_scope_load(&res->obj->unordered_scope).flags;
+    if ((flags && !(flags & VK_ACCESS_TRANSFER_WRITE_BIT)) ||
+        res->layout != layout ||
+        zink_screen(ctx->base.screen)->driver_workarounds.broken_cache_semantics ||
+@@ -509,15 +514,13 @@
+       else
+          zink_screen(ctx->base.screen)->image_barrier(ctx, res, layout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    } else {
+-      res->obj->unordered_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+-      res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
+-      res->obj->unordered_access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++      zink_scope_store(&res->obj->unordered_scope, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++      __atomic_store_n(&res->obj->last_write, VK_ACCESS_TRANSFER_WRITE_BIT, __ATOMIC_RELAXED);
+
+       ctx->bs->unordered_write_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+       ctx->bs->unordered_write_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+       if (!zink_resource_usage_matches(res, ctx->bs)) {
+-         res->obj->access = VK_ACCESS_TRANSFER_WRITE_BIT;
+-         res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++         zink_scope_store(&res->obj->ordered_scope, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+          res->obj->ordered_access_is_copied = true;
+       }
+    }
+@@ -534,21 +537,19 @@
+    u_box_3d((int)offset, 0, 0, (int)size, 0, 0, &box);
+    bool can_unordered_write = unordered_res_exec(ctx, res, true);
+    /* must barrier if something read the valid buffer range */
+-   bool valid_read = (res->obj->access || res->obj->unordered_access) &&
++   bool valid_read = (zink_scope_load(&res->obj->ordered_scope).flags || zink_scope_load(&res->obj->unordered_scope).flags) &&
+                      util_ranges_intersect(&res->valid_buffer_range, offset, offset + size) && !can_unordered_write;
+    if (valid_read || zink_screen(ctx->base.screen)->driver_workarounds.broken_cache_semantics || zink_check_unordered_transfer_access(res, 0, &box)) {
+       zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+       unordered = res->obj->unordered_write;
+    } else {
+-      res->obj->unordered_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+-      res->obj->last_write = VK_ACCESS_TRANSFER_WRITE_BIT;
+-      res->obj->unordered_access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++      zink_scope_store(&res->obj->unordered_scope, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++      __atomic_store_n(&res->obj->last_write, VK_ACCESS_TRANSFER_WRITE_BIT, __ATOMIC_RELAXED);
+
+       ctx->bs->unordered_write_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+       ctx->bs->unordered_write_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+       if (!zink_resource_usage_matches(res, ctx->bs)) {
+-         res->obj->access = VK_ACCESS_TRANSFER_WRITE_BIT;
+-         res->obj->access_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++         zink_scope_store(&res->obj->ordered_scope, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+          res->obj->ordered_access_is_copied = true;
+       }
+    }
+@@ -581,10 +582,11 @@
+ ALWAYS_INLINE static bool
+ resource_needs_barrier(struct zink_resource *res, VkAccessFlags flags, VkPipelineStageFlags pipeline, bool unordered)
+ {
+-   return zink_resource_access_is_write(unordered ? res->obj->unordered_access : res->obj->access) ||
++   const auto scope = zink_scope_load(unordered ? &res->obj->unordered_scope : &res->obj->ordered_scope);
++   return zink_resource_access_is_write(scope.flags) ||
+           zink_resource_access_is_write(flags) ||
+-          ((unordered ? res->obj->unordered_access_stage : res->obj->access_stage) & pipeline) != pipeline ||
+-          ((unordered ? res->obj->unordered_access : res->obj->access) & flags) != flags;
++          (scope.stages & pipeline) != pipeline ||
++          (scope.flags & flags) != flags;
+ }
+
+
+@@ -602,42 +604,39 @@
+       if (is_write || completed)
+          res->obj->unordered_read = true;
+    }
+-   bool unordered_usage_matches = res->obj->unordered_access && usage_matches;
++   bool unordered_usage_matches = zink_scope_load(&res->obj->unordered_scope).flags && usage_matches;
+    bool unordered = unordered_res_exec(ctx, res, is_write);
+    assert(!UNSYNCHRONIZED || !usage_matches);
+    if (!resource_needs_barrier(res, flags, pipeline, unordered))
+       return;
+    if (completed) {
+       /* reset access on complete */
+-      res->obj->access = VK_ACCESS_NONE;
+-      res->obj->access_stage = VK_PIPELINE_STAGE_NONE;
+-      res->obj->last_write = VK_ACCESS_NONE;
++      zink_scope_store(&res->obj->ordered_scope, VK_ACCESS_NONE, VK_PIPELINE_STAGE_NONE);
++      __atomic_store_n(&res->obj->last_write, VK_ACCESS_NONE, __ATOMIC_RELAXED);
+    } else if (unordered && unordered_usage_matches && res->obj->ordered_access_is_copied) {
+       /* always reset propagated access to avoid weirdness */
+-      res->obj->access = VK_ACCESS_NONE;
+-      res->obj->access_stage = VK_PIPELINE_STAGE_NONE;
++      zink_scope_store(&res->obj->ordered_scope, VK_ACCESS_NONE, VK_PIPELINE_STAGE_NONE);
+    } else if (!unordered && !unordered_usage_matches) {
+       /* reset unordered access on first ordered barrier */
+-      res->obj->unordered_access = VK_ACCESS_NONE;
+-      res->obj->unordered_access_stage = VK_PIPELINE_STAGE_NONE;
++      zink_scope_store(&res->obj->unordered_scope, VK_ACCESS_NONE, VK_PIPELINE_STAGE_NONE);
+    }
+    if (!usage_matches) {
+       /* reset unordered on first new cmdbuf barrier */
+-      res->obj->unordered_access = VK_ACCESS_NONE;
+-      res->obj->unordered_access_stage = VK_PIPELINE_STAGE_NONE;
++      zink_scope_store(&res->obj->unordered_scope, VK_ACCESS_NONE, VK_PIPELINE_STAGE_NONE);
+       res->obj->ordered_access_is_copied = false;
+    }
+    /* unordered barriers can be skipped when:
+     * - previous access is not write AND (last write has already been synchronized OR no write is active)
+     */
+-   VkAccessFlags prev_access = !unordered_usage_matches ? res->obj->access : res->obj->unordered_access;
+-   bool needs_access = zink_resource_access_is_write(prev_access) || (res->obj->last_write && (prev_access & flags) != flags);
++   const auto src = zink_scope_load(unordered_usage_matches ? &res->obj->unordered_scope : &res->obj->ordered_scope);
++   VkAccessFlags prev_access = src.flags;
++   bool needs_access = zink_resource_access_is_write(prev_access) || (__atomic_load_n(&res->obj->last_write, __ATOMIC_RELAXED) && (prev_access & flags) != flags);
+    bool can_skip_unordered = !unordered || UNSYNCHRONIZED ? false : !needs_access;
+    /* ordered barriers can be skipped if both:
+     * - there is no current access
+     * - there is no current-batch unordered access
+     */
+-   bool can_skip_ordered = unordered || UNSYNCHRONIZED ? false : (!res->obj->access && !unordered_usage_matches);
++   bool can_skip_ordered = unordered || UNSYNCHRONIZED ? false : (!prev_access && !unordered_usage_matches);
+    if (ctx->no_reorder)
+       can_skip_unordered = can_skip_ordered = false;
+
+@@ -652,11 +651,10 @@
+          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "memory_barrier(%s)", buf);
+       }
+
+-      VkPipelineStageFlags stages = unordered_usage_matches ? res->obj->unordered_access_stage : res->obj->access_stage;
++      VkPipelineStageFlags stages = src.stages;
+       if (BARRIER_API == barrier_default && !stages)
+          stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+-      VkAccessFlags src_flags = unordered_usage_matches ? res->obj->unordered_access : res->obj->access;
+-      emit_memory_barrier<BARRIER_API>::for_buffer(ctx, res, pipeline, flags, unordered,usage_matches, stages, src_flags, cmdbuf);
++      emit_memory_barrier<BARRIER_API>::for_buffer(ctx, res, pipeline, flags, unordered, usage_matches, stages, src.flags, cmdbuf);
+
+       zink_cmd_debug_marker_end(ctx, cmdbuf, marker);
+    }
+@@ -669,7 +667,7 @@
+    }
+
+    if (is_write)
+-      res->obj->last_write = flags;
++      __atomic_store_n(&res->obj->last_write, flags, __ATOMIC_RELAXED);
+    apply_new_access(ctx, res, flags, pipeline, unordered, usage_matches, is_write);
+    if (!(flags & VK_ACCESS_TRANSFER_WRITE_BIT) && GENERAL_IMAGE)
+       zink_resource_copies_reset(res);

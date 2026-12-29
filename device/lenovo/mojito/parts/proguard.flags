@@ -1,0 +1,14 @@
+# Instantiated by PreferenceFragmentCompat from android:fragment in dolby_settings.xml.
+-keep class com.lenovo.settings.sound.dolby.DolbyGeqFragment {
+    public <init>();
+}
+
+# Loaded by PhoneWindowManager in system_server through config_deviceKeyHandlerClasses.
+-keep class com.lenovo.settings.peripheral.PenKeyHandler {
+    public <init>(android.content.Context);
+}
+
+# Instantiated by Settings Search index loader via manifest authority.
+-keep class com.lenovo.settings.search.LenovoPartsSearchIndexablesProvider {
+    public <init>();
+}

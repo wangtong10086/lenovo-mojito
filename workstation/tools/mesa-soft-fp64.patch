@@ -1,0 +1,184 @@
+Fix software binary64 rounding. Use exact-residual division and the existing square root routine.
+
+--- a/src/compiler/glsl/float64.glsl
++++ b/src/compiler/glsl/float64.glsl
+@@ -419,13 +419,15 @@
+    z1 = mix(0u, (a0 >> (count & 31)), count < 64);
+    z1 = mix(z1, (a0<<negCount) | (a1>>count), count < 32);
+
+-   a2 = mix(a2 | a1, a2, count < 32);
++   /* At exactly one word, a1 contains the guard bit. Preserve the
++    * sticky tail from a2 without counting this guard bit twice. */
++   a2 = mix(a2 | a1, a2, count <= 32);
+    z0 = mix(z0, a0 >> count, count < 32);
+    z2 |= uint(a2 != 0u);
+
+    z0 = mix(z0, 0u, (count == 32));
+    z1 = mix(z1, a0, (count == 32));
+-   z2 = mix(z2, a1, (count == 32));
++   z2 = mix(z2, a1 | uint(a2 != 0u), count == 32);
+    z0 = mix(z0, a0, (count == 0));
+    z1 = mix(z1, a1, (count == 0));
+    z2 = mix(z2, a2, (count == 0));
+@@ -532,7 +534,7 @@
+          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
+       zExp = 0;
+       if (roundNearestEven) {
+-         increment = zFrac2 < 0u;
++         increment = int(zFrac2) < 0;
+       } else {
+          if (zSign != 0u) {
+             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
+@@ -546,7 +548,9 @@
+
+    if (increment) {
+       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
+-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
++      /* Only exact halfway cases select an even low bit. The sticky
++       * bit means a discarded nonzero tail, not a tie. */
++      zFrac1 &= ~uint(roundNearestEven && zFrac2 == 0x80000000u);
+    } else {
+       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
+    }
+@@ -557,7 +561,7 @@
+ __roundAndPackUInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
+ {
+    bool roundNearestEven;
+-   bool increment;
++   bool increment = false;
+    uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
+
+    roundNearestEven = FLOAT_ROUNDING_MODE == FLOAT_ROUND_NEAREST_EVEN;
+@@ -589,7 +593,7 @@
+ __roundAndPackInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
+ {
+    bool roundNearestEven;
+-   bool increment;
++   bool increment = false;
+    int64_t default_NegNaN = -0x7FFFFFFFFFFFFFFEL;
+    int64_t default_PosNaN = 0xFFFFFFFFFFFFFFFFL;
+
+@@ -958,6 +962,85 @@
+ __ffma64(uint64_t a, uint64_t b, uint64_t c)
+ {
+    return __fadd64(__fmul64(a, b), c);
++}
++
++/* The soft FFMA above rounds twice. Newton refinement based on it
++ * cannot reliably decide the last quotient bit. Generate the binary
++ * digits from the exact integer remainder and round only once. This
++ * also avoids expanding two chains of software FFMA per division. */
++uint64_t
++__fdiv64(uint64_t a, uint64_t b)
++{
++   uint sign = __extractFloat64Sign(a) ^ __extractFloat64Sign(b);
++   int ae = __extractFloat64Exp(a);
++   int be = __extractFloat64Exp(b);
++   uint64_t r = a & 0xffffffffffffful;
++   uint64_t d = b & 0xffffffffffffful;
++
++   if ((ae == 0x7ff && r != 0ul) || (be == 0x7ff && d != 0ul))
++      return __propagateFloat64NaN(a, b);
++   bool az = ae == 0 && r == 0ul;
++   bool bz = be == 0 && d == 0ul;
++   if ((az && bz) || (ae == 0x7ff && be == 0x7ff))
++      return 0x7ff8000000000000ul;
++   if (bz || ae == 0x7ff)
++      return __packFloat64(sign, 0x7ff, 0u, 0u);
++   if (az || be == 0x7ff)
++      return __packFloat64(sign, 0, 0u, 0u);
++
++   if (ae == 0) {
++      uvec2 v = unpackUint2x32(r);
++      int n = v.y == 0u ? 52 - findMSB(v.x) : 20 - findMSB(v.y);
++      r <<= n;
++      ae = 1 - n;
++   } else {
++      r |= 0x10000000000000ul;
++   }
++   if (be == 0) {
++      uvec2 v = unpackUint2x32(d);
++      int n = v.y == 0u ? 52 - findMSB(v.x) : 20 - findMSB(v.y);
++      d <<= n;
++      be = 1 - n;
++   } else {
++      d |= 0x10000000000000ul;
++   }
++
++   /* __roundAndPackFloat64 adds the implicit leading bit to the
++    * exponent, so pass it the biased exponent minus one. */
++   int exp = ae - be + 1022;
++   if (r < d) {
++      r <<= 1;
++      exp--;
++   }
++   r -= d;
++   uint64_t q = 1ul;
++   /* Use the high words to estimate the next 17 or 18 quotient bits.
++    * Their binary32 approximation has more than enough guard bits.
++    * Correct either direction from the exact residual. Although the
++    * high bits of the two products wrap, their difference fits in 55
++    * signed bits. */
++   float scale = 1.0 / float(uint(d >> 22));
++   for (int i = 0; i < 3; i++) {
++      int n = i == 0 ? 18 : 17;
++      uint digit = uint(float(uint(r >> 22)) * scale * float(1u << n));
++      r = (r << n) - uint64_t(digit) * d;
++      bool high = int64_t(r) < 0l;
++      bool low = !high && r >= d;
++      digit += uint(low) - uint(high);
++      r += high ? d : (low ? -d : 0ul);
++      q = (q << n) | uint64_t(digit);
++   }
++   r <<= 1;
++   uint tail = uint(r >= d) << 31;
++   tail |= uint(r != 0ul && r != d);
++   uvec2 sig = unpackUint2x32(q);
++   return __roundAndPackFloat64(sign, exp, sig.y, sig.x, tail);
++}
++
++uint64_t
++__frcp64(uint64_t x)
++{
++   return __fdiv64(0x3ff0000000000000ul, x);
+ }
+
+ /* Shifts the 64-bit value formed by concatenating `a0' and `a1' right by the
+@@ -1617,6 +1700,12 @@
+ }
+
+ uint64_t
++__frsq64(uint64_t x)
++{
++   return __frcp64(__fsqrt64(x));
++}
++
++uint64_t
+ __ftrunc64(uint64_t __a)
+ {
+    uvec2 a = unpackUint2x32(__a);
+--- a/src/compiler/nir/nir_lower_double_ops.c
++++ b/src/compiler/nir/nir_lower_double_ops.c
+@@ -653,6 +653,22 @@
+    case nir_op_fmul:
+       name = "__fmul64";
+       mangled_name = "__fmul64(u641;u641;";
++      break;
++   case nir_op_fsqrt:
++      name = "__fsqrt64";
++      mangled_name = "__fsqrt64(u641;";
++      break;
++   case nir_op_frsq:
++      name = "__frsq64";
++      mangled_name = "__frsq64(u641;";
++      break;
++   case nir_op_fdiv:
++      name = "__fdiv64";
++      mangled_name = "__fdiv64(u641;u641;";
++      break;
++   case nir_op_frcp:
++      name = "__frcp64";
++      mangled_name = "__frcp64(u641;";
+       break;
+    case nir_op_ffma:
+       name = "__ffma64";

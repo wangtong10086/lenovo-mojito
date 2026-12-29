@@ -1,0 +1,300 @@
+diff --git a/payload_generator/ab_generator.cc b/payload_generator/ab_generator.cc
+index 62d608a35e5f02d65b616cfa158037ec55a38bf2..6bfe02e82db3b4987410131c549eed1f4b8b6ba0 100644
+--- a/payload_generator/ab_generator.cc
++++ b/payload_generator/ab_generator.cc
+@@ -69,7 +69,12 @@ bool ABGenerator::GenerateOperations(const PayloadGenerationConfig& config,
+ 
+   LOG(INFO) << "Merging " << aops->size() << " operations.";
+   TEST_AND_RETURN_FALSE(MergeOperations(
+-      aops, config.version, merge_chunk_blocks, new_part.path, blob_file));
++      aops,
++      config.version,
++      merge_chunk_blocks,
++      new_part.path,
++      blob_file,
++      config.disable_replace_compression));
+   LOG(INFO) << aops->size() << " operations after merge.";
+ 
+   if (config.version.minor >= kOpSrcHashMinorPayloadVersion)
+@@ -86,7 +91,8 @@ void ABGenerator::SortOperationsByDestination(
+ bool ABGenerator::FragmentOperations(const PayloadVersion& version,
+                                      vector<AnnotatedOperation>* aops,
+                                      const string& target_part_path,
+-                                     BlobFileWriter* blob_file) {
++                                     BlobFileWriter* blob_file,
++                                     bool disable_replace_compression) {
+   vector<AnnotatedOperation> fragmented_aops;
+   for (const AnnotatedOperation& aop : *aops) {
+     // Only do split if the operation has more than one dst extents.
+@@ -97,7 +103,12 @@ bool ABGenerator::FragmentOperations(const PayloadVersion& version,
+       }
+       if (IsAReplaceOperation(aop.op.type())) {
+         TEST_AND_RETURN_FALSE(SplitAReplaceOp(
+-            version, aop, target_part_path, &fragmented_aops, blob_file));
++            version,
++            aop,
++            target_part_path,
++            &fragmented_aops,
++            blob_file,
++            disable_replace_compression));
+         continue;
+       }
+     }
+@@ -162,7 +173,8 @@ bool ABGenerator::SplitAReplaceOp(const PayloadVersion& version,
+                                   const AnnotatedOperation& original_aop,
+                                   const string& target_part_path,
+                                   vector<AnnotatedOperation>* result_aops,
+-                                  BlobFileWriter* blob_file) {
++                                  BlobFileWriter* blob_file,
++                                  bool disable_replace_compression) {
+   InstallOperation original_op = original_aop.op;
+   TEST_AND_RETURN_FALSE(IsAReplaceOperation(original_op.type()));
+   const bool is_replace = original_op.type() == InstallOperation::REPLACE;
+@@ -186,8 +198,14 @@ bool ABGenerator::SplitAReplaceOp(const PayloadVersion& version,
+     new_aop.op = new_op;
+     new_aop.name =
+         android::base::StringPrintf("%s:%d", original_aop.name.c_str(), i);
+-    TEST_AND_RETURN_FALSE(
+-        AddDataAndSetType(&new_aop, version, target_part_path, blob_file));
++    // A raw fragment already refers to the original, contiguous blob.
++    if (!is_replace || !disable_replace_compression) {
++      TEST_AND_RETURN_FALSE(AddDataAndSetType(&new_aop,
++                                              version,
++                                              target_part_path,
++                                              blob_file,
++                                              disable_replace_compression));
++    }
+ 
+     result_aops->push_back(new_aop);
+   }
+@@ -198,7 +216,8 @@ bool ABGenerator::MergeOperations(vector<AnnotatedOperation>* aops,
+                                   const PayloadVersion& version,
+                                   size_t chunk_blocks,
+                                   const string& target_part_path,
+-                                  BlobFileWriter* blob_file) {
++                                  BlobFileWriter* blob_file,
++                                  bool disable_replace_compression) {
+   vector<AnnotatedOperation> new_aops;
+   for (const AnnotatedOperation& curr_aop : *aops) {
+     if (new_aops.empty()) {
+@@ -255,8 +274,11 @@ bool ABGenerator::MergeOperations(vector<AnnotatedOperation>* aops,
+   for (AnnotatedOperation& curr_aop : new_aops) {
+     if (curr_aop.op.data_length() == 0 &&
+         IsAReplaceOperation(curr_aop.op.type())) {
+-      TEST_AND_RETURN_FALSE(
+-          AddDataAndSetType(&curr_aop, version, target_part_path, blob_file));
++      TEST_AND_RETURN_FALSE(AddDataAndSetType(&curr_aop,
++                                              version,
++                                              target_part_path,
++                                              blob_file,
++                                              disable_replace_compression));
+     }
+   }
+ 
+@@ -267,7 +289,8 @@ bool ABGenerator::MergeOperations(vector<AnnotatedOperation>* aops,
+ bool ABGenerator::AddDataAndSetType(AnnotatedOperation* aop,
+                                     const PayloadVersion& version,
+                                     const string& target_part_path,
+-                                    BlobFileWriter* blob_file) {
++                                    BlobFileWriter* blob_file,
++                                    bool disable_replace_compression) {
+   TEST_AND_RETURN_FALSE(IsAReplaceOperation(aop->op.type()));
+ 
+   vector<Extent> dst_extents;
+@@ -279,7 +302,12 @@ bool ABGenerator::AddDataAndSetType(AnnotatedOperation* aop,
+   brillo::Blob blob;
+   InstallOperation::Type op_type;
+   TEST_AND_RETURN_FALSE(
+-      diff_utils::GenerateBestFullOperation(data, version, &blob, &op_type));
++      diff_utils::GenerateBestFullOperation(data,
++                                            version,
++                                            &blob,
++                                            &op_type,
++                                            /*enable_replace_zstd=*/false,
++                                            disable_replace_compression));
+ 
+   // If the operation doesn't point to a data blob or points to a data blob of
+   // a different type then we add it.
+diff --git a/payload_generator/ab_generator.h b/payload_generator/ab_generator.h
+index 63a40e92e6bcbc82c566835d8e070c7d6b343c17..022ed0fb21a0c6b70e9c7f706ad76ba0476107ec 100644
+--- a/payload_generator/ab_generator.h
++++ b/payload_generator/ab_generator.h
+@@ -60,11 +60,13 @@ class ABGenerator : public OperationsGenerator {
+   // BSDIFF and SOURCE_BSDIFF, PUFFDIFF and BROTLI_BSDIFF operations.  The
+   // |target_part_path| is the filename of the new image, where the destination
+   // extents refer to. The blobs of the operations in |aops| should reference
+-  // |blob_file|. |blob_file| are updated if needed.
++  // |blob_file|. |blob_file| are updated if needed. Preserve the caller's
++  // replacement compression policy when splitting or merging operations.
+   static bool FragmentOperations(const PayloadVersion& version,
+                                  std::vector<AnnotatedOperation>* aops,
+                                  const std::string& target_part_path,
+-                                 BlobFileWriter* blob_file);
++                                 BlobFileWriter* blob_file,
++                                 bool disable_replace_compression = false);
+ 
+   // Takes a vector of AnnotatedOperations |aops| and sorts them by the first
+   // start block in their destination extents. Sets |aops| to a vector of the
+@@ -92,7 +94,8 @@ class ABGenerator : public OperationsGenerator {
+                               const AnnotatedOperation& original_aop,
+                               const std::string& target_part,
+                               std::vector<AnnotatedOperation>* result_aops,
+-                              BlobFileWriter* blob_file);
++                              BlobFileWriter* blob_file,
++                              bool disable_replace_compression = false);
+ 
+   // Takes a sorted (by first destination extent) vector of operations |aops|
+   // and merges SOURCE_COPY, REPLACE, REPLACE_BZ and REPLACE_XZ, operations in
+@@ -107,7 +110,8 @@ class ABGenerator : public OperationsGenerator {
+                               const PayloadVersion& version,
+                               size_t chunk_blocks,
+                               const std::string& target_part,
+-                              BlobFileWriter* blob_file);
++                              BlobFileWriter* blob_file,
++                              bool disable_replace_compression = false);
+ 
+   // Takes a vector of AnnotatedOperations |aops|, adds source hash to all
+   // operations that have src_extents.
+@@ -125,7 +129,8 @@ class ABGenerator : public OperationsGenerator {
+   static bool AddDataAndSetType(AnnotatedOperation* aop,
+                                 const PayloadVersion& version,
+                                 const std::string& target_part_path,
+-                                BlobFileWriter* blob_file);
++                                BlobFileWriter* blob_file,
++                                bool disable_replace_compression = false);
+ 
+   DISALLOW_COPY_AND_ASSIGN(ABGenerator);
+ };
+diff --git a/payload_generator/ab_generator_unittest.cc b/payload_generator/ab_generator_unittest.cc
+index a7a964ce27fb15883eec77ddaa72c2186161fdfd..9cf46117b34c300946bcf5c7cc3611df5a4ea493 100644
+--- a/payload_generator/ab_generator_unittest.cc
++++ b/payload_generator/ab_generator_unittest.cc
+@@ -50,7 +50,8 @@ bool ExtentEquals(const Extent& ext,
+ 
+ // Tests splitting of a REPLACE/REPLACE_XZ operation.
+ void TestSplitReplaceOrReplaceXzOperation(InstallOperation::Type orig_type,
+-                                          bool compressible) {
++                                          bool compressible,
++                                          bool raw = false) {
+   const size_t op_ex1_start_block = 2;
+   const size_t op_ex1_num_blocks = 2;
+   const size_t op_ex2_start_block = 6;
+@@ -118,12 +119,14 @@ void TestSplitReplaceOrReplaceXzOperation(InstallOperation::Type orig_type,
+   vector<AnnotatedOperation> result_ops;
+   PayloadVersion version(kBrilloMajorPayloadVersion,
+                          kSourceMinorPayloadVersion);
+-  ASSERT_TRUE(ABGenerator::SplitAReplaceOp(
+-      version, aop, part_file.path(), &result_ops, &blob_file));
++  result_ops.push_back(aop);
++  ASSERT_TRUE(ABGenerator::FragmentOperations(
++      version, &result_ops, part_file.path(), &blob_file, raw));
+ 
+   // Check the result.
+   InstallOperation::Type expected_type =
+-      compressible ? InstallOperation::REPLACE_XZ : InstallOperation::REPLACE;
++      compressible && !raw ? InstallOperation::REPLACE_XZ
++                           : InstallOperation::REPLACE;
+ 
+   ASSERT_EQ(2U, result_ops.size());
+ 
+@@ -140,7 +143,7 @@ void TestSplitReplaceOrReplaceXzOperation(InstallOperation::Type orig_type,
+       part_data.begin() + op_ex1_offset,
+       part_data.begin() + op_ex1_offset + op_ex1_size);
+   brillo::Blob first_expected_blob;
+-  if (compressible) {
++  if (compressible && !raw) {
+     ASSERT_TRUE(XzCompress(first_expected_data, &first_expected_blob));
+   } else {
+     first_expected_blob = first_expected_data;
+@@ -170,7 +173,7 @@ void TestSplitReplaceOrReplaceXzOperation(InstallOperation::Type orig_type,
+       part_data.begin() + op_ex2_offset,
+       part_data.begin() + op_ex2_offset + op_ex2_size);
+   brillo::Blob second_expected_blob;
+-  if (compressible) {
++  if (compressible && !raw) {
+     ASSERT_TRUE(XzCompress(second_expected_data, &second_expected_blob));
+   } else {
+     second_expected_blob = second_expected_data;
+@@ -192,14 +195,15 @@ void TestSplitReplaceOrReplaceXzOperation(InstallOperation::Type orig_type,
+   EXPECT_EQ(second_op.data_offset() + second_op.data_length(),
+             static_cast<uint64_t>(data_file_size));
+   // If we split a REPLACE into multiple ones, ensure reuse of preexisting blob.
+-  if (!compressible && orig_type == InstallOperation::REPLACE) {
++  if ((!compressible || raw) && orig_type == InstallOperation::REPLACE) {
+     EXPECT_EQ(0U, first_op.data_offset());
+   }
+ }
+ 
+ // Tests merging of REPLACE/REPLACE_XZ operations.
+ void TestMergeReplaceOrReplaceXzOperations(InstallOperation::Type orig_type,
+-                                           bool compressible) {
++                                           bool compressible,
++                                           bool raw = false) {
+   const size_t first_op_num_blocks = 1;
+   const size_t second_op_num_blocks = 2;
+   const size_t total_op_num_blocks = first_op_num_blocks + second_op_num_blocks;
+@@ -280,11 +284,12 @@ void TestMergeReplaceOrReplaceXzOperations(InstallOperation::Type orig_type,
+   PayloadVersion version(kBrilloMajorPayloadVersion,
+                          kSourceMinorPayloadVersion);
+   EXPECT_TRUE(ABGenerator::MergeOperations(
+-      &aops, version, 5, part_file.path(), &blob_file));
++      &aops, version, 5, part_file.path(), &blob_file, raw));
+ 
+   // Check the result.
+   InstallOperation::Type expected_op_type =
+-      compressible ? InstallOperation::REPLACE_XZ : InstallOperation::REPLACE;
++      compressible && !raw ? InstallOperation::REPLACE_XZ
++                           : InstallOperation::REPLACE;
+   EXPECT_EQ(1U, aops.size());
+   InstallOperation new_op = aops[0].op;
+   EXPECT_EQ(expected_op_type, new_op.type());
+@@ -298,7 +303,7 @@ void TestMergeReplaceOrReplaceXzOperations(InstallOperation::Type orig_type,
+   brillo::Blob expected_data(part_data.begin(),
+                              part_data.begin() + total_op_size);
+   brillo::Blob expected_blob;
+-  if (compressible) {
++  if (compressible && !raw) {
+     ASSERT_TRUE(XzCompress(expected_data, &expected_blob));
+   } else {
+     expected_blob = expected_data;
+@@ -379,6 +384,11 @@ TEST_F(ABGeneratorTest, SplitSourceCopyTest) {
+   EXPECT_EQ(3U, third_op.dst_extents(0).num_blocks());
+ }
+ 
++TEST_F(ABGeneratorTest, FragmentPreservesDisabledCompression) {
++  TestSplitReplaceOrReplaceXzOperation(InstallOperation::REPLACE, true, true);
++  TestSplitReplaceOrReplaceXzOperation(InstallOperation::REPLACE_XZ, true, true);
++}
++
+ TEST_F(ABGeneratorTest, SplitReplaceTest) {
+   TestSplitReplaceOrReplaceXzOperation(InstallOperation::REPLACE, false);
+ }
+@@ -479,6 +489,11 @@ TEST_F(ABGeneratorTest, MergeSourceCopyOperationsTest) {
+   EXPECT_EQ(aops[0].name, "1,2,3");
+ }
+ 
++TEST_F(ABGeneratorTest, MergePreservesDisabledCompression) {
++  TestMergeReplaceOrReplaceXzOperations(InstallOperation::REPLACE, true, true);
++  TestMergeReplaceOrReplaceXzOperations(InstallOperation::REPLACE_XZ, true, true);
++}
++
+ TEST_F(ABGeneratorTest, MergeReplaceOperationsTest) {
+   TestMergeReplaceOrReplaceXzOperations(InstallOperation::REPLACE, false);
+ }
+diff --git a/payload_generator/delta_diff_utils.cc b/payload_generator/delta_diff_utils.cc
+index c7775410627fab42f01c06ccf464b0acb51f8e0f..c501385a620759d41ead2f78987d767832a4c9b9 100644
+--- a/payload_generator/delta_diff_utils.cc
++++ b/payload_generator/delta_diff_utils.cc
+@@ -468,7 +468,11 @@ void FileDeltaProcessor::Run() {
+   }
+ 
+   if (!ABGenerator::FragmentOperations(
+-          config_.version, &file_aops_, new_part_, blob_file_)) {
++          config_.version,
++          &file_aops_,
++          new_part_,
++          blob_file_,
++          config_.disable_replace_compression)) {
+     LOG(ERROR) << "Failed to fragment operations for " << name_;
+     failed_ = true;
+     return;

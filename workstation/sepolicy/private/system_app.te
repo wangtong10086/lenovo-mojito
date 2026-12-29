@@ -1,0 +1,14 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Allow MojitoExtDisplay (platform-signed system_app) to read/write its shared IPC
+# state & command files under /data/misc/mojito/extdisplay/ipc/ (mojito_extdisplay_data_file).
+# Zero daemon access to app_data_file is required.
+#
+
+allow system_app mojito_linux_data_file:dir search;
+allow system_app mojito_extdisplay_data_file:dir create_dir_perms;
+allow system_app mojito_extdisplay_data_file:file create_file_perms;
+allow system_app mojito_extdisplay_data_file:sock_file rw_file_perms;
+allow system_app mojito_extdisplay:unix_stream_socket connectto;

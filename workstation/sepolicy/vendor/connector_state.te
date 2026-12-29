@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Only DSI-1/status and DP-1/enabled used vendor_sysfs_graphics. Keep the
+# existing Android readers and writers for these two connector attributes.
+# The panel's enabled bit and EDID were generic sysfs, not display controls.
+type vendor_mojito_connector_state, fs_type, sysfs_type;
+type vendor_mojito_panel_info, fs_type, sysfs_type;
+
+allow {
+    hal_camera_default
+    hal_lineage_livedisplay_sysfs
+    mojito_extdisplay
+    qsguard
+    vendor_dolby_dvs
+    vendor_hal_usb_qti
+    vendor_mmi_sys
+    vendor_qcc_trd_2
+    vendor_qguard
+    userdebug_or_eng(`vendor_ppat_stats')
+} vendor_mojito_connector_state:file r_file_perms;
+allow {
+    hal_graphics_composer
+    hal_light
+    hal_power_default
+    surfaceflinger
+    system_server
+    tee
+    vendor_hal_perf
+    vendor_hal_poweroptservice_qti
+    vendor_mmi
+    vendor_qti_init_shell
+    vendor_qvrd_vndr
+    vendor_thermal-engine
+} vendor_mojito_connector_state:file rw_file_perms;
+allow { init vendor_qti_init_shell } vendor_mojito_connector_state:file setattr;
+recovery_only(`allow recovery vendor_mojito_connector_state:file rw_file_perms;')
+
+# Read the connector attributes used by DRM discovery. No access to panel
+# controls, frame counters or other vendor_sysfs_graphics files is needed.
+allow mojito_connector_reader { vendor_mojito_connector_state vendor_mojito_panel_info }:file {
+    open read getattr
+};
+neverallow mojito_connector_reader {
+    vendor_mojito_connector_state vendor_mojito_panel_info vendor_sysfs_graphics
+}:file { write append setattr };

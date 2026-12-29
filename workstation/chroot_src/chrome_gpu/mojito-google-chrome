@@ -1,0 +1,319 @@
+#!/bin/bash
+# Keep Chrome's display driver selection local to the browser. The upstream
+# launcher must still set up its own sandbox, profile and update integration.
+if [ ! -x /opt/google/chrome/google-chrome ]; then
+    if [ -x /usr/bin/chromium ]; then
+        exec /usr/bin/chromium "$@"
+    elif [ -x /usr/bin/firefox-esr ]; then
+        exec /usr/bin/firefox-esr "$@"
+    fi
+    echo "Google Chrome is not installed." >&2
+    exit 127
+fi
+
+# Split a flags.conf line into _LINE_TOKENS without eval, preserving quoted values
+# and ignoring blank lines or unquoted # comments.
+parse_conf_line() {
+    local line="$1"
+    local len=${#line}
+    local i=0 ch next
+    local tok="" has_tok=0 in_sq=0 in_dq=0
+
+    _LINE_TOKENS=()
+    while [ "${i}" -lt "${len}" ]; do
+        ch="${line:i:1}"
+        if [ "${in_sq}" -eq 1 ]; then
+            if [ "${ch}" = "'" ]; then
+                in_sq=0
+            else
+                tok+="${ch}"
+            fi
+        elif [ "${in_dq}" -eq 1 ]; then
+            if [ "${ch}" = '"' ]; then
+                in_dq=0
+            elif [ "${ch}" = "\\" ] && [ $((i + 1)) -lt "${len}" ]; then
+                next="${line:i+1:1}"
+                if [ "${next}" = '"' ] || [ "${next}" = "\\" ]; then
+                    tok+="${next}"
+                    i=$((i + 1))
+                else
+                    tok+="${ch}"
+                fi
+            else
+                tok+="${ch}"
+            fi
+        else
+            case "${ch}" in
+                [[:space:]])
+                    if [ "${has_tok}" -eq 1 ]; then
+                        _LINE_TOKENS+=("${tok}")
+                        tok=""
+                        has_tok=0
+                    fi
+                    ;;
+                "'")
+                    in_sq=1
+                    has_tok=1
+                    ;;
+                '"')
+                    in_dq=1
+                    has_tok=1
+                    ;;
+                "\\")
+                    if [ $((i + 1)) -lt "${len}" ]; then
+                        i=$((i + 1))
+                        tok+="${line:i:1}"
+                        has_tok=1
+                    fi
+                    ;;
+                '#')
+                    if [ "${has_tok}" -eq 0 ]; then
+                        break
+                    fi
+                    tok+="${ch}"
+                    ;;
+                *)
+                    tok+="${ch}"
+                    has_tok=1
+                    ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+
+    if [ "${has_tok}" -eq 1 ]; then
+        _LINE_TOKENS+=("${tok}")
+    fi
+}
+
+# Append comma-separated feature names into the named array without duplicates.
+add_features_csv() {
+    local -n _adf_target="$1"
+    local csv="$2"
+    local _old_ifs="$IFS"
+    local item existing dup
+    local -a items=()
+
+    IFS=','
+    read -ra items <<< "${csv}"
+    IFS="$_old_ifs"
+
+    for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ -n "${item}" ] || continue
+        dup=0
+        for existing in "${_adf_target[@]}"; do
+            if [ "${existing}" = "${item}" ]; then
+                dup=1
+                break
+            fi
+        done
+        if [ "${dup}" -eq 0 ]; then
+            _adf_target+=("${item}")
+        fi
+    done
+}
+
+join_by_comma() {
+    local -n _jbc_arr="$1"
+    local _old_ifs="$IFS"
+    IFS=','
+    _JOINED_CSV="${_jbc_arr[*]}"
+    IFS="$_old_ifs"
+}
+
+CONF_FILES=("/etc/mojito-chrome-flags.conf")
+_user_cfg_dir="${XDG_CONFIG_HOME:-}"
+if [ -z "${_user_cfg_dir}" ] && [ -n "${HOME:-}" ]; then
+    _user_cfg_dir="${HOME}/.config"
+fi
+if [ -n "${_user_cfg_dir}" ]; then
+    CONF_FILES+=("${_user_cfg_dir}/chrome-flags.conf")
+fi
+unset _user_cfg_dir
+
+FLAGS=()
+ENABLE=()
+DISABLE=()
+OZONE=
+CUSTOM_GPU=0
+HEADLESS=0
+WAYLAND_IME=0
+RENDER_NODE=0
+
+collect_flag() {
+    case "$1" in
+        --enable-features=*) add_features_csv ENABLE "${1#*=}"; return ;;
+        --disable-features=*) add_features_csv DISABLE "${1#*=}"; return ;;
+        --headless|--headless=*|--version|--product-version|--help) HEADLESS=1 ;;
+        --ozone-platform=*) OZONE="${1#*=}" ;;
+        --ozone-platform|--ozone-platform-hint*) OZONE=custom ;;
+        --enable-wayland-ime) WAYLAND_IME=1 ;;
+        --render-node-override|--render-node-override=*) RENDER_NODE=1 ;;
+        --disable-gpu|--disable-gpu-compositing|--disable-vulkan|--disable-gpu-rasterization|\
+        --use-gl=*|--use-angle=*|--use-vulkan=*|--disable-software-rasterizer|\
+        --gpu-sandbox-start-early|--ignore-gpu-blocklist|--ignore-gpu-blocklist=*) CUSTOM_GPU=1 ;;
+    esac
+    FLAGS+=("$1")
+}
+
+for file in "${CONF_FILES[@]}"; do
+    [[ -r $file && -f $file ]] || continue
+    while IFS= read -r line || [[ -n $line ]]; do
+        parse_conf_line "${line%$'\r'}"
+        for token in "${_LINE_TOKENS[@]}"; do
+            collect_flag "$token"
+        done
+    done < "$file"
+done
+# Keep arguments after the terminator literal, including feature-looking URLs.
+while (( $# )); do
+    if [[ $1 == -- ]]; then
+        FLAGS+=("$@")
+        break
+    fi
+    collect_flag "$1"
+    shift
+done
+for feature in "${ENABLE[@]}"; do
+    case "$feature" in
+        DefaultANGLEVulkan*|VulkanFromANGLE*) CUSTOM_GPU=1 ;;
+    esac
+done
+for feature in "${DISABLE[@]}"; do
+    case "$feature" in
+        Vulkan|Vulkan:*|Vulkan\<*) CUSTOM_GPU=1 ;;
+    esac
+done
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d /tmp/xdg-runtime-droid ]; then
+    export XDG_RUNTIME_DIR="/tmp/xdg-runtime-droid"
+fi
+
+_mojito_backend="${MOJITO_DESKTOP_BACKEND:-}"
+if [ -z "${_mojito_backend}" ] && [ -r /etc/mojito-desktop-backend ]; then
+    _mojito_backend="$(tr -d ' \t\r\n' </etc/mojito-desktop-backend 2>/dev/null || true)"
+fi
+_mojito_backend="${_mojito_backend:-wayland-hwc}"
+
+WAYLAND_ACTIVE=0
+if [ "${_mojito_backend}" != "x11-vnc" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/wayland-0" ]; then
+    WAYLAND_ACTIVE=1
+fi
+unset _mojito_backend
+
+if (( ! HEADLESS )); then
+    export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-KDE}"
+    export KDE_FULL_SESSION="${KDE_FULL_SESSION:-true}"
+    export KDE_SESSION_VERSION="${KDE_SESSION_VERSION:-6}"
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+    fi
+fi
+
+if (( WAYLAND_ACTIVE && ! HEADLESS )); then
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+    export XDG_SESSION_TYPE=wayland
+
+    if [ -z "${XAUTHORITY:-}" ]; then
+        _newest_xauth=""
+        for _xf in "${XDG_RUNTIME_DIR}"/xauth_*; do
+            if [ ! -r "${_xf}" ] || [ ! -f "${_xf}" ]; then
+                continue
+            fi
+            if [ -z "${_newest_xauth}" ] || [ "${_xf}" -nt "${_newest_xauth}" ]; then
+                _newest_xauth="${_xf}"
+            fi
+        done
+        if [ -n "${_newest_xauth}" ]; then
+            export XAUTHORITY="${_newest_xauth}"
+        fi
+        unset _newest_xauth _xf
+    fi
+fi
+
+mojito_layer3_ready() {
+    [[ -r /dev/dri/renderD129 && -w /dev/dri/renderD129 && ! -d /dev/dri/renderD129 &&
+       ! -e /dev/dri/card0 && ! -e /dev/dri/renderD128 &&
+       -r /etc/glvnd/egl_vendor.d/10_mojito.json &&
+       -r /etc/vulkan/icd.d/freedreno_icd.aarch64.json &&
+       -r /usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so &&
+       ! -e /etc/mojito-kwin-software && ! -e /etc/mojito-kwin-no-dmabuf &&
+       ! -e /etc/mojito-chromium-software && "${MOJITO_CHROMIUM_SOFTWARE:-0}" != 1 ]]
+}
+
+DEFAULTS=()
+if (( ! HEADLESS && WAYLAND_ACTIVE )); then
+    if [[ ! -d /dev/shm || ! -w /dev/shm || ! -x /dev/shm ]]; then
+        DEFAULTS+=(--disable-dev-shm-usage)
+    fi
+    # shellcheck source=/dev/null
+    if [[ -z $OZONE && $CUSTOM_GPU == 0 ]] && mojito_layer3_ready; then
+        # Layer 3 virtual DRM renderD129 zero-config path:
+        # GBM (mojito_gbm.so), GLVND EGL (10_mojito.json), Turnip Vulkan
+        # (226:129), KWin zwp_linux_dmabuf_v1 v4, and VA-API Iris3
+        # (mojito_drv_video.so) are all auto-discovered without legacy
+        # Layer 1/2 env overrides.
+        unset LIBGL_ALWAYS_SOFTWARE MOJITO_HWC_NO_DRM LP_NUM_THREADS \
+              VK_DRIVER_FILES VK_ICD_FILENAMES ENABLE_MOJITO_DRM_LAYER \
+              MOJITO_VK_DMABUF_WSI __EGL_VENDOR_LIBRARY_FILENAMES \
+              __GLX_VENDOR_LIBRARY_NAME MESA_VK_WSI_DEBUG MOJITO_WSI_DMA \
+              MOJITO_X11_SHM LIBGL_KOPPER_DRI2 GALLIUM_DRIVER \
+              MESA_LOADER_DRIVER_OVERRIDE LIBVA_DRIVERS_PATH
+        if [[ ${MOJITO_CHROME_VULKAN:-0} == 1 ]]; then
+            # Official Chrome 159 rejects --ozone-platform=wayland with Vulkan and its
+            # bundled ANGLE Vulkan spawns CleanUpThread pre-seccomp. Route the Vulkan/WebGPU
+            # opt-in through Xwayland Glamor DRI3 with ANGLE gl-egl + native Vulkan so
+            # Seccomp=2, native Turnip WebGPU, and zero-copy VA-API all stay active.
+            export DISPLAY="${DISPLAY:-:0}"
+            export GTK_IM_MODULE="${GTK_IM_MODULE:-fcitx}"
+            export XMODIFIERS="${XMODIFIERS:-@im=fcitx}"
+            DEFAULTS+=(--ozone-platform=x11 --use-gl=angle --use-angle=gl-egl --use-vulkan=native)
+            if (( RENDER_NODE == 0 )); then
+                DEFAULTS+=(--render-node-override=/dev/dri/renderD129)
+            fi
+            add_features_csv ENABLE "AcceleratedVideoDecoder,AcceleratedVideoDecodeLinuxGL,VaapiIgnoreDriverChecks,Vulkan"
+        else
+            # Default native Wayland: unset DISPLAY so Vulkan/Mesa device
+            # selection never touches or blocks on lazy Xwayland.
+            unset DISPLAY
+            DEFAULTS+=(--ozone-platform=wayland)
+            if (( WAYLAND_IME == 0 )); then
+                DEFAULTS+=(--enable-wayland-ime)
+            fi
+            if (( RENDER_NODE == 0 )); then
+                DEFAULTS+=(--render-node-override=/dev/dri/renderD129)
+            fi
+            add_features_csv ENABLE "AcceleratedVideoDecoder,AcceleratedVideoDecodeLinuxGL,VaapiIgnoreDriverChecks"
+        fi
+    elif [[ -z $OZONE && $CUSTOM_GPU == 0 && $WAYLAND_IME == 0 &&
+          -r /usr/local/lib/mojito-chrome-mesa/env.sh ]] &&
+       . /usr/local/lib/mojito-chrome-mesa/env.sh && DISPLAY="${DISPLAY:-:0}" mojito_chrome_kgsl; then
+        export DISPLAY="${DISPLAY:-:0}"
+        DEFAULTS+=(--ozone-platform=x11 --use-gl=angle --use-angle=gl-egl --use-vulkan=native)
+        add_features_csv ENABLE Vulkan
+    else
+        [[ -n $OZONE ]] || DEFAULTS+=(--ozone-platform=wayland)
+        if [[ ${OZONE:-wayland} == x11 || $OZONE == custom ]]; then
+            export DISPLAY="${DISPLAY:-:0}"
+        else
+            unset DISPLAY
+        fi
+        if [[ ${OZONE:-wayland} == wayland && $WAYLAND_IME == 0 ]]; then
+            DEFAULTS+=(--enable-wayland-ime)
+        fi
+        if (( ! CUSTOM_GPU )) && [[ ${MOJITO_HWC_NO_DRM:-0} == 1 ]] && ! mojito_layer3_ready; then
+            DEFAULTS+=(--disable-gpu --disable-gpu-compositing)
+        fi
+    fi
+fi
+if (( ${#ENABLE[@]} )); then
+    join_by_comma ENABLE
+    DEFAULTS+=("--enable-features=${_JOINED_CSV}")
+fi
+if (( ${#DISABLE[@]} )); then
+    join_by_comma DISABLE
+    DEFAULTS+=("--disable-features=${_JOINED_CSV}")
+fi
+exec /opt/google/chrome/google-chrome "${DEFAULTS[@]}" "${FLAGS[@]}"

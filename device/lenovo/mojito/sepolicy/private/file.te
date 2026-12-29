@@ -1,0 +1,7 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+type dataext_file, file_type;
+type sysfs_pen_hall, fs_type, sysfs_type;

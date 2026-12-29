@@ -1,0 +1,144 @@
+#!/system/bin/sh
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lenovo Legion Y900 13 (mojito, SM8750P) Universal USB-C Dock Control CLI
+# Pure sysfs + /dev/drm_dp_aux* interface (ZERO debugfs, ZERO Magisk, ZERO /data/adb).
+#
+# Usage: mojito-dock-ctl <status|quirks|set|reset-learned|modes|diag>
+#
+
+set -u
+
+STATE_DIR="${DP_STATE_DIR:-/data/misc/mojito/extdisplay}"
+IPC_DIR="${STATE_DIR}/ipc"
+SYS_QUIRKS_FILE="${DP_SYS_QUIRKS_FILE:-/system_ext/etc/mojito/dock_quirks.conf}"
+USER_QUIRKS_FILE="${STATE_DIR}/dock_quirks.conf"
+LEARNED_QUIRKS_FILE="${STATE_DIR}/dock_learned_quirks.conf"
+DP_STATE_FILE="${STATE_DIR}/dp_guard.state"
+DP_RELOAD_FILE="${STATE_DIR}/dp_guard.reload"
+DP_SYSFS_DIR="/sys/devices/platform/soc/af54000.qcom,dp_display"
+DRM_DP_DIR="/sys/class/drm/card0-DP-1"
+
+read_kv() {
+    [ -r "$DP_STATE_FILE" ] || return 0
+    awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$DP_STATE_FILE" 2>/dev/null
+}
+
+notify_dp_guard() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s %s\n' "${1:-reload}" "$(date +%s 2>/dev/null || echo 0)" > "$DP_RELOAD_FILE" 2>/dev/null || true
+}
+
+cmd_status() {
+    echo "=== Lenovo Legion Y900 13 (mojito, SM8750P) USB-C DP Status ==="
+    if [ -r "$DP_STATE_FILE" ]; then
+        cat "$DP_STATE_FILE"
+    else
+        echo "dp_guard.state not yet populated (check init.svc.mojito_dp_guard)"
+    fi
+    echo "--- DRM card0-DP-1 ---"
+    local dp_st dp_en
+    dp_st="$(head -c 64 "${DRM_DP_DIR}/status" 2>/dev/null | tr -d '\r\n' || true)"
+    dp_en="$(head -c 64 "${DRM_DP_DIR}/enabled" 2>/dev/null | tr -d '\r\n' || true)"
+    printf 'status=%s enabled=%s\n' "${dp_st:-unavailable}" "${dp_en:-unavailable}"
+    echo "--- SM8750P af54000.qcom,dp_display ---"
+    for n in prefer_mode mode_index lanes_count hpd_sim; do
+        [ -r "${DP_SYSFS_DIR}/${n}" ] || continue
+        if [ "$dp_st" != "connected" ] && { [ "$n" = "prefer_mode" ] || [ "$n" = "hpd_sim" ]; }; then
+            printf '%s=(disconnected)\n' "$n"
+            continue
+        fi
+        printf '%s=%s\n' "$n" "$(head -c 256 "${DP_SYSFS_DIR}/${n}" 2>/dev/null | tr -d '\r\n' || true)"
+    done
+}
+
+cmd_quirks() {
+    for f in "$SYS_QUIRKS_FILE" "$USER_QUIRKS_FILE" "$LEARNED_QUIRKS_FILE"; do
+        echo "=== $f ==="
+        if [ -r "$f" ]; then
+            grep -v '^[[:space:]]*#' "$f" | grep -v '^[[:space:]]*$' || echo "(empty)"
+        else
+            echo "(absent)"
+        fi
+    done
+}
+
+cmd_set() {
+    if [ "$#" -lt 2 ]; then
+        echo "Usage: mojito-dock-ctl set <dock_key|current> <key=val> [<key=val> ...]" >&2
+        exit 1
+    fi
+    local key="$1"
+    shift
+    if [ "$key" = "current" ]; then
+        key="$(read_kv dock_key)"
+        if [ -z "$key" ] || [ "$key" = "none" ]; then
+            echo "No active dock detected in ${DP_STATE_FILE}" >&2
+            exit 1
+        fi
+    fi
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    local tmp="${LEARNED_QUIRKS_FILE}.tmp.$$"
+    {
+        printf '# Auto-learned & mojito-dock-ctl per-dock overrides (highest precedence)\n'
+        if [ -r "$LEARNED_QUIRKS_FILE" ]; then
+            grep -v "^${key}[[:space:]]" "$LEARNED_QUIRKS_FILE" | grep -v '^# Auto-learned' || true
+        fi
+        printf '%s %s\n' "$key" "$*"
+    } > "$tmp" && mv -f "$tmp" "$LEARNED_QUIRKS_FILE"
+    notify_dp_guard "reload"
+    echo "Updated ${LEARNED_QUIRKS_FILE} for ${key} and signaled mojito-dp-guard."
+}
+
+cmd_reset_learned() {
+    rm -f "$LEARNED_QUIRKS_FILE"
+    notify_dp_guard "reload"
+    echo "Cleared ${LEARNED_QUIRKS_FILE} and signaled mojito-dp-guard."
+}
+
+cmd_modes() {
+    if [ "${1:-}" = "set" ] && [ -n "${2:-}" ]; then
+        mkdir -p "$IPC_DIR" 2>/dev/null || true
+        local tmp="${IPC_DIR}/cmd.tmp.$$"
+        printf 'seq=%s\ntarget_mode=%s\n' "$(date +%s)_$$" "$2" > "$tmp" && mv -f "$tmp" "${IPC_DIR}/cmd"
+        echo "Requested target_mode=$2 via ${IPC_DIR}/cmd"
+        return 0
+    fi
+    echo "=== Supported Modes (${DRM_DP_DIR}/modes) ==="
+    if [ -r "${DRM_DP_DIR}/modes" ]; then
+        cat "${DRM_DP_DIR}/modes"
+    else
+        echo "(no active DP sink)"
+    fi
+    echo "Tip: mojito-dock-ctl modes set auto | mojito-dock-ctl modes set 2560x1440@60"
+}
+
+cmd_diag() {
+    cmd_status
+    echo "--- /dev/drm_dp_aux* ---"
+    ls -l /dev/drm_dp_aux* 2>/dev/null || echo "(none)"
+    echo "--- USB Type-C & Devices ---"
+    ls /sys/class/typec/ 2>/dev/null || true
+    for d in /sys/bus/usb/devices/*; do
+        [ -r "${d}/idVendor" ] && [ -r "${d}/idProduct" ] || continue
+        printf '%s: %s:%s %s\n' "$(basename "$d")" \
+            "$(cat "${d}/idVendor" 2>/dev/null)" \
+            "$(cat "${d}/idProduct" 2>/dev/null)" \
+            "$(cat "${d}/product" 2>/dev/null || true)"
+    done
+}
+
+case "${1:-status}" in
+    status) cmd_status ;;
+    quirks) cmd_quirks ;;
+    set) shift; cmd_set "$@" ;;
+    reset-learned) cmd_reset_learned ;;
+    modes) shift; cmd_modes "$@" ;;
+    diag) cmd_diag ;;
+    *)
+        echo "Usage: mojito-dock-ctl <status|quirks|set|reset-learned|modes|diag>" >&2
+        exit 1
+        ;;
+esac

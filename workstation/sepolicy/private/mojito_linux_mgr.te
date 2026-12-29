@@ -1,0 +1,466 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Domain 1: mojito_linux_mgr
+# Pure-native zero-Magisk Debian 13 arm64 chroot manager & on-demand GUI supervisor.
+# Owns:
+#   - /system_ext/bin/mojito-linux-setup (loop-dio mount /data/misc/mojito/linux/root_part -> /mnt/deb_root)
+#   - /system_ext/bin/start-mojito-gui.sh (kwin_wayland_mojito, PipeWire bridge, input-mux, dbus-bridge)
+#
+# NOTE: Requires the minimal 2-line A17 neverallow exemption in a17-patches/system_sepolicy_mojito_linux.patch
+#       (identical pattern to AOSP's own `-dexopt_chroot_setup` for filesystem mount & proc mounton).
+#
+
+# Type `mojito_linux_mgr` is declared in system/sepolicy/private/mojito_linux_mgr.te
+# so plat_sepolicy.cil resolves `-mojito_linux_mgr` in system/sepolicy/private/domain.te.
+typeattribute mojito_linux_mgr mojito_usb_sysfs_reader;
+typeattribute mojito_linux_mgr mojito_connector_reader;
+type mojito_linux_mgr_exec, system_file_type, exec_type, file_type;
+
+init_daemon_domain(mojito_linux_mgr)
+net_domain(mojito_linux_mgr)
+
+# Capabilities required for chroot mount, loop-dio, UID/GID switching (root -> droid), sudo PAM audit, cgroups, input grab,
+# memory locking (kwalletd6/libgcrypt/gpg-agent), and TTY/lease ops.
+# NOTE: dac_override / dac_read_search / mknod / sys_ptrace remain excluded per AOSP domain.te neverallows.
+allow mojito_linux_mgr self:capability {
+    audit_write
+    chown
+    fowner
+    fsetid
+    ipc_lock
+    ipc_owner
+    kill
+    lease
+    linux_immutable
+    net_admin
+    net_bind_service
+    net_raw
+    setgid
+    setpcap
+    setuid
+    sys_admin
+    sys_chroot
+    sys_nice
+    sys_resource
+    sys_tty_config
+};
+# Unprivileged user namespaces (bwrap, Codex CLI, agy, unshare -Ur, rootless podman/docker).
+# Preserves all AOSP global_capability_class_set neverallows (no dac_override, dac_read_search,
+# mknod, sys_ptrace, setfcap, or sys_rawio in cap_userns either).
+allow mojito_linux_mgr self:user_namespace create;
+allow mojito_linux_mgr self:cap_userns {
+    audit_write
+    chown
+    fowner
+    fsetid
+    ipc_lock
+    ipc_owner
+    kill
+    lease
+    linux_immutable
+    net_admin
+    net_bind_service
+    net_raw
+    setgid
+    setpcap
+    setuid
+    sys_admin
+    sys_chroot
+    sys_nice
+    sys_resource
+    sys_tty_config
+};
+allow mojito_linux_mgr self:netlink_audit_socket { create_socket_perms_no_ioctl nlmsg_relay };
+allow mojito_linux_mgr self:netlink_route_socket { nlmsg_write nlmsg };
+allowxperm mojito_linux_mgr self:netlink_route_socket nlmsg priv_route_socket_nlmsgs;
+allow mojito_linux_mgr self:netlink_generic_socket create_socket_perms_no_ioctl;
+allow mojito_linux_mgr self:netlink_netfilter_socket create_socket_perms_no_ioctl;
+allow mojito_linux_mgr self:netlink_xfrm_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write nlmsg };
+allow mojito_linux_mgr self:netlink_tcpdiag_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write nlmsg };
+allow mojito_linux_mgr self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+allow mojito_linux_mgr self:packet_socket create_socket_perms_no_ioctl;
+allowxperm mojito_linux_mgr self:{ udp_socket tcp_socket rawip_socket unix_dgram_socket } ioctl { unpriv_sock_ioctls priv_sock_ioctls };
+# Darling libsystem_kernel probes arbitrary fds with LINUX_TIOCGPTN (0x5430) in pselect()/read()
+# to detect PTY masters; only devpts:chr_file is allowed TIOCGPTN below, so silence benign non-PTY
+# probe denials without granting any socket/pipe/file ioctl permission.
+dontauditxperm mojito_linux_mgr self:{ tcp_socket udp_socket rawip_socket unix_dgram_socket fifo_file } ioctl TIOCGPTN;
+allow mojito_linux_mgr self:process { execmem getsched ptrace setsched setpgid setrlimit signal sigkill };
+allow mojito_linux_mgr self:key { create link read search setattr view write };
+userfaultfd_use(mojito_linux_mgr)
+
+# Shell & standard Android tooling used during chroot mount / fsck / sync
+allow mojito_linux_mgr shell_exec:file rx_file_perms;
+allow mojito_linux_mgr toolbox_exec:file rx_file_perms;
+allow mojito_linux_mgr fsck_exec:file rx_file_perms;
+allow mojito_linux_mgr mojito_extdisplay_exec:file rx_file_perms;
+allow mojito_linux_mgr mojito_linux_mgr_exec:file rx_file_perms;
+
+# Read-only staged Debian binaries & configs under /system_ext/share/mojito-linux/
+allow mojito_linux_mgr mojito_linux_ro_file:dir r_dir_perms;
+allow mojito_linux_mgr mojito_linux_ro_file:file r_file_perms;
+
+# Persistent rootfs image & logs under /data/misc/mojito/linux/
+allow mojito_linux_mgr system_data_file:dir search;
+allow mojito_linux_mgr mojito_linux_data_file:dir create_dir_perms;
+allow mojito_linux_mgr mojito_linux_data_file:file create_file_perms;
+
+# Loop device setup, Direct-I/O ioctl, sysfs_loop backing check, and ext4 filesystem mount onto /mnt/deb_root
+allow mojito_linux_mgr loop_control_device:chr_file rw_file_perms;
+allow mojito_linux_mgr loop_device:blk_file rw_file_perms;
+allowxperm mojito_linux_mgr loop_device:blk_file ioctl {
+    LOOP_GET_STATUS64
+    LOOP_SET_STATUS64
+    LOOP_SET_FD
+    LOOP_SET_BLOCK_SIZE
+    LOOP_SET_DIRECT_IO
+    LOOP_CLR_FD
+    LOOP_CONFIGURE
+    BLKFLSBUF
+    BLKRASET
+    # e2fsck -p checks write protection and discard semantics before
+    # journal replay. These two queries do not change the device.
+    BLKROGET
+    BLKDISCARDZEROES
+};
+allow mojito_linux_mgr proc_filesystems:file r_file_perms;
+allow mojito_linux_mgr block_device:dir r_dir_perms;
+allow mojito_linux_mgr sysfs:dir { r_dir_perms mounton };
+allow mojito_linux_mgr sysfs_loop:dir r_dir_perms;
+allow mojito_linux_mgr sysfs_loop:file r_file_perms;
+allow mojito_linux_mgr system_file:file execute_no_trans;
+allow mojito_linux_mgr tmpfs:dir { create_dir_perms mounton relabelfrom };
+allow mojito_linux_mgr tmpfs:file { create_file_perms link mounton };
+allow mojito_linux_mgr tmpfs:lnk_file create_file_perms;
+allow mojito_linux_mgr tmpfs:sock_file create_file_perms;
+allow mojito_linux_mgr tmpfs:fifo_file create_file_perms;
+# Private tmpfs/memfd domain for Darling mldr image snapshots, ARM64 JSC JIT, FEXCore JIT,
+# and Wayland/Xwayland SHM fences. tmpfs_domain() transitions newly created tmpfs/memfd files
+# to mojito_linux_mgr_tmpfs (file_type, exempted at domain.te:1965), keeping domain.te:1951 intact.
+tmpfs_domain(mojito_linux_mgr)
+allow mojito_linux_mgr mojito_linux_mgr_tmpfs:file { create_file_perms link execute execute_no_trans map mounton };
+allow mojito_linux_mgr self:memfd_file { create read write getattr map execute };
+# Allow mapping SCM_RIGHTS SHM/fence memfds (e.g., Xwayland /memfd:xshmfence or vmlauncher_app
+# buffers) passed by already-authorized peers without open/create/execute (mirrors AOSP system_server.te:26).
+allow mojito_linux_mgr appdomain_tmpfs:file { getattr read write map };
+allow mojito_linux_mgr tmpfs:filesystem { mount unmount remount getattr relabelfrom };
+allow mojito_linux_mgr mojito_ipc_fs:filesystem { mount unmount remount getattr relabelfrom relabelto };
+allow mojito_linux_mgr labeledfs:filesystem { mount unmount remount getattr relabelfrom };
+allow mojito_linux_mgr mojito_linux_fs:filesystem { mount unmount remount getattr relabelfrom relabelto };
+allow mojito_linux_mgr proc:filesystem { mount unmount getattr };
+allow mojito_linux_mgr proc:dir mounton;
+allow mojito_linux_mgr { proc_type -proc_kallsyms }:{ dir file } mounton;
+allow mojito_linux_mgr sysfs:filesystem { mount unmount getattr };
+allow mojito_linux_mgr devpts:filesystem { mount unmount getattr };
+allow mojito_linux_mgr devpts:dir { r_dir_perms mounton };
+allow mojito_linux_mgr cgroup:filesystem { mount unmount getattr };
+allow mojito_linux_mgr cgroup_v2:filesystem { mount unmount getattr };
+allow mojito_linux_mgr { cgroup cgroup_v2 }:dir mounton;
+allow mojito_linux_mgr rootfs:dir mounton;
+allow mojito_linux_mgr rootfs:filesystem unmount;
+allow mojito_linux_mgr nsfs:filesystem getattr;
+allow mojito_linux_mgr nsfs:file { getattr ioctl mounton open read };
+allowxperm mojito_linux_mgr nsfs:file ioctl { 0xb701 0xb702 0xb703 0xb704 };
+allow mojito_linux_mgr mqueue:filesystem { mount unmount remount getattr };
+allow mojito_linux_mgr mqueue:dir { create_dir_perms mounton };
+allow mojito_linux_mgr mqueue:file create_file_perms;
+
+# Allow init to mount /mnt/linux_ipc with mojito_ipc_fs + rootcontext=mojito_linux_ipc_file in post-fs-data
+allow init mojito_linux_ipc_file:dir { mounton relabelto };
+allow init tmpfs:dir relabelfrom;
+allow init mojito_ipc_fs:filesystem { mount unmount getattr relabelfrom relabelto };
+
+# The private /dev/shm tmpfs has its own mount-wide label. Keep normal
+# tmpfs_domain transitions for anonymous mappings and other filesystems.
+allow init mojito_linux_shm_fs:filesystem { mount unmount getattr relabelto };
+allow init mojito_linux_shm_file:dir { getattr search mounton relabelto };
+allow mojito_linux_shm_file mojito_linux_shm_fs:filesystem associate;
+allow mojito_linux_mgr mojito_linux_shm_fs:filesystem { mount unmount getattr };
+allow mojito_linux_mgr mojito_linux_shm_file:dir create_dir_perms;
+allow mojito_linux_mgr mojito_linux_shm_file:file { create_file_perms link };
+allow mojito_linux_mgr mojito_linux_shm_file:{ fifo_file sock_file lnk_file } create_file_perms;
+
+# QEMU & Darling Mach-O binfmt_misc: only init writes /proc/sys/fs/binfmt_misc/{register,status}
+# per coredomain.te:245; interpreter paths resolve inside the pivot_root Linux mount namespace.
+allow init proc:dir mounton;
+allow init binfmt_miscfs:filesystem { mount unmount getattr };
+allow init binfmt_miscfs:dir r_dir_perms;
+allow init binfmt_miscfs:file rw_file_perms;
+allow mojito_linux_mgr binfmt_miscfs:filesystem { mount unmount getattr };
+allow mojito_linux_mgr binfmt_miscfs:dir r_dir_perms;
+allow mojito_linux_mgr binfmt_miscfs:file getattr;
+dontaudit mojito_linux_mgr binfmt_miscfs:file r_file_perms;
+
+# Allow xattr/context labeling of /mnt/deb_root (ext4 fscontext=mojito_linux_fs,context=mojito_linux_rootfs_file)
+# and /mnt/linux_ipc (tmpfs fscontext=mojito_ipc_fs,rootcontext=mojito_linux_ipc_file)
+allow mojito_linux_rootfs_file labeledfs:filesystem associate;
+allow mojito_linux_rootfs_file mojito_linux_fs:filesystem associate;
+allow tmpfs labeledfs:filesystem associate;
+allow mojito_linux_ipc_file tmpfs:filesystem associate;
+allow mojito_linux_ipc_file mojito_ipc_fs:filesystem associate;
+allow { mojito_sysctrl mojito_extdisplay vmlauncher_app } mojito_ipc_fs:filesystem getattr;
+
+# Full read/write/execute inside the isolated Debian chroot tree (/mnt/deb_root)
+allow mojito_linux_mgr mojito_linux_rootfs_file:dir { create_dir_perms ioctl mounton };
+allowxperm mojito_linux_mgr mojito_linux_rootfs_file:dir ioctl {
+    0x5879  # FITRIM (reclaim freed blocks from sparse root_part back to Android /data)
+};
+allow mojito_linux_mgr mojito_linux_rootfs_file:file { create_file_perms ioctl link execute execute_no_trans map mounton };
+allowxperm mojito_linux_mgr mojito_linux_rootfs_file:file ioctl {
+    BTRFS_IOC_CLONE
+    FIOCLEX
+    FIONCLEX
+    FIONREAD
+    FS_IOC_FIEMAP
+    FS_IOC_FSGETXATTR
+    FS_IOC_FSSETXATTR
+    FS_IOC_GETFLAGS
+    FS_IOC_SETFLAGS
+    TCGETS2
+    TIOCGPGRP
+    TIOCGWINSZ
+};
+allow mojito_linux_mgr mojito_linux_rootfs_file:lnk_file create_file_perms;
+allow mojito_linux_mgr mojito_linux_rootfs_file:sock_file create_file_perms;
+allow mojito_linux_mgr mojito_linux_rootfs_file:fifo_file create_file_perms;
+# Kernel overlayfs mount-time whiteout probe cleanup (ovl_check_rename_whiteout -> vfs_unlink
+# on S_IFCHR(0,0) in workdir/work). Strictly excludes chr_file:rename (domain.te:762),
+# open/read/write, and CAP_MKNOD (kernel fs/namei.c:3983 exempts WHITEOUT_DEV from CAP_MKNOD).
+allow mojito_linux_mgr mojito_linux_rootfs_file:chr_file { create getattr setattr unlink };
+dontauditxperm mojito_linux_mgr mojito_linux_rootfs_file:file ioctl TIOCGPTN;
+
+# Shared tmpfs IPC (/mnt/linux_ipc <-> /mnt/deb_root/run/mojito-hwc)
+allow mojito_linux_mgr mojito_linux_ipc_file:dir { create_dir_perms mounton relabelto };
+allow mojito_linux_mgr mojito_linux_ipc_file:file create_file_perms;
+allow mojito_linux_mgr mojito_linux_ipc_file:sock_file create_file_perms;
+allow mojito_linux_mgr mojito_linux_ipc_file:lnk_file create_file_perms;
+type_transition mojito_linux_mgr mojito_linux_ipc_file:{ dir file sock_file lnk_file } mojito_linux_ipc_file;
+
+# Bind-mount shared user storage (/data/media/0 -> /mnt/deb_root/sdcard)
+allow mojito_linux_mgr media_rw_data_file:dir { create_dir_perms mounton };
+allow mojito_linux_mgr media_rw_data_file:file create_file_perms;
+
+# Traverse /mnt/user/0 to bind vold's existing FUSE view. No direct block,
+# exFAT or vfat access. Only the TF mirror service joins AID_EVERYBODY.
+allow mojito_linux_mgr mnt_user_file:dir search;
+
+# GPU (Adreno 830 KGSL), DMA-Heap / udmabuf, V4L2 Venus/Iris3 (/dev/video32-33), Input/uinput, PTYs
+allow mojito_linux_mgr gpu_device:chr_file rw_file_perms;
+allow mojito_linux_mgr gpu_device:dir r_dir_perms;
+allow mojito_linux_mgr sysfs_mojito_gpu_stats:file { getattr open read };
+neverallow mojito_linux_mgr sysfs_mojito_gpu_stats:file { write append setattr };
+# Intentional SM8750P PS_HOLD hardware safety guard:
+# Keep Linux from ever opening Android's msm_drm /dev/dri/card0 or /dev/dri/renderD128
+# (graphics_device), which belong exclusively to SurfaceFlinger/SDM and trigger an instant
+# SM8750P SMMU/PS_HOLD HARD_RESET if abused. Linux instead receives its own isolated
+# virtual DRM render node (/dev/dri/renderD129, labeled mojito_drm_device).
+neverallow mojito_linux_mgr graphics_device:dir search;
+neverallow mojito_linux_mgr graphics_device:chr_file *;
+neverallow mojito_linux_mgr { hal_graphics_composer surfaceflinger }:fd use;
+dontaudit mojito_linux_mgr graphics_device:dir search;
+dontaudit mojito_linux_mgr graphics_device:chr_file rw_file_perms;
+allow mojito_linux_mgr mojito_drm_device:chr_file rw_file_perms;
+allow mojito_linux_mgr sysfs:lnk_file r_file_perms;
+allow mojito_linux_mgr sysfs_mojito_drm:dir r_dir_perms;
+allow mojito_linux_mgr sysfs_mojito_drm:file r_file_perms;
+allow mojito_linux_mgr sysfs_mojito_drm:lnk_file r_file_perms;
+neverallow mojito_linux_mgr sysfs_mojito_drm:file { write append setattr };
+# KWin receives the linear pixel fd via SCM_RIGHTS. The fd keeps the
+# allocator server's label. Terminal retains the metadata and display fences.
+allow mojito_linux_mgr hal_graphics_allocator_server:fd use;
+allow mojito_linux_mgr dmabuf_system_heap_device:chr_file r_file_perms;
+allow mojito_linux_mgr udmabuf_device:chr_file rw_file_perms;
+allow mojito_linux_mgr video_device:chr_file rw_file_perms;
+allow mojito_linux_mgr input_device:dir r_dir_perms;
+allow mojito_linux_mgr input_device:chr_file rw_file_perms;
+allow mojito_linux_mgr uhid_device:chr_file rw_file_perms;
+allow mojito_linux_mgr ptmx_device:chr_file { rw_file_perms mounton };
+allow mojito_linux_mgr devpts:chr_file { rw_file_perms setattr mounton };
+# Allow modern glibc/Rust termios2 & PTY ioctls (Codex CLI, tokio, bwrap) while strictly preserving
+# AOSP domain.te:642 (neverallowxperm * devpts:chr_file ioctl TIOCSTI).
+allowxperm mojito_linux_mgr devpts:chr_file ioctl {
+    unpriv_tty_ioctls
+    # Legacy read-only termio query used by Darwin libc.
+    TCGETA
+    TCGETS2
+    TCSETS2
+    TCSETSW2
+    TCSETSF2
+    FIONREAD
+    TIOCPKT
+    TIOCSPTLCK
+    TIOCGPTN
+    TIOCEXCL
+    TIOCNXCL
+    TIOCGEXCL
+    TIOCNOTTY
+    TIOCGSID
+    TCSBRK
+    TCSBRKP
+    TCXONC
+};
+allow mojito_linux_mgr {
+    null_device
+    zero_device
+    random_device
+    owntty_device
+}:chr_file mounton;
+allow mojito_linux_mgr mojito_full_device:chr_file { rw_file_perms mounton };
+allow mojito_linux_mgr mojito_vhost_net_device:chr_file rw_file_perms;
+
+# Native Linux device access (/dev listing, USB/libusb, FUSE for rfkill & portals, /dev/net/tun for VPN)
+# Preserves AOSP domain.te:766 (no open/read/write on generic device:chr_file) and graphics_device neverallows.
+allow mojito_linux_mgr device:dir { r_dir_perms mounton };
+allow mojito_linux_mgr device:chr_file { getattr mounton };
+allow mojito_linux_mgr usb_device:dir r_dir_perms;
+allow mojito_linux_mgr usb_device:chr_file rw_file_perms;
+allow mojito_linux_mgr fuse_device:chr_file rw_file_perms;
+allow mojito_linux_mgr fuse:filesystem { mount unmount remount getattr };
+allow mojito_linux_mgr fuse:dir create_dir_perms;
+allow mojito_linux_mgr fuse:file create_file_perms;
+allow mojito_linux_mgr fuse:lnk_file create_file_perms;
+allow mojito_linux_mgr tun_device:chr_file rw_file_perms;
+allowxperm mojito_linux_mgr tun_device:chr_file ioctl {
+    TUNGETFEATURES
+    TUNGETIFF
+    TUNSETGROUP
+    TUNSETIFF
+    TUNSETOFFLOAD
+    TUNSETOWNER
+    TUNSETPERSIST
+    TUNSETQUEUE
+    TUNSETVNETHDRSZ
+};
+allow mojito_linux_mgr self:tun_socket { create_socket_perms_no_ioctl relabelfrom relabelto attach_queue };
+
+# Cgroups, cpuset, cpuctl, and SM8750P Oryon 2+6 core_ctl
+allow mojito_linux_mgr cgroup:dir create_dir_perms;
+allow mojito_linux_mgr cgroup:file rw_file_perms;
+allow mojito_linux_mgr cgroup_v2:dir create_dir_perms;
+allow mojito_linux_mgr cgroup_v2:file rw_file_perms;
+allow mojito_linux_mgr sysfs_devices_system_cpu:dir r_dir_perms;
+allow mojito_linux_mgr sysfs_devices_system_cpu:file rw_file_perms;
+
+# Peer IPC with vmlauncher_app (TerminalApp HWC/AAudio/Input/wake.sock) and mojito_sysctrl
+allow mojito_linux_mgr vmlauncher_app:fd use;
+allow mojito_linux_mgr vmlauncher_app:unix_stream_socket { read write getattr getopt setopt shutdown };
+allow mojito_linux_mgr vmlauncher_app:unix_dgram_socket sendto;
+allow mojito_linux_mgr mojito_sysctrl:unix_stream_socket connectto;
+
+# Properties (read autostart/backend, trigger ctl.start$mojito_linux_gui_start & mojito.linux.binfmt.*)
+get_prop(mojito_linux_mgr, mojito_workstation_prop)
+set_prop(mojito_linux_mgr, ctl_mojito_linux_gui_prop)
+set_prop(mojito_linux_mgr, mojito_linux_binfmt_prop)
+
+# Runtime helpers inside chroot (python3 mojito-dbus-bridge, ldd pipe ioctls, inotify/overcommit, sysfs_net, btop/htop/kitten)
+allow mojito_linux_mgr self:fifo_file ioctl;
+allowxperm mojito_linux_mgr self:fifo_file ioctl { FIONREAD TIOCGPGRP TIOCGWINSZ };
+allow mojito_linux_mgr proc_overcommit_memory:file r_file_perms;
+allow mojito_linux_mgr proc_inotify:dir r_dir_perms;
+allow mojito_linux_mgr proc_inotify:file r_file_perms;
+allow mojito_linux_mgr proc_user_ns:dir r_dir_perms;
+allow mojito_linux_mgr proc_user_ns:file rw_file_perms;
+allow mojito_linux_mgr proc_linux_info:dir r_dir_perms;
+allow mojito_linux_mgr proc_linux_info:file r_file_perms;
+allow mojito_linux_mgr proc_linux_info:lnk_file r_file_perms;
+# Allow stat/getattr across /proc entries (for clean `ls -la /proc` inside the Linux PID namespace)
+# while strictly preserving coredomain.te:151 (no open/read/write on generic proc:file) and
+# keeping sensitive proc nodes (proc_kmsg, proc_kallsyms, proc_keys, proc_security) unreadable.
+allow mojito_linux_mgr proc:file getattr;
+allow mojito_linux_mgr { proc_type -proc_kallsyms }:{ dir file lnk_file } getattr;
+dontaudit mojito_linux_mgr proc_kallsyms:file getattr;
+allow mojito_linux_mgr {
+    config_gz
+    proc_allocinfo
+    proc_asound
+    proc_bootconfig
+    proc_buddyinfo
+    proc_cgroups
+    proc_cmdline
+    proc_consoles
+    proc_cpuinfo
+    proc_dirty
+    proc_diskstats
+    proc_extra_free_kbytes
+    proc_hostname
+    proc_interrupts
+    proc_iomem
+    proc_loadavg
+    proc_locks
+    proc_max_map_count
+    proc_meminfo
+    proc_min_free_order_shift
+    proc_misc
+    proc_modules
+    proc_mounts
+    proc_net
+    proc_net_tcp_udp
+    proc_page_cluster
+    proc_pagetypeinfo
+    proc_percpu_pagelist_high_fraction
+    proc_pid_max
+    proc_pipe_conf
+    proc_pressure_cpu
+    proc_pressure_io
+    proc_pressure_mem
+    proc_random
+    proc_sched
+    proc_slabinfo
+    proc_stat
+    proc_swaps
+    proc_timer
+    proc_tty_drivers
+    proc_uptime
+    proc_version
+    proc_vmallocinfo
+    proc_vmstat
+    proc_watermark_boost_factor
+    proc_watermark_scale_factor
+    proc_zoneinfo
+    usermodehelper
+}:file r_file_perms;
+allow mojito_linux_mgr { proc_asound proc_net }:dir r_dir_perms;
+allow mojito_linux_mgr {
+    sysfs_block
+    sysfs_devices_block
+    sysfs_drm_dp
+    sysfs_net
+    sysfs_thermal
+    sysfs_usb
+}:dir r_dir_perms;
+allow mojito_linux_mgr {
+    sysfs_block
+    sysfs_devices_block
+    sysfs_drm_dp
+    sysfs_net
+    sysfs_thermal
+    sysfs_usb
+}:file r_file_perms;
+allow mojito_linux_mgr {
+    sysfs_block
+    sysfs_devices_block
+    sysfs_drm_dp
+    sysfs_net
+    sysfs_thermal
+    sysfs_usb
+}:lnk_file r_file_perms;
+allow mojito_linux_mgr sysfs_hid_apple:dir r_dir_perms;
+allow mojito_linux_mgr sysfs_hid_apple:file rw_file_perms;
+
+# Benign scans inside chroot (pgrep/pkill/Chrome /proc across Android domains, unlabeled proc/sysfs, batteryinfo, installd quota)
+dontaudit mojito_linux_mgr { domain -mojito_linux_mgr }:dir { getattr search };
+dontaudit mojito_linux_mgr proc:file r_file_perms;
+dontaudit mojito_linux_mgr sysfs:file r_file_perms;
+dontaudit mojito_linux_mgr sysfs_batteryinfo:{ dir file } r_file_perms;
+dontaudit mojito_linux_mgr self:file ioctl;
+dontaudit mojito_linux_mgr tmpfs:file { execmod ioctl };
+dontaudit mojito_linux_mgr mojito_linux_mgr_tmpfs:file { execmod ioctl };
+dontaudit mojito_linux_mgr sysfs_type:dir search;
+dontaudit mojito_linux_mgr sysfs_type:file getattr;
+dontaudit mojito_linux_mgr sysfs_leds:file r_file_perms;
+dontaudit mojito_linux_mgr audio_device:dir r_dir_perms;
+dontaudit mojito_linux_mgr kernel:process setsched;
+dontaudit mojito_linux_mgr self:cap_userns sys_ptrace;
+dontaudit mojito_linux_mgr swap_block_device:blk_file getattr;
+dontaudit installd mojito_linux_fs:filesystem quotaget;

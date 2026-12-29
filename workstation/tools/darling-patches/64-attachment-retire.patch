@@ -1,0 +1,306 @@
+diff --git a/private-include/indium/attachment-stats.private.hpp b/private-include/indium/attachment-stats.private.hpp
+index 8e5f56d..7243435 100644
+--- a/private-include/indium/attachment-stats.private.hpp
++++ b/private-include/indium/attachment-stats.private.hpp
+@@ -11,6 +11,7 @@ namespace Indium {
+ 	struct AttachmentStats {
+ 		std::atomic<unsigned long long> hits {}, misses {}, drops {}, peak {}, queued {}, waited {}, fallback {};
+ 		std::atomic<unsigned long long> ready {}, recovered {};
++		std::atomic<unsigned long long> deferred {}, reclaimed {};
+ 
+ 		static AttachmentStats* get() {
+ 			static auto* stats = []() -> AttachmentStats* {
+@@ -19,10 +20,10 @@ namespace Indium {
+ 				auto* stats = new AttachmentStats;
+ 				std::atexit([] {
+ 					auto* s = get();
+-					std::fprintf(stderr, "INDIUM_ATTACHMENTS hit=%llu miss=%llu drop=%llu peak_bytes=%llu queued=%llu wait_calls=%llu fallback=%llu ready=%llu recovered=%llu\n",
++					std::fprintf(stderr, "INDIUM_ATTACHMENTS hit=%llu miss=%llu drop=%llu peak_bytes=%llu queued=%llu wait_calls=%llu fallback=%llu ready=%llu recovered=%llu deferred=%llu reclaimed=%llu\n",
+ 						s->hits.load(), s->misses.load(), s->drops.load(), s->peak.load(),
+ 						s->queued.load(), s->waited.load(), s->fallback.load(),
+-						s->ready.load(), s->recovered.load());
++						s->ready.load(), s->recovered.load(), s->deferred.load(), s->reclaimed.load());
+ 				});
+ 				return stats;
+ 			}();
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index c9e1baf..fe8443a 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -401,7 +401,9 @@ namespace Indium {
+ 		std::mutex& oneshotCommandPoolMutex() { return _oneshotCommandPoolMutex; }
+ 		// Caller owns oneshotCommandPoolMutex. Zero keeps command ownership with the caller.
+ 		uint64_t submitAttachmentLayout(VkCommandBuffer command);
+-		void waitAttachmentLayout(uint64_t ticket);
++		// Returns true only if the device took ownership of the image and allocation.
++		bool retireAttachmentLayout(uint64_t ticket, VkImage image = VK_NULL_HANDLE,
++		                            MemoryPool::Allocation* allocation = nullptr);
+ 
+ 		/**
+ 		 * The memory type a resource with the given storage mode is allocated from, among those
+diff --git a/private-include/indium/memory-pool.private.hpp b/private-include/indium/memory-pool.private.hpp
+index f322411..d5fd19a 100644
+--- a/private-include/indium/memory-pool.private.hpp
++++ b/private-include/indium/memory-pool.private.hpp
+@@ -81,6 +81,10 @@ namespace Indium {
+ 		                              const VkImageCreateInfo& image);
+ 		// Nanoseconds to the first expiry, or UINT64_MAX when empty.
+ 		uint64_t trimAttachments(VkDevice device, bool pressure);
++		// Reserve one of the existing spare slots until the initial layout
++		// barrier completes. A rejected transfer leaves the caller in charge.
++		bool deferAttachment(VkDevice device, Allocation& allocation, VkImage image, VkSemaphore timeline,
++		                     uint64_t ticket, bool& wake);
+ 
+ 		/**
+ 		 * Gives the allocation's range back. The resource bound to it must be destroyed already.
+@@ -102,7 +106,7 @@ namespace Indium {
+ 		VkResult bindImage(VkDevice device, VkImage image, const Allocation& allocation);
+ 
+ 		/**
+-		 * Frees every block. Called before the device is destroyed, when no resource is left.
++		 * Frees every block. The device first drains the layout timeline.
+ 		 */
+ 		void releaseAll(VkDevice device);
+ 
+@@ -130,14 +134,16 @@ namespace Indium {
+ 		Counters counters() const;
+ 
+ 	private:
+-		// Oversize images bypass the small-resource block allocator. Keep
+-		// their storage locally, never a VkImage, view or external handle.
++		// Pending retirements consume the same slots and byte budget. Only
++		// unbound memory, never an image or view, can be reused.
+ 		static constexpr VkDeviceSize maxSpareBytes = 24ull << 20;
+ 		static constexpr size_t maxSpares = 4;
+ 		std::array<std::shared_ptr<Block>, maxSpares> _spares {};
+ 		VkDeviceSize _spareBytes = 0;
+ 		std::atomic<bool> _hasSpares {false};
+ 		void dropSpare(VkDevice device, std::shared_ptr<Block>& block);
++		bool saveSpare(std::shared_ptr<Block>& block, bool& wake);
++		bool retireImage(VkDevice device, Block& block);
+ 
+ 		void noteAllocated(VkDeviceSize size);
+ 		void noteFreed(VkDeviceSize size);
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 1b8b092..94a8cab 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -912,17 +912,27 @@ uint64_t Indium::PrivateDevice::submitAttachmentLayout(VkCommandBuffer command)
+ 	return ticket;
+ }
+ 
+-void Indium::PrivateDevice::waitAttachmentLayout(uint64_t ticket) {
+-	if (_layoutsRetired.load(std::memory_order_acquire) >= ticket) return;
++bool Indium::PrivateDevice::retireAttachmentLayout(uint64_t ticket, VkImage image, MemoryPool::Allocation* allocation) {
++	if (_layoutsRetired.load(std::memory_order_acquire) >= ticket) return false;
+ 	// The ring is reclaimed at the next allocation. An attachment often
+ 	// outlives its transition without another allocation to advance it.
+ 	// Observing completion here must not advance the command-pool cursor.
+ 	uint64_t complete = 0;
+ 	auto status = DynamicVK::vkGetSemaphoreCounterValue(_device, _layoutTimeline, &complete);
+-	if (status == VK_ERROR_DEVICE_LOST) return;
++	if (status == VK_ERROR_DEVICE_LOST) return false;
+ 	if (status == VK_SUCCESS && complete >= ticket) {
+ 		if (auto* stats = AttachmentStats::get()) ++stats->ready;
+-		return;
++		return false;
++	}
++	static const bool enabled = [] {
++		auto flag = std::getenv("INDIUM_DEFER_ATTACHMENTS");
++		return flag && !std::strcmp(flag, "1");
++	}();
++	bool wake = false;
++	if (enabled && status == VK_SUCCESS && allocation &&
++	    _memoryPool.deferAttachment(_device, *allocation, image, _layoutTimeline, ticket, wake)) {
++		if (wake) wakeupEventLoop();
++		return true;
+ 	}
+ 	if (auto* stats = AttachmentStats::get()) ++stats->waited;
+ 	VkSemaphoreWaitInfo info {};
+@@ -941,6 +951,7 @@ void Indium::PrivateDevice::waitAttachmentLayout(uint64_t ticket) {
+ 		result = DynamicVK::vkQueueWaitIdle(_graphicsQueue);
+ 		if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
+ 	}
++	return false;
+ }
+ 
+ Indium::PrivateDevice::~PrivateDevice() {
+@@ -950,7 +961,9 @@ Indium::PrivateDevice::~PrivateDevice() {
+ 	}
+ 	_textureUploader.releaseAll();
+ 	_extendedRangeKernel.reset();
+-	// every buffer and texture holds a reference to the device, so none is left
++	// Resources retain the device, but an initial barrier may still
++	// reference an image whose owner released it before completion.
++	if (_layoutValue) retireAttachmentLayout(_layoutValue);
+ 	_memoryPool.releaseAll(_device);
+ 	// saves the cache; every pipeline made with it is gone with the pipeline states, which hold the device
+ 	_pipelineCache.reset();
+diff --git a/src/indium/memory-pool.cpp b/src/indium/memory-pool.cpp
+index 892fd1f..cfe043a 100644
+--- a/src/indium/memory-pool.cpp
++++ b/src/indium/memory-pool.cpp
+@@ -22,6 +22,9 @@ struct Indium::MemoryPool::Block {
+ 	using AttachmentKey = std::tuple<uint32_t, VkDeviceSize, VkDeviceSize, uint32_t, uint32_t, VkFormat,
+ 	                                 VkSampleCountFlagBits, VkImageUsageFlags, VkImageCreateFlags>;
+ 	std::optional<AttachmentKey> attachment;
++	VkImage pending = VK_NULL_HANDLE;
++	VkSemaphore timeline = VK_NULL_HANDLE;
++	uint64_t ticket = 0;
+ 	std::chrono::steady_clock::time_point expiry;
+ };
+ 
+@@ -82,6 +85,67 @@ Indium::MemoryPool::Allocation Indium::MemoryPool::allocateDedicated(VkDevice de
+ 	return result;
+ };
+ 
++// Caller holds _mutex. Never wait for a queue or semaphore while holding it.
++bool Indium::MemoryPool::saveSpare(std::shared_ptr<Block>& block, bool& wake) {
++	if (block->size > maxSpareBytes - _spareBytes) return false;
++	for (auto& spare : _spares) {
++		if (spare) continue;
++		block->expiry = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++		wake = !_spareBytes;
++		_spareBytes += block->size;
++		if (auto* stats = AttachmentStats::get()) {
++			auto old = stats->peak.load();
++			while (old < _spareBytes && !stats->peak.compare_exchange_weak(old, _spareBytes)) {}
++		}
++		spare = std::move(block);
++		_hasSpares.store(true, std::memory_order_relaxed);
++		return true;
++	}
++	return false;
++}
++
++bool Indium::MemoryPool::deferAttachment(VkDevice device, Allocation& allocation, VkImage image,
++		VkSemaphore timeline, uint64_t ticket, bool& wake) {
++	auto* block = allocation.block.get();
++	if (!block || !block->dedicated || !block->attachment || block->mapped ||
++	    !image || !timeline || !ticket) return false;
++	std::scoped_lock lock(_mutex);
++	if (!saveSpare(allocation.block, wake)) {
++		// A ready block of an earlier size may occupy the last slot.
++		// Prefer the oldest completed one, but only if a single eviction
++		// suffices. Never make space by blocking on the GPU.
++		std::shared_ptr<Block>* oldest = nullptr;
++		for (auto& spare : _spares) {
++			if (!spare || block->size > maxSpareBytes - _spareBytes + spare->size
++			    || (oldest && (*oldest)->expiry <= spare->expiry) || !retireImage(device, *spare)) continue;
++			oldest = &spare;
++		}
++		if (!oldest) return false;
++		dropSpare(device, *oldest);
++		if (!saveSpare(allocation.block, wake)) return false;
++	}
++	block->pending = image;
++	block->timeline = timeline;
++	block->ticket = ticket;
++	if (auto* stats = AttachmentStats::get()) ++stats->deferred;
++	noteFreed(allocation.size);
++	allocation = Allocation {};
++	return true;
++}
++
++bool Indium::MemoryPool::retireImage(VkDevice device, Block& block) {
++	if (!block.pending) return true;
++	uint64_t completed = 0;
++	if (DynamicVK::vkGetSemaphoreCounterValue(device, block.timeline, &completed) != VK_SUCCESS ||
++	    completed < block.ticket) return false;
++	DynamicVK::vkDestroyImage(device, block.pending, nullptr);
++	block.pending = VK_NULL_HANDLE;
++	block.timeline = VK_NULL_HANDLE;
++	block.ticket = 0;
++	if (auto* stats = AttachmentStats::get()) ++stats->reclaimed;
++	return true;
++}
++
+ void Indium::MemoryPool::dropSpare(VkDevice device, std::shared_ptr<Block>& block) {
+ 	if (auto* stats = AttachmentStats::get()) ++stats->drops;
+ 	DynamicVK::vkFreeMemory(device, block->memory, nullptr);
+@@ -99,7 +163,12 @@ uint64_t Indium::MemoryPool::trimAttachments(VkDevice device, bool pressure) {
+ 	for (auto& spare : _spares) {
+ 		if (!spare) continue;
+ 		if (pressure || now >= spare->expiry) {
+-			dropSpare(device, spare);
++			if (retireImage(device, *spare)) {
++				dropSpare(device, spare);
++			} else {
++				// Do not spin on an expired slot after a slow or failed query.
++				next = std::min<uint64_t>(next, 250000000);
++			}
+ 		} else {
+ 			auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(spare->expiry - now);
+ 			next = std::min(next, static_cast<uint64_t>(delay.count()));
+@@ -120,7 +189,7 @@ Indium::MemoryPool::Allocation Indium::MemoryPool::allocateAttachment(VkDevice d
+ 	{
+ 		std::scoped_lock lock(_mutex);
+ 		for (auto& spare : _spares) {
+-			if (!spare || spare->attachment != key) continue;
++			if (!spare || spare->attachment != key || !retireImage(device, *spare)) continue;
+ 			if (auto* stats = AttachmentStats::get()) ++stats->hits;
+ 			_spareBytes -= size;
+ 			_hasSpares.store(_spareBytes != 0, std::memory_order_relaxed);
+@@ -203,21 +272,8 @@ bool Indium::MemoryPool::free(VkDevice device, Allocation& allocation) {
+ 	if (block->dedicated) {
+ 		if (block->attachment && !block->mapped) {
+ 			std::scoped_lock lock(_mutex);
+-			if (block->size <= maxSpareBytes - _spareBytes) {
+-				for (auto& spare : _spares) {
+-					if (spare) continue;
+-					block->expiry = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+-					bool first = !_spareBytes;
+-					_spareBytes += block->size;
+-					if (auto* stats = AttachmentStats::get()) {
+-						auto old = stats->peak.load();
+-						while (old < _spareBytes && !stats->peak.compare_exchange_weak(old, _spareBytes)) {}
+-					}
+-					spare = std::move(block);
+-					_hasSpares.store(true, std::memory_order_relaxed);
+-					return first;
+-				}
+-			}
++			bool first = false;
++			if (saveSpare(block, first)) return first;
+ 		}
+ 		DynamicVK::vkFreeMemory(device, block->memory, nullptr);
+ 		--_liveMemoryObjects;
+@@ -275,8 +331,16 @@ VkResult Indium::MemoryPool::bindImage(VkDevice device, VkImage image, const All
+ };
+ 
+ void Indium::MemoryPool::releaseAll(VkDevice device) {
+-	trimAttachments(device, true);
+ 	std::scoped_lock lock(_mutex);
++	for (auto& spare : _spares) {
++		if (!spare) continue;
++		// The owner has already waited for the last submitted point.
++		if (spare->pending) {
++			DynamicVK::vkDestroyImage(device, spare->pending, nullptr);
++			if (auto* stats = AttachmentStats::get()) ++stats->reclaimed;
++		}
++		dropSpare(device, spare);
++	}
+ 	for (auto& [key, list]: _blocks) {
+ 		for (auto& block: list) {
+ 			DynamicVK::vkFreeMemory(device, block->memory, nullptr);
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index b3e9733..21b129d 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -1332,7 +1332,7 @@ VkImageView Indium::ConcreteTexture::fetchImageView() {
+ };
+ 
+ Indium::ConcreteTexture::~ConcreteTexture() {
+-	if (_layoutTicket) _device->waitAttachmentLayout(_layoutTicket);
++	// Only the image, never its views, is referenced by the initial barrier.
+ 	if (_storageImageView) {
+ 		DynamicVK::vkDestroyImageView(_device->device(), _storageImageView, nullptr);
+ 	}
+@@ -1347,6 +1347,7 @@ Indium::ConcreteTexture::~ConcreteTexture() {
+ 		// The backing owns the image, memory and export descriptor.
+ 		return;
+ 	}
++	if (_layoutTicket && _device->retireAttachmentLayout(_layoutTicket, _image, &_allocation)) return;
+ 	DynamicVK::vkDestroyImage(_device->device(), _image, nullptr);
+ 	if (_allocation.memory != VK_NULL_HANDLE) {
+ 		if (_device->memoryPool().free(_device->device(), _allocation))

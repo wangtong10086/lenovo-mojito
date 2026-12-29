@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:title="@string/bypass_settings_title">
+
+    <SwitchPreferenceCompat
+        android:key="bypass_charging_switch"
+        android:persistent="false"
+        android:title="@string/bypass_qs_tile"
+        android:summary="@string/bypass_charging_summary" />
+
+    <ListPreference
+        android:key="charge_limit_threshold"
+        android:persistent="false"
+        android:defaultValue="0"
+        android:entries="@array/charge_limit_entries"
+        android:entryValues="@array/charge_limit_values"
+        android:title="@string/charge_limit_title"
+        android:summary="@string/charge_limit_summary" />
+
+</PreferenceScreen>

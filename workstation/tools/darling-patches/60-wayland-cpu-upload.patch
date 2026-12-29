@@ -1,0 +1,98 @@
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.h b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+index 6b478cc..887c6c2 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.h
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+@@ -205,6 +205,7 @@ typedef enum {
+     struct CGSWaylandPresentBuffer _uiBuffers[2];
+     struct wl_proxy *_uiFrameCallback;
+     BOOL _uiReleasePollPending; // a look at the release points of the buffers is scheduled
++    BOOL _uiUploadFailed; // revert to ordinary IOSurface locks after a failed DMA operation
+     uint64_t _uiTraceSignature;
+     BOOL _uiTraceSampled;
+     // The UI layer applied a configure of this showing, and the last one it was told of is not applied yet.
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+index a881b45..d26545c 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+@@ -37,6 +37,22 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#ifdef WAYLAND_HAS_IOSURFACE
++// Use the public, read/write lock on older framework builds.
++extern kern_return_t _IOSurfaceCPUUpload(IOSurfaceRef, bool) __attribute__((weak_import));
++
++static BOOL useCPUUpload(void) {
++    static int mode;
++    int value = __atomic_load_n(&mode, __ATOMIC_RELAXED);
++    if (!value) {
++        const char *flag = getenv("DARLING_WAYLAND_CPU_UPLOAD");
++        value = _IOSurfaceCPUUpload && flag && !strcmp(flag, "1") ? 1 : -1;
++        __atomic_store_n(&mode, value, __ATOMIC_RELAXED);
++    }
++    return value > 0;
++}
++#endif
++
+ static void copyDirty(struct CGSWaylandPresentBuffer *slot, uint8_t *dst, size_t stride,
+                       const uint8_t *src, size_t sourceStride, CGRect full) {
+     for (unsigned i = 0; i < slot->dirty.count; i++) {
+@@ -479,6 +495,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+ 
+     CGRect full = CGRectMake(0, 0, width, height);
+     unsigned long long lockBegin = 0, copyBegin = 0, copyEnd = 0, lockEnd = 0;
++    BOOL upload = NO;
+     size_t copied = 0;
+     if (stamp) {
+         for (unsigned i = 0; i < buffer->dirty.count; ++i) {
+@@ -490,8 +507,16 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     if (buffer->dirty.count) {
+ #ifdef WAYLAND_HAS_IOSURFACE
+         if (buffer->surface != NULL) {
++            // Private display slots have one producer. copyDirty writes
++            // whole pixel ranges and never reads this destination. A busy
++            // slot has already been excluded by the release-point check.
++            upload = !_uiUploadFailed && useCPUUpload();
+             if (stamp) lockBegin = CGSPresentationStamp();
+-            if (IOSurfaceLock(buffer->surface, 0, NULL) != kIOSurfaceSuccess)
++            if (upload && _IOSurfaceCPUUpload(buffer->surface, false) != kIOSurfaceSuccess) {
++                _uiUploadFailed = YES;
++                upload = NO;
++            }
++            if (!upload && IOSurfaceLock(buffer->surface, 0, NULL) != kIOSurfaceSuccess)
+                 return;
+             uint8_t *destination = (uint8_t *) IOSurfaceGetBaseAddressOfPlane(buffer->surface, 0);
+             size_t stride = IOSurfaceGetBytesPerRowOfPlane(buffer->surface, 0);
+@@ -500,8 +525,20 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+             if (valid)
+                 copyDirty(buffer, destination, stride, pixels, sourceStride, full);
+             if (stamp) copyEnd = CGSPresentationStamp();
+-            IOSurfaceUnlock(buffer->surface, 0, NULL);
++            kern_return_t status = upload ? _IOSurfaceCPUUpload(buffer->surface, true)
++                                          : IOSurfaceUnlock(buffer->surface, 0, NULL);
+             if (stamp) lockEnd = CGSPresentationStamp();
++            if (status != kIOSurfaceSuccess) {
++                // Never attach memory whose CPU writes did not finish.
++                // A new slot always copies the whole backing. Retry once
++                // with the original direction while this damage is pending.
++                discardBuffer(_waylandConnection, buffer);
++                if (upload) {
++                    _uiUploadFailed = YES;
++                    [self presentBackingIfPossible];
++                }
++                return;
++            }
+             if (!valid)
+                 return;
+         } else
+@@ -578,8 +615,8 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     if (stamp) fprintf(stderr, "SCROLL P %llu %llu %zu %zu %d %d\n", stamp,
+                        CGSPresentationStamp(), width, height, !!buffer->explicitSync, changed);
+     if (stamp && lockBegin)
+-        fprintf(stderr, "BACKING %llu %zu %llu %llu %llu %llu\n", stamp, copied, lockBegin - stamp,
+-                copyBegin - lockBegin, copyEnd - copyBegin, lockEnd - copyEnd);
++        fprintf(stderr, "BACKING %llu %zu %llu %llu %llu %llu %d\n", stamp, copied, lockBegin - stamp,
++                copyBegin - lockBegin, copyEnd - copyBegin, lockEnd - copyEnd, !!upload);
+ }
+ 
+ @end

@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: Apache-2.0
+mojito_app_environment    u:object_r:mojito_app_environment_service:s0

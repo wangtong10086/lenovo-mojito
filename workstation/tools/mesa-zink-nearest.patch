@@ -1,0 +1,17 @@
+Avoid inconsistent rounding across triangles in clipped nearest blits (MIT).
+
+On Turnip, expanding a rectangle while keeping both triangles can still
+change the nearest texel at a tie. Use the Gallium single-triangle path
+with its scissor and extrapolated coordinates. Other filters are unchanged.
+
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5763,6 +5763,8 @@
+       ctx->blitter = util_blitter_create(&ctx->base);
+       if (!ctx->blitter)
+          goto fail;
++      if (zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP)
++         ctx->blitter->use_single_triangle = true;
+       if (screen->driver_workarounds.inconsistent_interpolation)
+          ctx->blitter->draw_rectangle = zink_draw_rectangle;
+    }

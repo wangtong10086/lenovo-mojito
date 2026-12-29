@@ -1,0 +1,99 @@
+diff --git a/AppKit/NSDocument.m b/AppKit/NSDocument.m
+index 82f338e..e703088 100644
+--- a/AppKit/NSDocument.m
++++ b/AppKit/NSDocument.m
+@@ -1125,5 +1125,11 @@ static int untitled_document_number = 0;
+ }
+
++- (BOOL) _isClosingDocumentWindows {
++    return NS_EXTRA(NSDocument, self)->_closingDocumentWindows;
++}
++
+ - (void) close {
++    if ([self _isClosingDocumentWindows])
++        return;
+     if (NS_EXTRA(NSDocument, self)->_autosaveScheduled) {
+         NS_EXTRA(NSDocument, self)->_autosaveScheduled = NO;
+@@ -1131,16 +1137,22 @@ static int untitled_document_number = 0;
+     }
+
+-    // Make sure the controllers don't call -close on self again.
+-
+-    NSArray *controllers = NS_EXTRA(NSDocument, self)->_windowControllers;
+-    NS_EXTRA(NSDocument, self)->_windowControllers = [NSMutableArray new];
+-
+-    for (NSWindowController *controller in controllers) {
+-        [controller setShouldCloseDocument: NO];
+-        [controller close];
++    // Resize and will-close observers can still consult -windowControllers.
++    // Enumerate a snapshot so a callback can remove its controller safely.
++    NSArray *controllers = [NS_EXTRA(NSDocument, self)->_windowControllers copy];
++    NS_EXTRA(NSDocument, self)->_closingDocumentWindows = YES;
++    @try {
++        for (NSWindowController *controller in controllers) {
++            if ([controller document] == self)
++                [controller close];
++        }
++        for (NSWindowController *controller in controllers) {
++            if ([controller document] == self)
++                [self removeWindowController: controller];
++        }
++    } @finally {
++        NS_EXTRA(NSDocument, self)->_closingDocumentWindows = NO;
++        [controllers release];
+     }
+
+-    [controllers release];
+-
+     // The temporary file a duplicate was made from is not the user's.
+     if (NS_EXTRA(NSDocument, self)->_removesAutosavedContents) {
+diff --git a/AppKit/NSOpenGL/NSOpenGLContext.m b/AppKit/NSOpenGL/NSOpenGLContext.m
+index a37664a..163b0d0 100644
+--- a/AppKit/NSOpenGL/NSOpenGLContext.m
++++ b/AppKit/NSOpenGL/NSOpenGLContext.m
+@@ -371,11 +371,8 @@ static void _swapNotification(CFNotificationCenterRef center, void *observer, CF
+         return;
+
+-    // Detach before native-window destruction; EGL can defer destroying a
+-    // drawable that remains current. Keep self alive across the thread release.
++    // Changing the drawable must not clear the calling thread's context.
++    // CGLDestroyWindow already detaches its EGL surface from the binding
++    // before destroying it. _attachDrawable preserves the current context.
+     [self retain];
+-    if (CGLGetCurrentContext() == _glContext) {
+-        if (CGLSetCurrentContext(NULL) != kCGLNoError) { [self release]; return; }
+-        if (_currentContext() == self) _setCurrentContext(nil);
+-    }
+     NS_EXTRA(NSOpenGLContext, self)->_hasPrepared = NO;
+     NS_EXTRA(NSOpenGLContext, self)->_drawableAttachmentSucceeded = NO;
+diff --git a/AppKit/NSWindowController.m b/AppKit/NSWindowController.m
+index 8441aef..4ea3a50 100644
+--- a/AppKit/NSWindowController.m
++++ b/AppKit/NSWindowController.m
+@@ -25,4 +25,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSWindowController.h>
+
++@interface NSDocument (NSDocumentClosingPrivate)
++- (BOOL) _isClosingDocumentWindows;
++@end
++
+ // The controller is its window's next responder, and whatever followed the window follows the controller.
+ static void addToResponderChain(NSWindowController *self, NSWindow *window) {
+@@ -180,4 +184,7 @@ static BOOL windowLoaded(NSWindowController *self) {
+ - (void) _windowWillClose: (NSNotification *) note {
+     if (_document) {
++        if ([_document respondsToSelector: @selector(_isClosingDocumentWindows)] &&
++            [_document _isClosingDocumentWindows])
++            return;
+         [[self retain] autorelease];
+
+diff --git a/AppKit/include/AppKit/NSDocument.h b/AppKit/include/AppKit/NSDocument.h
+index 96473c8..2f4a9c9 100644
+--- a/AppKit/include/AppKit/NSDocument.h
++++ b/AppKit/include/AppKit/NSDocument.h
+@@ -70,4 +70,5 @@ typedef NS_ENUM(NSUInteger, NSSaveOperationType) {
+         BOOL _removesAutosavedContents; // autosavedContentsFileURL is a temporary file of -duplicateAndReturnError:
+         NSOperationQueue *_presenterQueue; // made when first asked for: -presentedItemOperationQueue
++        BOOL _closingDocumentWindows;
+     NS_EXTRA_IVARS_END(NSDocument)
+ }

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rebuild optional ARM64 programs in an ephemeral builder. No Android connection.
+set -euo pipefail
+if (( $# < 2 || $# > 4 )); then
+    echo "Usage: $0 BASE.tar.zst KWIN_DSC_DIR [all|bridges|display|gpu|btop] [KWIN_PATCHED_BUILD]" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd -P)
+base=$(realpath -e "$1")
+deb=$(realpath -e "$2")
+task=${3:-all}
+core=
+if [[ -n ${4:-} ]]; then core=$(realpath -e "$4"); fi
+case "$task" in all|bridges|display|gpu|btop) ;; *) exit 2 ;; esac
+[[ "$here" = */vendor/mojito/workstation/tools && -d "$deb" && "$EUID" != 0 ]]
+echo "$(cat "$here/../locks/debian-base.sha256")  $base" | sha256sum -c -
+cd "$here/../../../.."
+[[ -e build/soong/soong_ui.bash ]]
+mkdir -p out
+tmp=$(mktemp -d "$PWD/out/desktop-builder.XXXXXXXX")
+cid=
+cleanup() {
+    if [[ $cid =~ ^[0-9a-f]{64}$ ]]; then docker rm -f "$cid" >/dev/null || true; fi
+    [[ "$tmp" == */out/desktop-builder.???????? ]] && rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+mkdir "$tmp/context"
+cp "$here/desktop-container/Dockerfile" "$tmp/context/"
+zstd -dc -- "$base" >"$tmp/context/base.tar"
+docker build --platform linux/arm64 --iidfile "$tmp/image.id" "$tmp/context"
+image=$(cat "$tmp/image.id")
+[[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+cid=$(docker run --detach --rm --network none --user 1000:1000 --label mojito.role=desktop-build \
+    --security-opt no-new-privileges --cap-drop ALL --platform linux/arm64 "$image")
+export MOJITO_BUILDER="$cid"
+source "$here/desktop-container/environment"
+dest=$w/prebuilt
+g=/opt/mojito-build
+guest 'test "$(uname -m)" = aarch64 && test -w "$PWD"'
+if [[ $task == btop || $task == all ]]; then "$here/build-btop"; fi
+if [[ $task == bridges || $task == all || $task == display ]]; then
+    tar -C "$w" -cf - chroot_src | guest 'tar -xf - --no-same-owner'
+    guest 'mkdir bin; for dir in input_mux terminal pipewire_aaudio; do
+        make -j3 -C chroot_src/$dir BUILD_DIR="$PWD/bin"
+    done'
+    for app in mojito-input-mux mojito-pty mojito-pw-bridge; do
+        guest_file "$g/bin/$app" > "$tmp/$app"
+        readelf -h "$tmp/$app" | grep 'Machine:.*AArch64' >/dev/null
+        install -m755 "$tmp/$app" "$dest/"
+    done
+    pulse=pulseaudio-utils_17.0+dfsg1-2+b1_arm64.deb
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+        "https://deb.debian.org/debian/pool/main/p/pulseaudio/$pulse" -o "$tmp/$pulse"
+    echo "0a617395416f70892ff06fe7c2a6b28db1f66f7fe722f63fd5cc7fb4beba37d1  $tmp/$pulse" | sha256sum -c -
+    dpkg-deb -x "$tmp/$pulse" "$tmp/pulse"
+    install -m755 "$tmp/pulse/usr/bin/pactl" "$dest/mojito-pactl"
+    install -m644 "$tmp/pulse/usr/share/doc/pulseaudio-utils/copyright" "$dest/mojito-pactl.LICENSE"
+fi
+if [[ $task == display || $task == all ]]; then
+    (cd "$deb"; sha256sum --strict -c "$here/kwin-build/kwin-6.3.6.sha256" >&2
+     awk '{print $2}' "$here/kwin-build/kwin-6.3.6.sha256" | tar -cf - -T -) |
+        guest 'tar --no-same-owner -xf -
+               dpkg-source --no-check -x kwin_6.3.6-1+deb13u1.dsc kwin'
+    guest 'cmake -S chroot_src/kwin_hwc -B hwc -G Ninja -DCMAKE_BUILD_TYPE=Release -DKWIN_SRC="$PWD/kwin"
+           cmake --build hwc -j3 --target kwin_wayland_mojito
+           strip --strip-unneeded -o bin/kwin_wayland_mojito hwc/kwin_wayland_mojito'
+    guest_file "$g/bin/kwin_wayland_mojito" > "$tmp/kwin_wayland_mojito"
+    install -m755 "$tmp/kwin_wayland_mojito" "$dest/"
+    if [[ -n $core ]]; then
+        out="$core/desktop-pair"
+        [[ ! -e "$out" ]]
+        tar -C "$core" -cf - patched/libkwin.so.6.3.6 SHA256SUMS | guest 'mkdir core; tar --no-same-owner -xf - -C core'
+        guest 'cmake -S chroot_src/kwin_hwc -B overlay -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                   -DKWIN_SRC="$PWD/kwin" -DMOJITO_KWIN_PRIVATE_BUILD="$PWD/core"
+               cmake --build overlay -j3 --target kwin_wayland_mojito
+               cmake --install overlay --strip --prefix "$PWD/prefix"'
+        mkdir "$tmp/prefix"
+        guest 'tar -C prefix -cf - .' | tar --no-same-owner -xf - -C "$tmp/prefix"
+        cp "$dest/mojito-input-mux" "$tmp/prefix/bin/"
+        "$here/kwin-build/bundle" "$tmp/prefix" "$core" "$out"
+        echo "Private pair built at $out. Install it into offline/kwin-pair before rebuilding Android."
+    fi
+fi
+if [[ $task == gpu || $task == all ]]; then
+    "$here/build-xwayland" --fallback
+    "$here/build-xwayland"
+    "$here/build-chrome-mesa"
+    "$here/build-chrome-mesa" --desktop
+    "$here/build-vidc"
+    "$here/build-rusticl"
+    "$here/build-gpu-bundle"
+fi

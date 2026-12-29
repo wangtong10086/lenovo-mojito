@@ -1,0 +1,391 @@
+diff --git a/OSX/sec/ipc/server.c b/OSX/sec/ipc/server.c
+index ac2b596..12ca7a2 100644
+--- a/OSX/sec/ipc/server.c
++++ b/OSX/sec/ipc/server.c
+@@ -122,6 +122,7 @@
+ #include "util.h"
+ 
+ #ifdef DARLING
++#include <libproc.h>
+ #include <sys/stat.h>
+ #include "SecKeychainMachService.h"
+ #endif
+@@ -357,6 +358,22 @@ SecDataWriteFileDescriptor(int fd, CFDataRef data)
+     return writeResult;
+ }
+ 
++#ifdef DARLING
++static bool
++DarlingClientIsTrustd(const xpc_connection_t connection)
++{
++    pid_t pid = xpc_connection_get_pid(connection);
++    if (pid <= 0) {
++        return false;
++    }
++    char path[PROC_PIDPATHINFO_MAXSIZE] = { 0 };
++    if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
++        return false;
++    }
++    return strcmp(path, "/usr/libexec/trustd") == 0;
++}
++#endif
++
+ // Returns error if entitlement isn't present.
+ static bool
+ EntitlementPresentAndTrue(uint64_t op, SecTaskRef clientTask, CFStringRef entitlement, CFErrorRef *error)
+@@ -1450,7 +1467,13 @@ static void securityd_xpc_dictionary_handler(const xpc_connection_t connection,
+             }
+             case sec_item_copy_parent_certificates_id:  {
+                 CFArrayRef results = NULL;
++#ifdef DARLING
++                if(SecTaskGetBooleanValueForEntitlement(client.task, kSecEntitlementPrivateCertificateAllAccess) ||
++                   DarlingClientIsTrustd(connection) ||
++                   EntitlementPresentAndTrue(operation, client.task, kSecEntitlementPrivateCertificateAllAccess, &error)) {
++#else
+                 if(EntitlementPresentAndTrue(operation, client.task, kSecEntitlementPrivateCertificateAllAccess, &error)) {
++#endif
+                     CFDataRef issuer = SecXPCDictionaryCopyData(event, kSecXPCKeyNormalizedIssuer, &error);
+                     CFArrayRef accessGroups = SecXPCDictionaryCopyArray(event, kSecXPCKeyAccessGroups, &error);
+                     if (issuer && accessGroups) {
+@@ -1465,7 +1488,13 @@ static void securityd_xpc_dictionary_handler(const xpc_connection_t connection,
+             }
+             case sec_item_certificate_exists_id: {
+                 bool result = false;
++#ifdef DARLING
++                if(SecTaskGetBooleanValueForEntitlement(client.task, kSecEntitlementPrivateCertificateAllAccess) ||
++                   DarlingClientIsTrustd(connection) ||
++                   EntitlementPresentAndTrue(operation, client.task, kSecEntitlementPrivateCertificateAllAccess, &error)) {
++#else
+                 if(EntitlementPresentAndTrue(operation, client.task, kSecEntitlementPrivateCertificateAllAccess, &error)) {
++#endif
+                     CFDataRef issuer = SecXPCDictionaryCopyData(event, kSecXPCKeyNormalizedIssuer, &error);
+                     CFDataRef serialNum = SecXPCDictionaryCopyData(event, kSecXPCKeySerialNumber, &error);
+                     CFArrayRef accessGroups = SecXPCDictionaryCopyArray(event, kSecXPCKeyAccessGroups, &error);
+diff --git a/sectask/SecTask.c b/sectask/SecTask.c
+index 4b38f13..cc9840d 100644
+--- a/sectask/SecTask.c
++++ b/sectask/SecTask.c
+@@ -415,8 +415,14 @@ Boolean SecTaskEntitlementsValidated(SecTaskRef task) {
+     const uint32_t mask = CS_VALID | CS_KILL | CS_ENTITLEMENTS_VALIDATED;
+ 	const uint32_t debug_mask = CS_DEBUGGED | CS_ENTITLEMENTS_VALIDATED;
+     int rc = csops_task(task, CS_OPS_STATUS, &csflags, sizeof(csflags));
++#ifdef DARLING
++    // Darling's code-signing server reports CS_VALID/CS_DEBUGGED for signed binaries
++    // without setting Apple's AMFI-specific CS_ENTITLEMENTS_VALIDATED bit.
++    return (rc != -1) && ((csflags & (CS_VALID | CS_DEBUGGED)) != 0);
++#else
+ 	// Allow debugged processes that were valid to continue being treated as valid
+ 	// We need this all the time (not just on internal) because third parties may need to debug their entitled process in xcode
+     return (rc != -1) && ((mask & csflags) == mask || (debug_mask & csflags) == debug_mask);
++#endif
+ }
+ 
+diff --git a/trust/trustd/CMakeLists.txt b/trust/trustd/CMakeLists.txt
+index 63c9e44..c522c0b 100644
+--- a/trust/trustd/CMakeLists.txt
++++ b/trust/trustd/CMakeLists.txt
+@@ -85,6 +85,16 @@ target_link_libraries(trustd
+ 	objc
+ 	system
+ )
++set_target_properties(trustd PROPERTIES ADHOC_CODESIGN_IDENTIFIER "com.apple.trustd")
++if (ADHOC_CODESIGN)
++	add_custom_command(TARGET trustd POST_BUILD
++		COMMAND $<TARGET_FILE:adhoc-sign>
++			"--identifier=com.apple.trustd"
++			"--entitlements=${CMAKE_CURRENT_SOURCE_DIR}/macOS/entitlements.plist"
++			"$<TARGET_FILE:trustd>"
++		VERBATIM
++	)
++endif (ADHOC_CODESIGN)
+ install(TARGETS trustd DESTINATION libexec/darling/usr/libexec)
+ install(FILES macOS/com.apple.trustd.plist DESTINATION libexec/darling/System/Library/LaunchDaemons)
+ install(FILES macOS/com.apple.trustd.agent.plist DESTINATION libexec/darling/System/Library/LaunchAgents)
+diff --git a/trust/trustd/SecRevocationDb.c b/trust/trustd/SecRevocationDb.c
+index 275b058..ac72c51 100644
+--- a/trust/trustd/SecRevocationDb.c
++++ b/trust/trustd/SecRevocationDb.c
+@@ -42,6 +42,7 @@
+ #include <stdatomic.h>
+ #include <limits.h>
+ #include <string.h>
++#include <time.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <errno.h>
+@@ -346,7 +347,7 @@ static int64_t _SecRevocationDbGetSchemaVersion(SecRevocationDbRef rdb, SecRevoc
+ static CFArrayRef _SecRevocationDbCopyHashes(SecRevocationDbConnectionRef dbc, CFErrorRef *error);
+ static bool _SecRevocationDbSetHashes(SecRevocationDbConnectionRef dbc, CFArrayRef hashes, CFErrorRef *error);
+ static void SecRevocationDbResetCaches(void);
+-static SecRevocationDbConnectionRef SecRevocationDbConnectionInit(SecRevocationDbRef db, SecDbConnectionRef dbconn, CFErrorRef *error);
++static SecRevocationDbConnectionRef SecRevocationDbConnectionInit(SecRevocationDbRef db, SecDbConnectionRef dbconn, bool forWrite, CFErrorRef *error);
+ static bool SecRevocationDbComputeDigests(SecRevocationDbConnectionRef dbc, CFErrorRef *error);
+ 
+ 
+@@ -1567,6 +1568,7 @@ setVersionAndExit:
+                                         "DELETE FROM dates WHERE groupid=OLD.groupid; " \
+                                     "END;")
+ 
++#define selectAdminTableSQL CFSTR("SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin'")
+ #define selectGroupIdSQL  CFSTR("SELECT DISTINCT groupid " \
+     "FROM issuers WHERE issuer_hash=?")
+ #define selectVersionSQL CFSTR("SELECT ival FROM admin " \
+@@ -1648,7 +1650,7 @@ static SecDbRef SecRevocationDbCreate(CFStringRef path) {
+ 
+     SecDbRef result = SecDbCreate(path, mode, readWrite, false, true, true, 1, ^bool (SecDbRef db, SecDbConnectionRef dbconn, bool didCreate, bool *callMeAgainForNextConnection, CFErrorRef *error) {
+         __block bool ok = true;
+-        if (readWrite) {
++        if (readWrite || didCreate) {
+             ok &= SecDbTransaction(dbconn, kSecDbExclusiveTransactionType, error, ^(bool *commit) {
+                 /* Create all database tables, indexes, and triggers.
+                  * SecDbOpen will set auto_vacuum and journal_mode for us before we get called back.*/
+@@ -1743,7 +1745,7 @@ static void SecRevocationDbWith(void(^dbJob)(SecRevocationDbRef db)) {
+         }
+     });
+     // Do pre job run work here (cancel idle timers etc.)
+-    if (kSecRevocationDb->updateInProgress) {
++    if (!kSecRevocationDb || kSecRevocationDb->updateInProgress) {
+         return; // this would block since SecDb has an exclusive transaction lock
+     }
+     dbJob(kSecRevocationDb);
+@@ -1757,7 +1759,7 @@ static bool SecRevocationDbPerformWrite(SecRevocationDbRef rdb, CFErrorRef *erro
+ 
+     ok &= SecDbPerformWrite(rdb->db, &localError, ^(SecDbConnectionRef dbconn) {
+         ok &= SecDbTransaction(dbconn, kSecDbImmediateTransactionType, &localError, ^(bool *commit) {
+-            SecRevocationDbConnectionRef dbc = SecRevocationDbConnectionInit(rdb, dbconn, &localError);
++            SecRevocationDbConnectionRef dbc = SecRevocationDbConnectionInit(rdb, dbconn, true, &localError);
+             ok = ok && writeJob(dbc, &localError);
+             *commit = ok;
+             free(dbc);
+@@ -1773,7 +1775,7 @@ static bool SecRevocationDbPerformRead(SecRevocationDbRef rdb, CFErrorRef *error
+     __block bool ok = true;
+ 
+     ok &= SecDbPerformRead(rdb->db, &localError, ^(SecDbConnectionRef dbconn) {
+-        SecRevocationDbConnectionRef dbc = SecRevocationDbConnectionInit(rdb, dbconn, &localError);
++        SecRevocationDbConnectionRef dbc = SecRevocationDbConnectionInit(rdb, dbconn, false, &localError);
+         ok = ok && readJob(dbc, &localError);
+         free(dbc);
+     });
+@@ -1781,7 +1783,7 @@ static bool SecRevocationDbPerformRead(SecRevocationDbRef rdb, CFErrorRef *error
+     return ok;
+ }
+ 
+-static SecRevocationDbConnectionRef SecRevocationDbConnectionInit(SecRevocationDbRef db, SecDbConnectionRef dbconn, CFErrorRef *error) {
++static SecRevocationDbConnectionRef SecRevocationDbConnectionInit(SecRevocationDbRef db, SecDbConnectionRef dbconn, bool forWrite, CFErrorRef *error) {
+     SecRevocationDbConnectionRef dbc = NULL;
+     CFErrorRef localError = NULL;
+ 
+@@ -1789,8 +1791,13 @@ static SecRevocationDbConnectionRef SecRevocationDbConnectionInit(SecRevocationD
+     if (dbc) {
+         dbc->db = db;
+         dbc->dbconn = dbconn;
+-        dbc->precommitVersion = (CFIndex)_SecRevocationDbGetVersion(dbc, &localError);
+-        dbc->precommitDbVersion = (CFIndex)_SecRevocationDbGetSchemaVersion(db, dbc, &localError);
++        if (forWrite) {
++            dbc->precommitVersion = (CFIndex)_SecRevocationDbGetVersion(dbc, &localError);
++            dbc->precommitDbVersion = (CFIndex)_SecRevocationDbGetSchemaVersion(db, dbc, &localError);
++        } else {
++            dbc->precommitVersion = 0;
++            dbc->precommitDbVersion = 0;
++        }
+         dbc->precommitInterval = 0; /* set only if we are explicitly given a new value */
+         dbc->fullUpdate = false;
+     }
+@@ -1886,12 +1893,32 @@ static void SecRevocationDbCachePurge(SecRevocationDbRef db) {
+     os_unfair_lock_unlock(&db->info_cache_lock);
+ }
+ 
++static bool _SecRevocationDbHasAdminTable(SecRevocationDbConnectionRef dbc) {
++    if (!dbc || !dbc->dbconn) {
++        return false;
++    }
++    __block bool exists = false;
++    __block CFErrorRef localError = NULL;
++    (void)SecDbWithSQL(dbc->dbconn, selectAdminTableSQL, &localError, ^bool(sqlite3_stmt *stmt) {
++        return SecDbStep(dbc->dbconn, stmt, &localError, ^void(bool *stop) {
++            exists = true;
++            *stop = true;
++        });
++    });
++    CFReleaseSafe(localError);
++    return exists;
++}
++
+ static int64_t _SecRevocationDbGetUpdateInterval(SecRevocationDbConnectionRef dbc, CFErrorRef *error) {
+     /* look up interval entry in admin table; returns -1 on error */
+     __block int64_t interval = -1;
+-    __block bool ok = true;
++    __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        return -1;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectUpdateIntervalSQL, &localError, ^bool(sqlite3_stmt *selectInterval) {
+         ok = ok && SecDbStep(dbc->dbconn, selectInterval, &localError, ^void(bool *stop) {
+             interval = sqlite3_column_int64(selectInterval, 0);
+@@ -1997,11 +2024,15 @@ static bool _SecRevocationDbSetHashes(SecRevocationDbConnectionRef dbc, CFArrayR
+ }
+ 
+ static int64_t _SecRevocationDbGetVersion(SecRevocationDbConnectionRef dbc, CFErrorRef *error) {
+-    /* look up version entry in admin table; returns -1 on error */
+-    __block int64_t version = -1;
++    /* look up version entry in admin table; returns 0 if empty/uninitialized, -1 on error */
++    __block int64_t version = 0;
+     __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        return 0;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectVersionSQL, &localError, ^bool(sqlite3_stmt *selectVersion) {
+         ok = ok && SecDbStep(dbc->dbconn, selectVersion, &localError, ^void(bool *stop) {
+             version = sqlite3_column_int64(selectVersion, 0);
+@@ -2010,6 +2041,7 @@ static int64_t _SecRevocationDbGetVersion(SecRevocationDbConnectionRef dbc, CFEr
+         return ok;
+     });
+     if (!ok || localError) {
++        version = -1;
+         secerror("_SecRevocationDbGetVersion failed: %@", localError);
+         TrustdHealthAnalyticsLogErrorCodeForDatabase(TARevocationDb, TAOperationRead, TAFatalError,
+                                                      localError ? CFErrorGetCode(localError) : errSecInternalComponent);
+@@ -2042,11 +2074,19 @@ static bool _SecRevocationDbSetVersion(SecRevocationDbConnectionRef dbc, CFIndex
+ }
+ 
+ static int64_t _SecRevocationDbReadSchemaVersionFromDb(SecRevocationDbConnectionRef dbc, CFErrorRef *error) {
+-    /* look up db_version entry in admin table; returns -1 on error */
+-    __block int64_t db_version = -1;
++    /* look up db_version entry in admin table; returns 0 if empty/uninitialized, -1 on error */
++    __block int64_t db_version = 0;
+     __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        static dispatch_once_t missingTableOnce;
++        dispatch_once(&missingTableOnce, ^{
++            secnotice("validupdate", "revocation db has no admin table yet; treating as empty (schema v0)");
++        });
++        return 0;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectDbVersionSQL, &localError, ^bool(sqlite3_stmt *selectDbVersion) {
+         ok = ok && SecDbStep(dbc->dbconn, selectDbVersion, &localError, ^void(bool *stop) {
+             db_version = sqlite3_column_int64(selectDbVersion, 0);
+@@ -2055,6 +2095,7 @@ static int64_t _SecRevocationDbReadSchemaVersionFromDb(SecRevocationDbConnection
+         return ok;
+     });
+     if (!ok || localError) {
++        db_version = -1;
+         secerror("_SecRevocationDbReadSchemaVersionFromDb failed: %@", localError);
+         TrustdHealthAnalyticsLogErrorCodeForDatabase(TARevocationDb, TAOperationRead, TAFatalError,
+                                                      localError ? CFErrorGetCode(localError) : errSecInternalComponent);
+@@ -2063,7 +2104,10 @@ static int64_t _SecRevocationDbReadSchemaVersionFromDb(SecRevocationDbConnection
+     return db_version;
+ }
+ 
++#define kSecRevocationDbSchemaRetryInterval 60
++
+ static _Atomic int64_t gSchemaVersion = -1;
++static _Atomic int64_t gLastSchemaReadRetry = 0;
+ static int64_t _SecRevocationDbGetSchemaVersion(SecRevocationDbRef rdb, SecRevocationDbConnectionRef dbc, CFErrorRef *error) {
+     static dispatch_once_t onceToken;
+     dispatch_once(&onceToken, ^{
+@@ -2075,16 +2119,24 @@ static int64_t _SecRevocationDbGetSchemaVersion(SecRevocationDbRef rdb, SecRevoc
+                 return true;
+             });
+         }
++        if (atomic_load(&gSchemaVersion) == -1) {
++            atomic_store(&gLastSchemaReadRetry, (int64_t)time(NULL));
++        }
+     });
+     if (atomic_load(&gSchemaVersion) == -1) {
+-        /* Initial read(s) failed. Try to read the schema version again. */
+-        if (dbc) {
+-            atomic_store(&gSchemaVersion, _SecRevocationDbReadSchemaVersionFromDb(dbc, error));
+-        } else {
+-            (void) SecRevocationDbPerformRead(rdb, error, ^bool(SecRevocationDbConnectionRef dbc, CFErrorRef *blockError) {
+-                atomic_store(&gSchemaVersion, _SecRevocationDbReadSchemaVersionFromDb(dbc, blockError));
+-                return true;
+-            });
++        int64_t now = (int64_t)time(NULL);
++        int64_t lastRetry = atomic_load(&gLastSchemaReadRetry);
++        if (now - lastRetry >= kSecRevocationDbSchemaRetryInterval &&
++            atomic_compare_exchange_strong(&gLastSchemaReadRetry, &lastRetry, now)) {
++            /* Initial read(s) failed. Retry with backoff to avoid log spam. */
++            if (dbc) {
++                atomic_store(&gSchemaVersion, _SecRevocationDbReadSchemaVersionFromDb(dbc, error));
++            } else {
++                (void) SecRevocationDbPerformRead(rdb, error, ^bool(SecRevocationDbConnectionRef dbc, CFErrorRef *blockError) {
++                    atomic_store(&gSchemaVersion, _SecRevocationDbReadSchemaVersionFromDb(dbc, blockError));
++                    return true;
++                });
++            }
+         }
+     }
+     return atomic_load(&gSchemaVersion);
+@@ -2094,6 +2146,7 @@ static void SecRevocationDbResetCaches(void) {
+     SecRevocationDbWith(^(SecRevocationDbRef db) {
+         db->unsupportedVersion = false;
+         db->changed = false;
++        atomic_store(&gLastSchemaReadRetry, 0);
+         (void) SecRevocationDbPerformRead(db, NULL, ^bool(SecRevocationDbConnectionRef dbc, CFErrorRef *blockError) {
+             atomic_store(&gSchemaVersion, _SecRevocationDbReadSchemaVersionFromDb(dbc, blockError));
+             return true;
+@@ -2130,6 +2183,7 @@ static bool _SecRevocationDbSetSchemaVersion(SecRevocationDbConnectionRef dbc, C
+         dbc->db->changed = true; /* will notify clients of this change */
+         dbc->db->unsupportedVersion = false;
+         dbc->precommitDbVersion = dbversion;
++        atomic_store(&gLastSchemaReadRetry, 0);
+         atomic_store(&gSchemaVersion, (int64_t)dbversion);
+     }
+     CFReleaseSafe(localError);
+@@ -2201,11 +2255,15 @@ bool SecRevocationDbUpdateSchema(SecRevocationDbRef rdb) {
+ }
+ 
+ static int64_t _SecRevocationDbGetUpdateFormat(SecRevocationDbConnectionRef dbc, CFErrorRef *error) {
+-    /* look up db_format entry in admin table; returns -1 on error */
+-    __block int64_t db_format = -1;
++    /* look up db_format entry in admin table; returns 0 if empty/uninitialized, -1 on error */
++    __block int64_t db_format = 0;
+     __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        return 0;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectDbFormatSQL, &localError, ^bool(sqlite3_stmt *selectDbFormat) {
+         ok &= SecDbStep(dbc->dbconn, selectDbFormat, &localError, ^void(bool *stop) {
+             db_format = sqlite3_column_int64(selectDbFormat, 0);
+@@ -2214,6 +2272,7 @@ static int64_t _SecRevocationDbGetUpdateFormat(SecRevocationDbConnectionRef dbc,
+         return ok;
+     });
+     if (!ok || localError) {
++        db_format = -1;
+         secerror("_SecRevocationDbGetUpdateFormat failed: %@", localError);
+         TrustdHealthAnalyticsLogErrorCodeForDatabase(TARevocationDb, TAOperationRead, TAFatalError,
+                                                      localError ? CFErrorGetCode(localError) : errSecInternalComponent);
+@@ -2254,6 +2313,10 @@ static CFStringRef _SecRevocationDbCopyUpdateSource(SecRevocationDbConnectionRef
+     __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        return NULL;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectDbSourceSQL, &localError, ^bool(sqlite3_stmt *selectDbSource) {
+         ok &= SecDbStep(dbc->dbconn, selectDbSource, &localError, ^void(bool *stop) {
+             const UInt8 *p = (const UInt8 *)sqlite3_column_blob(selectDbSource, 0);
+@@ -2339,6 +2402,10 @@ static CFAbsoluteTime _SecRevocationDbGetNextUpdateTime(SecRevocationDbConnectio
+     __block bool ok = (dbc != NULL);
+     __block CFErrorRef localError = NULL;
+ 
++    if (ok && !_SecRevocationDbHasAdminTable(dbc)) {
++        return 0;
++    }
++
+     ok = ok && SecDbWithSQL(dbc->dbconn, selectNextUpdateSQL, &localError, ^bool(sqlite3_stmt *selectNextUpdate) {
+         ok &= SecDbStep(dbc->dbconn, selectNextUpdate, &localError, ^void(bool *stop) {
+             CFAbsoluteTime *p = (CFAbsoluteTime *)sqlite3_column_blob(selectNextUpdate, 0);

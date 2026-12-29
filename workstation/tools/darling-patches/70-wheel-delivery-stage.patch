@@ -1,0 +1,23 @@
+diff --git a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+index 37c2b71..1b59e21 100644
+--- a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
++++ b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+@@ -25,6 +25,7 @@
+ #import "WaylandLibrary.h"
+ #import "WaylandProtocol.h"
+ #import "CGSWheelTime.h"
++#import <CoreGraphics/CGSPresentationTrace.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -1018,6 +1019,10 @@ static int64_t wholeLines(double lines) {
+     }
+     CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, continuous);
+     CGEventSetIntegerValueField(event, kCGScrollWheelEventScrollPhase, phase);
++    if (!continuous) {
++        const unsigned long long stamp = CGSPresentationStamp();
++        if (stamp) fprintf(stderr, "SCROLL W %llu\n", stamp);
++    }
+     if (!continuous && axisTime >= 0 && !_hasPendingTimestamp && useWheelTime()) {
+         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         CGEventSetTimestamp(event, CGSWheelEventTime(now, _lastPostedTime, (uint32_t)axisTime));

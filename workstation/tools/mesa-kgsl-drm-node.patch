@@ -1,0 +1,936 @@
+diff --git a/src/egl/main/eglglvnd.c b/src/egl/main/eglglvnd.c
+index b9bec22..2c24615 100644
+--- a/src/egl/main/eglglvnd.c
++++ b/src/egl/main/eglglvnd.c
+@@ -26,14 +26,42 @@
+  */
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #include <glvnd/libeglabi.h>
+ 
++#include "util/u_debug.h"
+ #include "eglcurrent.h"
+ #include "egldispatchstubs.h"
+ #include "eglglobals.h"
+ 
++static bool
++mojito_egl_vendor_enabled(void)
++{
++   if (debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false))
++      return false;
++   if (getenv("__EGL_VENDOR_LIBRARY_FILENAMES"))
++      return true;
++   if (access("/etc/mojito-kwin-software", F_OK) == 0)
++      return false;
++
++   static int drm_state = 0;
++   if (drm_state == 0) {
++      struct stat st;
++      if (stat("/dev/dri/renderD129", &st) == 0 && S_ISCHR(st.st_mode))
++         drm_state = 1;
++      else if (errno == EACCES || errno == EPERM)
++         return true;
++      else
++         drm_state = -1;
++   }
++   return drm_state == 1;
++}
++
+ static const __EGLapiExports *__eglGLVNDApiExports = NULL;
+ 
+ static const char *EGLAPIENTRY
+@@ -61,6 +89,8 @@ static EGLDisplay
+ __eglGLVNDGetPlatformDisplay(EGLenum platform, void *native_display,
+                              const EGLAttrib *attrib_list)
+ {
++   if (!mojito_egl_vendor_enabled())
++      return EGL_NO_DISPLAY;
+    if (platform == EGL_NONE) {
+       assert(native_display == (void *)EGL_DEFAULT_DISPLAY);
+       assert(attrib_list == NULL);
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 4495cbe..533c68f 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -204,7 +204,7 @@ libvulkan_freedreno = shared_library(
+   c_args : [no_override_init_args, tu_flags],
+   cpp_args : [tu_cpp_args, tu_flags],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id, '-Wl,-soname,libvulkan_mojito_turnip.so'],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index f424dac..b6d2386 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -14,6 +14,7 @@
+ #include "fdl/freedreno_layout.h"
+ #include <fcntl.h>
+ #include <poll.h>
++#include <unistd.h>
+ 
+ #include "git_sha1.h"
+ #include "util/cache_ops.h"
+@@ -331,7 +332,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_physical_device_drm = !is_kgsl(device->instance),
++      .EXT_physical_device_drm = !is_kgsl(device->instance) || device->has_local,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+ #ifdef TU_USE_WSI_PLATFORM
+@@ -1903,15 +1904,20 @@ static uint32_t instance_count = 0;
+ static bool
+ tu_chrome_icd_selected()
+ {
++   if (debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false))
++      return false;
+    const char *files = getenv("VK_DRIVER_FILES");
+    if (!files)
+-      return false;
+-   if (!strcmp(files, "/etc/vulkan/icd.d/freedreno_icd.aarch64.json"))
++      files = getenv("VK_ICD_FILENAMES");
++   if (files && *files)
+       return true;
+-   static const char prefix[] = "/usr/local/lib/mojito-gpu/";
+-   return !strncmp(files, prefix, sizeof(prefix) - 1) &&
+-          strspn(files + sizeof(prefix) - 1, "0123456789abcdef") == 16 &&
+-          !strcmp(files + sizeof(prefix) - 1 + 16, "/icd.json");
++   if (access("/etc/mojito-kwin-software", F_OK) == 0)
++      return false;
++#ifdef TU_HAS_KGSL
++   return tu_kgsl_probe_virtual_drm(NULL, NULL);
++#else
++   return false;
++#endif
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 39b224f..f680a02 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -263,6 +263,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+ #ifdef TU_HAS_KGSL
+ int tu_kgsl_acquire_node(bool heap);
+ void tu_kgsl_release_node(int fd);
++bool tu_kgsl_probe_virtual_drm(int64_t *major_out, int64_t *minor_out);
+ VkResult tu_kgsl_import_host(struct tu_device *dev, struct tu_bo **bo,
+                              void *ptr, uint64_t len);
+ #endif
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index a2c26a0..2ea4cdb 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -12,8 +12,11 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <linux/dma-heap.h>
+ #include "drm-uapi/dma-buf.h"
++#include "drm-uapi/drm.h"
+ 
+ #define __user
+ #include "msm_kgsl.h"
+@@ -2064,6 +2067,49 @@ tu_kgsl_release_node(int fd)
+    close(fd);
+ }
+ 
++bool
++tu_kgsl_probe_virtual_drm(int64_t *major_out, int64_t *minor_out)
++{
++   std::lock_guard<std::mutex> lock(node_lock);
++   static int state = 0;
++   static int64_t cached_major = -1;
++   static int64_t cached_minor = -1;
++
++   if (state == 0) {
++      int drm_fd = open("/dev/dri/renderD129", O_RDWR | O_CLOEXEC);
++      if (drm_fd < 0) {
++         if (errno == ENOENT)
++            state = -1;
++         return false;
++      }
++      struct stat st;
++      char name[16] = {0};
++      struct drm_version ver = {0};
++      ver.name_len = sizeof(name) - 1;
++      ver.name = name;
++      bool ok = fstat(drm_fd, &st) == 0 && S_ISCHR(st.st_mode) &&
++                major(st.st_rdev) == 226 && minor(st.st_rdev) == 129 &&
++                safe_ioctl(drm_fd, DRM_IOCTL_VERSION, &ver) == 0 &&
++                ver.name_len == 6 && !memcmp(name, "mojito", 6);
++      close(drm_fd);
++      if (ok) {
++         cached_major = major(st.st_rdev);
++         cached_minor = minor(st.st_rdev);
++         state = 1;
++      } else {
++         state = -1;
++      }
++   }
++
++   if (state != 1)
++      return false;
++   if (major_out)
++      *major_out = cached_major;
++   if (minor_out)
++      *minor_out = cached_minor;
++   return true;
++}
++
+ VkResult
+ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+ {
+@@ -2135,6 +2181,14 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    device->master_fd = -1;
+    device->local_fd = fd;
+    device->kgsl_dma_fd = dma_fd;
++   {
++      int64_t drm_major = -1, drm_minor = -1;
++      if (tu_kgsl_probe_virtual_drm(&drm_major, &drm_minor)) {
++         device->has_local = true;
++         device->local_major = drm_major;
++         device->local_minor = drm_minor;
++      }
++   }
+ 
+    device->dev_id.gpu_id =
+       ((info.chip_id >> 24) & 0xff) * 100 +
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 02f4441..39acfe7 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -20,6 +20,8 @@
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
+ #include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <unistd.h>
+ 
+ /* Use the device's existing heap reference. In particular, a sandboxed
+@@ -62,8 +64,17 @@ tu_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ static bool
+ tu_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+ {
+-#ifdef HAVE_LIBDRM
+    VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
++#ifdef TU_HAS_KGSL
++   if (pdevice->has_local &&
++       strcmp(pdevice->instance->knl->name, "kgsl") == 0) {
++      struct stat st;
++      return fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
++             (int64_t)major(st.st_rdev) == pdevice->local_major &&
++             (int64_t)minor(st.st_rdev) == pdevice->local_minor;
++   }
++#endif
++#ifdef HAVE_LIBDRM
+    return wsi_common_drm_devices_equal(fd, pdevice->local_fd);
+ #else
+    return true;
+@@ -88,6 +99,8 @@ tu_wsi_init(struct tu_physical_device *physical_device)
+ 
+ #ifdef TU_HAS_KGSL
+    physical_device->wsi_device.alloc_x11_dma_buf = tu_alloc_x11_dma_buf;
++   if (strcmp(physical_device->instance->knl->name, "kgsl") == 0)
++      physical_device->wsi_device.disable_explicit_sync = true;
+ #endif
+    physical_device->wsi_device.supports_modifiers = true;
+    physical_device->wsi_device.can_present_on_device =
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index 983f2b8..6ce909d 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -24,6 +24,9 @@
+  *
+  **************************************************************************/
+ 
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
+ #include "util/u_threaded_context.h"
+ #include "util/u_cpu_detect.h"
+ #include "util/format/u_format.h"
+@@ -5505,6 +5508,36 @@ void tc_driver_internal_flush_notify(struct threaded_context *tc)
+  * \param out  if successful, the threaded_context will be returned here in
+  *             addition to the return value if "out" != NULL
+  */
++static bool
++mojito_tc_is_chromium_gpu(void)
++{
++   static int state = 0;
++   if (state == 0) {
++      state = -1;
++      int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++      if (fd >= 0) {
++         char buf[4096];
++         ssize_t n = read(fd, buf, sizeof(buf) - 1);
++         close(fd);
++         if (n > 0) {
++            buf[n] = '\0';
++            for (ssize_t i = 0; i < n; ) {
++               while (i < n && (buf[i] == '\0' || buf[i] == ' '))
++                  i++;
++               ssize_t start = i;
++               while (i < n && buf[i] != '\0' && buf[i] != ' ')
++                  i++;
++               if (i - start == 18 && !memcmp(buf + start, "--type=gpu-process", 18)) {
++                  state = 1;
++                  break;
++               }
++            }
++         }
++      }
++   }
++   return state == 1;
++}
++
+ struct pipe_context *
+ threaded_context_create(struct pipe_context *pipe,
+                         struct slab_parent_pool *parent_transfer_pool,
+@@ -5517,7 +5550,7 @@ threaded_context_create(struct pipe_context *pipe,
+    if (!pipe)
+       return NULL;
+ 
+-   if (!debug_get_bool_option("GALLIUM_THREAD", true))
++   if (!debug_get_bool_option("GALLIUM_THREAD", !mojito_tc_is_chromium_gpu()))
+       return pipe;
+ 
+    tc = CALLOC_STRUCT(threaded_context);
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index 696dc34..c56d68e 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -340,7 +340,7 @@ zink_set_context_param(struct pipe_context *pctx, enum pipe_context_param param,
+ 
+    switch (param) {
+    case PIPE_CONTEXT_PARAM_UPDATE_THREAD_SCHEDULING:
+-      if (screen->threaded_submit)
++      if (screen->threaded_submit && screen->flush_queue.num_threads)
+          util_thread_sched_apply_policy(screen->flush_queue.threads[0],
+                                         UTIL_THREAD_DRIVER_SUBMIT, value, NULL);
+       break;
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index e74d035..f528fb0 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -21,6 +21,9 @@
+  * USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <fcntl.h>
++#include <unistd.h>
++
+ #include "zink_screen.h"
+ 
+ #include "zink_kopper.h"
+@@ -3387,12 +3390,39 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
+    screen->drm_fd = -1;
+ 
++   static int mojito_gpu_proc = 0;
++   if (mojito_gpu_proc == 0) {
++      mojito_gpu_proc = -1;
++      int cmd_fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++      if (cmd_fd >= 0) {
++         char buf[4096];
++         ssize_t n = read(cmd_fd, buf, sizeof(buf) - 1);
++         close(cmd_fd);
++         if (n > 0) {
++            buf[n] = '\0';
++            for (ssize_t i = 0; i < n; ) {
++               while (i < n && (buf[i] == '\0' || buf[i] == ' '))
++                  i++;
++               ssize_t start = i;
++               while (i < n && buf[i] != '\0' && buf[i] != ' ')
++                  i++;
++               if (i - start == 18 && !memcmp(buf + start, "--type=gpu-process", 18)) {
++                  mojito_gpu_proc = 1;
++                  break;
++               }
++            }
++         }
++      }
++   }
++
+    glsl_type_singleton_init_or_ref();
+    zink_debug = debug_get_option_zink_debug();
+    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_AUTO)
+       zink_descriptor_mode = debug_get_option_zink_descriptor_mode();
+ 
+-   screen->threaded = util_get_cpu_caps()->nr_cpus > 1 && debug_get_bool_option("GALLIUM_THREAD", util_get_cpu_caps()->nr_cpus > 1);
++   screen->threaded = util_get_cpu_caps()->nr_cpus > 1 &&
++                      debug_get_bool_option("GALLIUM_THREAD",
++                                            util_get_cpu_caps()->nr_cpus > 1 && mojito_gpu_proc != 1);
+    if (zink_debug & ZINK_DEBUG_FLUSHSYNC)
+       screen->threaded_submit = false;
+    else
+@@ -3546,7 +3576,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    }
+ 
+    setup_renderdoc(screen);
+-   if (screen->threaded_submit && !util_queue_init(&screen->flush_queue, "zfq", 8, 1, UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen)) {
++   if (screen->threaded_submit && !util_queue_init(&screen->flush_queue, "zfq", 8, 1,
++                                                   UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_DEFER_WORKERS, screen)) {
+       if (!screen->driver_name_is_inferred)
+          mesa_loge("zink: Failed to create flush queue.\n");
+       goto fail;
+diff --git a/src/gallium/frontends/dri/dri_context.c b/src/gallium/frontends/dri/dri_context.c
+index bae29d6..df55b71 100644
+--- a/src/gallium/frontends/dri/dri_context.c
++++ b/src/gallium/frontends/dri/dri_context.c
+@@ -29,6 +29,10 @@
+  * Author: Jakob Bornecrantz <wallbraker@gmail.com>
+  */
+ 
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++
+ #include "dri_screen.h"
+ #include "dri_drawable.h"
+ #include "dri_context.h"
+@@ -42,6 +46,36 @@
+ #include "util/u_memory.h"
+ #include "util/u_debug.h"
+ 
++static bool
++mojito_dri_is_chromium_gpu(void)
++{
++   static int state = 0;
++   if (state == 0) {
++      state = -1;
++      int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++      if (fd >= 0) {
++         char buf[4096];
++         ssize_t n = read(fd, buf, sizeof(buf) - 1);
++         close(fd);
++         if (n > 0) {
++            buf[n] = '\0';
++            for (ssize_t i = 0; i < n; ) {
++               while (i < n && (buf[i] == '\0' || buf[i] == ' '))
++                  i++;
++               ssize_t start = i;
++               while (i < n && buf[i] != '\0' && buf[i] != ' ')
++                  i++;
++               if (i - start == 18 && !memcmp(buf + start, "--type=gpu-process", 18)) {
++                  state = 1;
++                  break;
++               }
++            }
++         }
++      }
++   }
++   return state == 1;
++}
++
+ struct dri_context *
+ dri_create_context(struct dri_screen *screen,
+                    gl_api api, const struct gl_config *visual,
+@@ -219,6 +253,8 @@ dri_create_context(struct dri_screen *screen,
+    if (app_enable_glthread != -1) {
+       /* if set (not -1), apply the app setting */
+       enable_glthread = app_enable_glthread == 1;
++   } else if (mojito_dri_is_chromium_gpu()) {
++      enable_glthread = false;
+    }
+    if (os_get_option("mesa_glthread")) {
+       /* only apply the env var if set */
+diff --git a/src/gbm/backends/dri/gbm_dri.c b/src/gbm/backends/dri/gbm_dri.c
+index 6640f16..bc08c43 100644
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -300,7 +300,7 @@ dri_screen_create(struct gbm_dri_device *dri)
+    return ret;
+ }
+ 
+-static int
++UNUSED static int
+ dri_screen_create_sw(struct gbm_dri_device *dri, bool driver_name_is_inferred)
+ {
+    char *driver_name;
+@@ -1186,12 +1186,28 @@ dri_destroy(struct gbm_device *gbm)
+    free(dri);
+ }
+ 
++static bool
++mojito_gbm_enabled(void)
++{
++   if (debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false) ||
++       debug_get_bool_option("GBM_ALWAYS_SOFTWARE", false))
++      return false;
++   const char *egl_vendors = getenv("__EGL_VENDOR_LIBRARY_FILENAMES");
++   if (egl_vendors && *egl_vendors && !strstr(egl_vendors, "mojito"))
++      return false;
++   if (access("/etc/mojito-kwin-software", F_OK) == 0)
++      return false;
++   return true;
++}
++
+ static struct gbm_device *
+ dri_device_create(int fd, uint32_t gbm_backend_version)
+ {
+    struct gbm_dri_device *dri;
+    int ret;
+-   bool force_sw;
++
++   if (!mojito_gbm_enabled())
++      return NULL;
+ 
+    dri = calloc(1, sizeof *dri);
+    if (!dri)
+@@ -1226,14 +1242,7 @@ dri_device_create(int fd, uint32_t gbm_backend_version)
+ 
+    mtx_init(&dri->mutex, mtx_plain);
+ 
+-   force_sw = debug_get_bool_option("GBM_ALWAYS_SOFTWARE", false);
+-   if (!force_sw) {
+-      ret = dri_screen_create(dri);
+-      if (ret)
+-         ret = dri_screen_create_sw(dri, true);
+-   } else {
+-      ret = dri_screen_create_sw(dri, false);
+-   }
++   ret = dri_screen_create(dri);
+ 
+    if (ret)
+       goto err_dri;
+diff --git a/src/gbm/backends/dri/meson.build b/src/gbm/backends/dri/meson.build
+index 5c33a3a..28cda5b 100644
+--- a/src/gbm/backends/dri/meson.build
++++ b/src/gbm/backends/dri/meson.build
+@@ -18,6 +18,7 @@ shared_library(
+   include_directories : [inc_gallium, incs_gbm_dri, inc_loader, inc_st_dri, inc_gallium_aux],
+   c_args : [flags_gbm_dri],
+   link_args : [ld_args_gc_sections],
++  build_rpath : '$ORIGIN/../../../gallium/targets/dri:/usr/local/lib/mojito-gpu/active/gallium/targets/dri:/usr/local/lib/mojito-chrome-mesa/gallium/targets/dri',
+   link_with : [libloader, libgallium_dri],
+   dependencies : [deps_gbm_dri, dep_dl, dep_gbm, dep_libdrm, idep_mesautil, idep_xmlconfig],
+   gnu_symbol_visibility : 'hidden',
+diff --git a/src/glx/glxglvnd.c b/src/glx/glxglvnd.c
+index 7cb1644..f71da06 100644
+--- a/src/glx/glxglvnd.c
++++ b/src/glx/glxglvnd.c
+@@ -1,15 +1,28 @@
++#include <errno.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <X11/Xlib.h>
+ 
++#include "util/u_debug.h"
+ #include "glvnd/libglxabi.h"
+ 
+ #include "glxglvnd.h"
+ 
+ static Bool __glXGLVNDIsScreenSupported(Display *dpy, int screen)
+ {
+-    /* TODO: Think of a better heuristic... */
+-    return True;
++    if (debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false))
++        return False;
++    if (getenv("__GLX_VENDOR_LIBRARY_NAME"))
++        return True;
++    if (access("/etc/mojito-kwin-software", F_OK) == 0)
++        return False;
++
++    struct stat st;
++    if (stat("/dev/dri/renderD129", &st) == 0 && S_ISCHR(st.st_mode))
++        return True;
++    return errno == EACCES || errno == EPERM;
+ }
+ 
+ static void *__glXGLVNDGetProcAddress(const GLubyte *procName)
+diff --git a/src/glx/meson.build b/src/glx/meson.build
+index e374d65..1d402f6 100644
+--- a/src/glx/meson.build
++++ b/src/glx/meson.build
+@@ -131,7 +131,7 @@ libgl = shared_library(
+   ],
+   version : gl_lib_version,
+   darwin_versions : '4.0.0',
+-  build_rpath : '$ORIGIN/../gallium/targets/dri',
++  build_rpath : '$ORIGIN/../gallium/targets/dri:/usr/local/lib/mojito-gpu/active/gallium/targets/dri:/usr/local/lib/mojito-chrome-mesa/gallium/targets/dri',
+   install : true,
+ )
+ 
+diff --git a/src/loader/loader.c b/src/loader/loader.c
+index 243c1e9..0c40908 100644
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -783,8 +783,13 @@ loader_get_driver_for_fd(int fd)
+ #endif
+ 
+    driver = loader_get_pci_driver(fd);
+-   if (!driver)
++   if (!driver) {
+       driver = loader_get_kernel_driver_name(fd);
++      if (driver && strcmp(driver, "mojito") == 0) {
++         free(driver);
++         driver = strdup("zink");
++      }
++   }
+ 
+    return driver;
+ }
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 0ef0c0e..03fb9ce 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -82,7 +82,8 @@ disk_cache_init_queue(struct disk_cache *cache)
+     * Don't try to change worker scheduling from the sandbox.
+     */
+    return util_queue_init(&cache->cache_queue, "disk$", 32, 4,
+-                          UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL);
++                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
++                          UTIL_QUEUE_INIT_DEFER_WORKERS, NULL);
+ }
+ 
+ static struct disk_cache *
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index f31c8dc..2dd1f27 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -129,15 +129,16 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+       }
+    }
+ 
+-   if (!mkdir_if_needed)
++   if (!mkdir_if_needed || errno == EPERM)
+       return -1;
+ 
+    int ret = mkdir(path, 0700);
+    if (ret == 0 || (ret == -1 && errno == EEXIST))
+      return 0;
+ 
+-   fprintf(stderr, "Failed to create %s for shader cache (%s)---disabling.\n",
+-           path, strerror(errno));
++   if (errno != EPERM)
++      fprintf(stderr, "Failed to create %s for shader cache (%s)---disabling.\n",
++              path, strerror(errno));
+ 
+    return -1;
+ }
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index d4d6cac..04eff09 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -445,39 +445,51 @@ configure_image(const struct wsi_swapchain *chain,
+                 const struct wsi_base_image_params *params,
+                 struct wsi_image_info *info)
+ {
+-   info->image_type = params->image_type;
+-   info->color_space = pCreateInfo->imageColorSpace;
++   VkResult result;
+ 
+    switch (params->image_type) {
+    case WSI_IMAGE_TYPE_CPU: {
+       const struct wsi_cpu_image_params *cpu_params =
+          container_of(params, const struct wsi_cpu_image_params, base);
+-      return wsi_configure_cpu_image(chain, pCreateInfo, cpu_params, info);
++      result = wsi_configure_cpu_image(chain, pCreateInfo, cpu_params, info);
++      break;
+    }
+ #ifdef HAVE_LIBDRM
+    case WSI_IMAGE_TYPE_DRM: {
+       const struct wsi_drm_image_params *drm_params =
+          container_of(params, const struct wsi_drm_image_params, base);
+-      return wsi_drm_configure_image(chain, pCreateInfo, drm_params, info);
++      result = wsi_drm_configure_image(chain, pCreateInfo, drm_params, info);
++      break;
+    }
+ #endif
+ #ifdef _WIN32
+    case WSI_IMAGE_TYPE_DXGI: {
+       const struct wsi_dxgi_image_params *dxgi_params =
+          container_of(params, const struct wsi_dxgi_image_params, base);
+-      return wsi_dxgi_configure_image(chain, pCreateInfo, dxgi_params, info);
++      result = wsi_dxgi_configure_image(chain, pCreateInfo, dxgi_params, info);
++      break;
+    }
+ #endif
+ #if defined(VK_USE_PLATFORM_METAL_EXT)
+    case WSI_IMAGE_TYPE_METAL: {
+       const struct wsi_metal_image_params *metal_params =
+          container_of(params, const struct wsi_metal_image_params, base);
+-      return wsi_metal_configure_image(chain, pCreateInfo, metal_params, info);
++      result = wsi_metal_configure_image(chain, pCreateInfo, metal_params, info);
++      break;
+    }
+ #endif
+    default:
+       UNREACHABLE("Invalid image type");
+    }
++
++   if (result == VK_SUCCESS) {
++      /* wsi_configure_image() clears *info via memset(), so restore
++       * image_type and color_space after backend configuration succeeds. */
++      info->image_type = params->image_type;
++      info->color_space = pCreateInfo->imageColorSpace;
++   }
++
++   return result;
+ }
+ 
+ static void
+@@ -571,7 +583,7 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+     * KGSL shared-memory chain may even mix DMA-BUFs and sealed memfds.
+     * The latter have no dma_resv. The SW present path waits for each
+     * blit fence before handing either kind of buffer to the server. */
+-   if (!wsi->sw || image_params->image_type != WSI_IMAGE_TYPE_CPU) {
++   if (image_params->image_type != WSI_IMAGE_TYPE_CPU) {
+       result = wsi_drm_init_swapchain_implicit_sync(chain);
+       if (result != VK_SUCCESS)
+          goto fail;
+@@ -2498,7 +2510,9 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw || swapchain->image_info.image_type == WSI_IMAGE_TYPE_CPU ||
++          (wsi->disable_explicit_sync &&
++           swapchain->dma_buf_semaphore == VK_NULL_HANDLE)) {
+          results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
+                                          &swapchain->fences[image_index],
+                                          true, ~0ull);
+@@ -2698,7 +2712,7 @@ wsi_select_host_memory_type(const struct wsi_device *wsi,
+ {
+    VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
+-   if (wsi->sw)
++   if (wsi->sw || wsi->alloc_x11_dma_buf)
+       req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
+    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
+@@ -3329,7 +3343,8 @@ wsi_caps_get_image_usage(void)
+ bool
+ wsi_device_supports_explicit_sync(struct wsi_device *device)
+ {
+-   return !device->sw && device->has_timeline_semaphore &&
++   return !device->sw && !device->disable_explicit_sync &&
++      device->has_timeline_semaphore &&
+       (device->timeline_semaphore_export_handle_types &
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT);
+ }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index c611b56..272fe97 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,7 @@ struct wsi_device {
+ 
+ 
+    bool sw;
++   bool disable_explicit_sync;
+    int (*alloc_x11_dma_buf)(uint64_t size);
+ 
+    /* Set to true if the implementation is ok with linear WSI images. */
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 8320ba7..23c2f48 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -114,6 +114,7 @@ struct wsi_wl_display {
+    struct wl_fixes *wl_fixes;
+ 
+    struct wl_shm *wl_shm;
++   uint32_t wl_shm_name;
+    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
+    struct wp_tearing_control_manager_v1 *tearing_control_manager;
+@@ -1498,10 +1499,12 @@ registry_handle_global(void *data, struct wl_registry *registry,
+ {
+    struct wsi_wl_display *display = data;
+ 
+-   if (display->sw) {
+-      if (strcmp(interface, wl_shm_interface.name) == 0) {
++   if (strcmp(interface, wl_shm_interface.name) == 0) {
++      if (display->sw) {
+          display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+          wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++      } else {
++         display->wl_shm_name = name;
+       }
+    }
+    /* Keep wl_shm as our format list and fallback on KGSL. In addition,
+@@ -1654,6 +1657,12 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
+ 
+    /* Round-trip to get wl_shm and zwp_linux_dmabuf_v1 globals */
+    wl_display_roundtrip_queue(display->wl_display, display->queue);
++   if (!display->sw && !display->wl_dmabuf && display->wl_shm_name) {
++      display->wl_shm = wl_registry_bind(registry, display->wl_shm_name,
++                                         &wl_shm_interface, 1);
++      wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++      display->sw = true;
++   }
+    if (!display->wl_shm && (display->sw || !display->wl_dmabuf)) {
+       result = VK_ERROR_SURFACE_LOST_KHR;
+       goto fail_registry;
+@@ -3714,15 +3723,15 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
+       struct wl_buffer *buffer = NULL;
+       if (display->sw) {
+          buffer = kgsl_import_buffer(chain, params);
+-         if (debug_get_bool_option("MOJITO_WSI_REPORT", false))
+-            fprintf(stderr, "WSI native %ux%u fmt=%x mod=%llx stride=%u fd=%d accepted=%d\n",
+-                    chain->extent.width, chain->extent.height, chain->drm_format,
+-                    (unsigned long long)image->base.drm_modifier, image->base.row_pitches[0],
+-                    image->base.dma_buf_fd, buffer != NULL);
+       } else {
+          buffer = zwp_linux_buffer_params_v1_create_immed(params, chain->extent.width,
+                                                           chain->extent.height, chain->drm_format, 0);
+       }
++      if (debug_get_bool_option("MOJITO_WSI_REPORT", false))
++         fprintf(stderr, "WSI native %ux%u fmt=%x mod=%llx stride=%u fd=%d accepted=%d same_gpu=%d sw=%d\n",
++                 chain->extent.width, chain->extent.height, chain->drm_format,
++                 (unsigned long long)image->base.drm_modifier, image->base.row_pitches[0],
++                 image->base.dma_buf_fd, buffer != NULL, display->same_gpu, display->sw);
+       zwp_linux_buffer_params_v1_destroy(params);
+       if (!buffer)
+          goto fail_image;
+@@ -3889,8 +3898,11 @@ kgsl_native_format(struct wsi_wl_display *display,
+       return false;
+ 
+    struct stat device;
+-   if (stat("/dev/kgsl-3d0", &device) || !S_ISCHR(device.st_mode) ||
+-       device.st_rdev != display->main_device)
++   bool matched = (!stat("/dev/dri/renderD129", &device) && S_ISCHR(device.st_mode) &&
++                   device.st_rdev == display->main_device) ||
++                  (!stat("/dev/kgsl-3d0", &device) && S_ISCHR(device.st_mode) &&
++                   device.st_rdev == display->main_device);
++   if (!matched)
+       return false;
+ 
+    const bool alpha = create->compositeAlpha ==
+@@ -4097,7 +4109,7 @@ wsi_wl_surface_try_swapchain(VkIcdSurfaceBase *icd_surface,
+       };
+       buffer_type = WSI_WL_BUFFER_NATIVE;
+       image_params = &drm_image_params.base;
+-   } else if (wsi_device->sw) {
++   } else if (wsi_device->sw || wsi_wl_surface->display->sw) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index 09a4741..a7c746d 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -582,7 +582,7 @@ wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice,
+    if (!wsi_conn)
+       return false;
+ 
+-   if (!wsi_device->sw) {
++   if (!wsi_device->sw && !wsi_device->alloc_x11_dma_buf) {
+       if (!wsi_x11_check_for_dri3(wsi_conn))
+          return false;
+    }
+@@ -657,7 +657,7 @@ x11_surface_get_support(VkIcdSurfaceBase *icd_surface,
+    if (!wsi_conn)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   if (!wsi_device->sw) {
++   if (!wsi_device->sw && !wsi_device->alloc_x11_dma_buf) {
+       if (!wsi_x11_check_for_dri3(wsi_conn)) {
+          *pSupported = false;
+          return VK_SUCCESS;
+@@ -1546,13 +1546,15 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+ {
+    assert(!chain->base.image_info.explicit_sync);
+    struct x11_image *image = &chain->images[image_index];
++   void *myptr = image->base.cpu_map;
++   if (!myptr)
++      return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    /* Begin querying this before submitting the frame for improved async performance.
+     * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+    xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+ 
+    xcb_void_cookie_t cookie;
+-   void *myptr = image->base.cpu_map;
+    size_t hdr_len = sizeof(xcb_put_image_request_t);
+    int stride_b = image->base.row_pitches[0];
+    size_t size = (hdr_len + stride_b * chain->extent.height) >> 2;
+@@ -1760,7 +1762,8 @@ x11_present_to_x11(struct x11_swapchain *chain, uint32_t image_index,
+    x11_capture_trace(chain);
+ 
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm &&
++   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_CPU &&
++       !chain->has_mit_shm &&
+        !chain->images[image_index].upload_attached)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+@@ -2266,7 +2269,8 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+    if (result != VK_SUCCESS)
+       return result;
+    image->update_region = None;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_CPU &&
++       !chain->has_mit_shm)
+       return VK_SUCCESS;
+ 
+ #ifdef HAVE_X11_DRM
+@@ -2277,7 +2281,7 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+    image->update_region = xcb_generate_id(chain->conn);
+    xcb_xfixes_create_region(chain->conn, image->update_region, 0, NULL);
+ 
+-   if (chain->base.wsi->sw) {
++   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_CPU) {
+       image->shmseg = xcb_generate_id(chain->conn);
+ 
+       xcb_shm_attach(chain->conn,
+@@ -2419,7 +2423,7 @@ x11_image_finish(struct x11_swapchain *chain,
+                  struct x11_image *image)
+ {
+    xcb_void_cookie_t cookie;
+-   if (!chain->base.wsi->sw || chain->has_mit_shm) {
++   if (chain->base.image_info.image_type != WSI_IMAGE_TYPE_CPU || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+       cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+       xcb_discard_reply(chain->conn, cookie.sequence);
+@@ -2557,7 +2561,7 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
+ {
+    const struct wsi_device *wsi_device = chain->base.wsi;
+ 
+-   if (wsi_device->sw || !use_modifiers(wsi_device))
++   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_CPU || !use_modifiers(wsi_device))
+       return false;
+ 
+    struct wsi_drm_image_params drm_image_params;
+@@ -2848,14 +2852,14 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
+-   if (wsi_device->sw) {
++   if (wsi_device->sw || !wsi_conn->has_dri3) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
+       };
+       if (wsi_conn->is_xwayland && wsi_conn->has_present &&
+           !wsi_conn->has_mit_shm && !(WSI_DEBUG & WSI_DEBUG_NOSHM) &&
+-          debug_get_bool_option("MOJITO_X11_SHM", false) &&
++          debug_get_bool_option("MOJITO_X11_SHM", !wsi_conn->has_dri3) &&
+           (bit_depth == 24 || bit_depth == 32) &&
+           pCreateInfo->imageArrayLayers == 1 &&
+           !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
+@@ -2972,7 +2976,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->log_present = debug_get_bool_option("MOJITO_X11_PRESENT_LOG", false);
+    /* Software WSI normally needs no events. FD-backed transfers use
+     * Present even on KGSL systems without DRM or DRI3. */
+-   if (!wsi_device->sw || chain->has_mit_shm ||
++   if (chain->base.image_info.image_type != WSI_IMAGE_TYPE_CPU ||
++       chain->has_mit_shm ||
+        chain->base.image_info.alloc_shm == x11_alloc_upload) {
+       chain->event_id = xcb_generate_id(chain->conn);
+       uint32_t event_mask = XCB_PRESENT_EVENT_MASK_CONFIGURE_NOTIFY |

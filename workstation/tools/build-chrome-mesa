@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the private Chrome GLVND vendor + KGSL ICD on the TB522FU.
+# All inputs are pinned. Never install build packages in the guest.
+set -euo pipefail
+# Run from an Android checkout with a disposable Debian builder.
+source "$(cd "$(dirname "$0")" && pwd -P)/desktop-container/environment"
+rev=875160ed32cc5bc32777fa04870a0a57ed38c987
+cache=$PWD/out/mojito-chrome/package
+dir=/opt/mojito-build/chrome-release-${rev:0:12}
+desktop=0
+case "${1:-}" in
+    --desktop) desktop=1; cache=$PWD/out/mojito-gpu/desktop; dir=/opt/mojito-build/desktop-${rev:0:12} ;;
+    "") ;;
+    *) echo "Usage: $0 [--desktop]" >&2; exit 2 ;;
+esac
+mkdir -p "$cache"
+guest "test -x /usr/bin/ninja && test -x /usr/bin/meson && test -x /usr/bin/g++
+mkdir -p $dir/src $dir/glvnd $dir/stage"
+# The vendor ABI headers are not in libglvnd-dev itself.
+glvnd_sha=68452567d4c72c538b53b0092a1bd955dd4c5e6949b883e3024b3e65dbe88553
+if ! echo "$glvnd_sha  $cache/glvnd.deb" | sha256sum -c --status; then
+    curl -fsSL --retry 2 --max-time 120 -o "$cache/glvnd.deb" \
+        'https://deb.debian.org/debian/pool/main/libg/libglvnd/libglvnd-core-dev_1.7.0-1+b2_arm64.deb'
+    echo "$glvnd_sha  $cache/glvnd.deb" | sha256sum -c
+fi
+guest "cd $dir; cat > glvnd.deb; echo $glvnd_sha  glvnd.deb | sha256sum -c
+dpkg-deb -x glvnd.deb glvnd
+sed s,^prefix=/usr,prefix=$dir/glvnd/usr, glvnd/usr/lib/aarch64-linux-gnu/pkgconfig/libglvnd.pc > glvnd/libglvnd.pc" <"$cache/glvnd.deb"
+
+# Only desktop programs use GLX. Use the distro XCB runtime with its
+# matching headers in this build's private pkg-config path.
+glx=disabled
+target=
+headers=
+if ((desktop)); then
+    gsha=5bb1a7338ccd919ff748af054605691a1016b0e531f573ea09c230d9c399c8be
+    if ! echo "$gsha  $cache/libxcb-glx0-dev.deb" | sha256sum -c --status; then
+        curl -fsSL --retry 2 --max-time 120 -o "$cache/libxcb-glx0-dev.deb" \
+            'https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-glx0-dev_1.17.0-2+b1_arm64.deb'
+        echo "$gsha  $cache/libxcb-glx0-dev.deb" | sha256sum -c
+    fi
+    guest "cd $dir; cat > libxcb-glx0-dev.deb; echo $gsha  libxcb-glx0-dev.deb | sha256sum -c
+    dpkg-deb -x libxcb-glx0-dev.deb glx-dev
+    test -e /usr/lib/aarch64-linux-gnu/libxcb-glx.so.0
+    sed -e s,^prefix=/usr,prefix=$dir/glx-dev/usr, -e s,^libdir=.*,libdir=/usr/lib/aarch64-linux-gnu, \
+        -e s/-lxcb-glx/-l:libxcb-glx.so.0/ glx-dev/usr/lib/aarch64-linux-gnu/pkgconfig/xcb-glx.pc > glvnd/xcb-glx.pc" <"$cache/libxcb-glx0-dev.deb"
+    glx=dri
+    target=src/glx/libGLX_mojito.so.0.0.0
+    headers="export CPATH=$dir/glx-dev/usr/include:/usr/include/xcb"
+fi
+
+# Regenerate a clean source archive on each build, without modifying the
+# Android Mesa checkout. Apply our changes after the shared KWin fixes.
+python3 -IB "$w/tools/prepare-mesa" external/mesa3d "$cache" "$desktop"
+guest "tar --no-same-owner -xf - -C $dir/src" <"$cache/src.tar"
+guest "cd $dir
+export PKG_CONFIG_PATH=$dir/glvnd
+$headers
+reconfigure=
+if test -f build/meson-private/coredata.dat; then reconfigure=--reconfigure; fi
+meson setup \$reconfigure build src --wrap-mode=nofallback --buildtype=release \
+ -Dplatforms=wayland,x11 -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+ -Dgallium-drivers=zink -Degl=enabled -Dgles1=disabled -Dgles2=enabled \
+ -Dglvnd=enabled -Dglvnd-vendor-name=mojito -Dglx=$glx -Dgbm=enabled \
+ -Dllvm=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dmicrosoft-clc=disabled \
+ -Dvideo-codecs= -Dgallium-va=disabled
+nice -n 12 ninja -j5 -C build src/egl/libEGL_mojito.so.0.0.0 src/freedreno/vulkan/libvulkan_freedreno.so src/gbm/backends/dri/dri_gbm.so $target
+strip --strip-unneeded -o stage/libmojito_chrome_turnip.so build/src/freedreno/vulkan/libvulkan_freedreno.so
+strip --strip-unneeded -o stage/libmojito_chrome_egl.so build/src/egl/libEGL_mojito.so.0.0.0
+strip --strip-unneeded -o stage/libmojito_chrome_gallium.so build/src/gallium/targets/dri/libgallium-26.1.0-devel.so
+strip --strip-unneeded -o stage/libmojito_gbm.so build/src/gbm/backends/dri/dri_gbm.so
+cd stage
+sha256sum libmojito_chrome_*.so libmojito_gbm.so" | tee "$cache/build.log"
+# Check address updates against the same generated descriptors before publishing.
+guest "cd $dir/build && python3 -I -" < "$w/tools/check-turnip-descriptors.py" | tee -a "$cache/build.log"
+# Keep the original relative EGL/GBM -> Gallium RUNPATH. No LD_PRELOAD, no
+# ldconfig or system-wide vendor library replacement.
+grep -E '^[0-9a-f]{64}  (libmojito_chrome_(egl|gallium|turnip)|libmojito_gbm)\.so$' "$cache/build.log" > "$cache/SHA256SUMS"
+test "$(wc -l < "$cache/SHA256SUMS")" = 4
+for name in libmojito_chrome_egl.so libmojito_chrome_gallium.so libmojito_chrome_turnip.so libmojito_gbm.so; do
+    guest_file "$dir/stage/$name" > "$cache/$name"
+    readelf -h "$cache/$name" | grep 'AArch64' >/dev/null
+done
+(cd "$cache" && sha256sum -c SHA256SUMS)
+readelf -d "$cache/libmojito_chrome_egl.so" | grep -F "\$ORIGIN/../gallium/targets/dri"
+readelf -d "$cache/libmojito_chrome_egl.so" | grep -F '[libgallium-26.1.0-devel.so]'
+readelf -d "$cache/libmojito_chrome_turnip.so" | grep -F '[libvulkan_mojito_turnip.so]'
+readelf -d "$cache/libmojito_gbm.so" | grep -F "\$ORIGIN/../../../gallium/targets/dri"
+readelf -d "$cache/libmojito_gbm.so" | grep -F '/usr/local/lib/mojito-gpu/active/gallium/targets/dri'
+readelf -d "$cache/libmojito_gbm.so" | grep -F '[libgallium-26.1.0-devel.so]'
+nm -D "$cache/libmojito_gbm.so" | grep ' T gbmint_get_backend$' >/dev/null
+# Desktop EGL has a different Wayland loader. Never overwrite the sandbox
+# driver set. Both variants share the Gallium ABI and the private KGSL ICD.
+if ((desktop)); then
+    cmp "$cache/libmojito_chrome_gallium.so" "$w/prebuilt/libmojito_chrome_gallium.so"
+    cmp "$cache/libmojito_gbm.so" "$w/prebuilt/libmojito_gbm.so"
+    install -m755 "$cache/libmojito_chrome_egl.so" "$w/prebuilt/libmojito_desktop_egl.so"
+    glx_lib=libmojito_desktop_glx.so
+    guest "cd $dir/stage; strip --strip-unneeded -o $glx_lib ../build/$target
+sha256sum $glx_lib" >"$cache/GLX.sha256"
+    guest_file "$dir/stage/$glx_lib" >"$cache/$glx_lib"
+    (cd "$cache"; sha256sum --strict -c GLX.sha256)
+    readelf -h "$cache/$glx_lib" | grep 'AArch64' >/dev/null
+    readelf -d "$cache/$glx_lib" | grep -F "\$ORIGIN/../gallium/targets/dri"
+    readelf -d "$cache/$glx_lib" | grep -F '/usr/local/lib/mojito-gpu/active/gallium/targets/dri'
+    readelf -d "$cache/$glx_lib" | grep -F '[libgallium-26.1.0-devel.so]'
+    readelf -d "$cache/$glx_lib" | grep -F '[libGLX_mojito.so.0]'
+    install -m755 "$cache/$glx_lib" "$w/prebuilt/$glx_lib"
+    (cd "$w/prebuilt"; sha256sum libmojito_desktop_{egl,glx}.so > mojito-desktop-egl.sha256)
+    exit 0
+fi
+install -m644 external/mesa3d/LICENSE "$w/prebuilt/mojito-kwin-turnip.LICENSE"
+for name in libmojito_chrome_egl.so libmojito_chrome_gallium.so libmojito_chrome_turnip.so libmojito_gbm.so; do
+    install -m755 "$cache/$name" "$w/prebuilt/$name"
+done
+# Keep KWin's legacy fallback Turnip ICD unified with the Layer 3 Turnip build
+# (includes VK_EXT_physical_device_drm 226:129, disable_explicit_sync, and
+# SONAME libvulkan_mojito_turnip.so).
+install -m755 "$cache/libmojito_chrome_turnip.so" "$w/prebuilt/libmojito_kwin_turnip.so"
+install -m644 "$cache/SHA256SUMS" "$w/prebuilt/mojito-chrome-mesa.sha256"

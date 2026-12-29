@@ -1,0 +1,53 @@
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+index 0f4f369..a881b45 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+@@ -478,23 +478,38 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     }
+ 
+     CGRect full = CGRectMake(0, 0, width, height);
++    unsigned long long lockBegin = 0, copyBegin = 0, copyEnd = 0, lockEnd = 0;
++    size_t copied = 0;
++    if (stamp) {
++        for (unsigned i = 0; i < buffer->dirty.count; ++i) {
++            CGRect part = CGRectIntersection(CGRectIntegral(buffer->dirty.rects[i]), full);
++            if (!CGRectIsNull(part) && !CGRectIsEmpty(part))
++                copied += (size_t) part.size.width * 4 * (size_t) part.size.height;
++        }
++    }
+     if (buffer->dirty.count) {
+ #ifdef WAYLAND_HAS_IOSURFACE
+         if (buffer->surface != NULL) {
++            if (stamp) lockBegin = CGSPresentationStamp();
+             if (IOSurfaceLock(buffer->surface, 0, NULL) != kIOSurfaceSuccess)
+                 return;
+             uint8_t *destination = (uint8_t *) IOSurfaceGetBaseAddressOfPlane(buffer->surface, 0);
+             size_t stride = IOSurfaceGetBytesPerRowOfPlane(buffer->surface, 0);
+             BOOL valid = destination != NULL && stride >= width * 4;
++            if (stamp) copyBegin = CGSPresentationStamp();
+             if (valid)
+                 copyDirty(buffer, destination, stride, pixels, sourceStride, full);
++            if (stamp) copyEnd = CGSPresentationStamp();
+             IOSurfaceUnlock(buffer->surface, 0, NULL);
++            if (stamp) lockEnd = CGSPresentationStamp();
+             if (!valid)
+                 return;
+         } else
+ #endif
+         {
++            if (stamp) lockBegin = copyBegin = CGSPresentationStamp();
+             copyDirty(buffer, buffer->data, width * 4, pixels, sourceStride, full);
++            if (stamp) copyEnd = lockEnd = CGSPresentationStamp();
+         }
+         buffer->dirty.count = 0;
+     }
+@@ -562,6 +577,9 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     [_waylandConnection flush];
+     if (stamp) fprintf(stderr, "SCROLL P %llu %llu %zu %zu %d %d\n", stamp,
+                        CGSPresentationStamp(), width, height, !!buffer->explicitSync, changed);
++    if (stamp && lockBegin)
++        fprintf(stderr, "BACKING %llu %zu %llu %llu %llu %llu\n", stamp, copied, lockBegin - stamp,
++                copyBegin - lockBegin, copyEnd - copyBegin, lockEnd - copyEnd);
+ }
+ 
+ @end

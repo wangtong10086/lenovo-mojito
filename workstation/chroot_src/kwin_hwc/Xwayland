@@ -1,0 +1,36 @@
+#!/bin/sh
+# Only KWin searches this private directory. An upgraded Debian server must
+# take precedence until the local patch has been rebuilt and tested with it.
+dir=/usr/local/lib/mojito-kwin-kgsl
+gpu=$(readlink -f /usr/local/lib/mojito-gpu/active 2>/dev/null || :)
+# Strip KWin-private compositor env before execing Xwayland. When Layer 3
+# renderD129 is active (and not software/recovery), ensure Xwayland never
+# inherits stale 50_mesa.json / mojito-kwin-kgsl overrides so Glamor on
+# renderD129 uses the matching 10_mojito.json + mojito_gbm.so + Turnip stack.
+unset PIPEWIRE_CONFIG_DIR MOJITO_PINNED_UPLOAD MOJITO_HW_NIGHTLIGHT QSG_RHI_BACKEND
+if [ -r /dev/dri/renderD129 ] && [ -w /dev/dri/renderD129 ] &&
+   [ ! -d /dev/dri/renderD129 ] && [ ! -e /dev/dri/card0 ] &&
+   [ ! -e /dev/dri/renderD128 ] &&
+   [ -r /etc/glvnd/egl_vendor.d/10_mojito.json ] &&
+   [ -r /etc/vulkan/icd.d/freedreno_icd.aarch64.json ] &&
+   [ -r /usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so ] &&
+   [ ! -e /etc/mojito-kwin-software ] &&
+   [ "${MOJITO_GPU_ENV_ROLE:-}" != recovery ] &&
+   [ "${LIBGL_ALWAYS_SOFTWARE:-0}" != 1 ]; then
+    unset __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES VK_ICD_FILENAMES \
+          GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE MESA_VK_WSI_DEBUG \
+          MOJITO_WSI_DMA MOJITO_X11_SHM LIBGL_KOPPER_DRI2 \
+          MOJITO_HWC_NO_DRM LIBGL_ALWAYS_SOFTWARE
+fi
+if [ -n "$gpu" ] && [ ! -e /etc/mojito-xwayland-stock ] &&
+   [ ! -e /etc/mojito-kwin-software ] && [ ! -e /etc/mojito-qt-software ] &&
+   [ "${MOJITO_GPU_ENV_ROLE:-}" != recovery ] && [ -x "$gpu/Xwayland" ] &&
+   /usr/bin/sha256sum --strict --status --check "$gpu/Xwayland.sha256"; then
+    exec "$gpu/Xwayland" "$@"
+fi
+if [ ! -e /etc/mojito-xwayland-stock ] && [ -x /usr/bin/Xwayland ] &&
+   [ -x "$dir/libexec/Xwayland" ] && [ -s "$dir/mojito-xwayland.sha256" ] &&
+   /usr/bin/sha256sum --strict --status --check "$dir/mojito-xwayland.sha256"; then
+    exec "$dir/libexec/Xwayland" "$@"
+fi
+exec /usr/bin/Xwayland "$@"

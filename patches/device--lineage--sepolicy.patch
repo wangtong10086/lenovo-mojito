@@ -1,0 +1,24 @@
+diff --git a/common/private/backuptool.te b/common/private/backuptool.te
+index b948b613499f45cc82c97a07113046ece3306c0d..6e79e6153637f73b5804d078e2c24643d28387fa 100644
+--- a/common/private/backuptool.te
++++ b/common/private/backuptool.te
+@@ -5,7 +5,3 @@ neverallow {
+     -recovery
+     -update_engine
+ } backuptool:process transition;
+-
+-userdebug_or_eng(`
+-    permissive backuptool;
+-')
+diff --git a/common/private/recovery.te b/common/private/recovery.te
+index d0cbebb296e7d8a512d669b802ebe3f67dd26d01..d6080a03dbe3a1adbf70b660ad77b673c912f930 100644
+--- a/common/private/recovery.te
++++ b/common/private/recovery.te
+@@ -1,7 +1,4 @@
+ recovery_only(`
+-userdebug_or_eng(`
+-permissive recovery;
+-')
+ 
+ # Custom version
+ get_prop(recovery, custom_version_prop)

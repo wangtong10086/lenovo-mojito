@@ -1,0 +1,38 @@
+diff --git a/tests/appkit-desktop-shortcuts.m b/tests/appkit-desktop-shortcuts.m
+--- a/tests/appkit-desktop-shortcuts.m
++++ b/tests/appkit-desktop-shortcuts.m
+@@ -76,7 +76,34 @@
+         [show setKeyEquivalentModifierMask:NSControlKeyMask];
+         CHECK(![show _keyEquivalentDescription].length);
+         [show setKeyEquivalentModifierMask:NSControlKeyMask | NSCommandKeyMask];
++        const NSUInteger desktopModifiers = NSControlKeyMask | NSAlternateKeyMask;
++        CHECK([[show _keyEquivalentDescription] isEqualToString:@"Ctrl+Alt+F"]);
++        CHECK(![search performKeyEquivalent:press(@"f", NSControlKeyMask)]);
++        CHECK([search performKeyEquivalent:press(@"f", desktopModifiers)]);
++        CHECK(sink->other == 4);
++        DesktopSink *second = [[[DesktopSink alloc] init] autorelease];
++        NSMenuItem *alternative = [search addItemWithTitle:@"Option" action:@selector(custom:) keyEquivalent:@"f"];
++        [alternative setTarget:second];
++        [alternative setEnabled:YES];
++        [alternative setKeyEquivalentModifierMask:NSAlternateKeyMask | NSCommandKeyMask];
+         CHECK(![show _keyEquivalentDescription].length);
++        CHECK([[alternative _keyEquivalentDescription] isEqualToString:@"Ctrl+Alt+F"]);
++        CHECK([search performKeyEquivalent:press(@"f", desktopModifiers)]);
++        CHECK(sink->other == 4 && second->other == 1);
++        DesktopSink *third = [[[DesktopSink alloc] init] autorelease];
++        NSMenuItem *exact = [search addItemWithTitle:@"Exact" action:@selector(custom:) keyEquivalent:@"f"];
++        [exact setKeyEquivalentModifierMask:desktopModifiers];
++        [exact setTarget:third];
++        [exact setEnabled:YES];
++        CHECK(![show _keyEquivalentDescription].length && ![alternative _keyEquivalentDescription].length);
++        CHECK([[exact _keyEquivalentDescription] isEqualToString:@"Ctrl+Alt+F"]);
++        CHECK([search performKeyEquivalent:press(@"f", desktopModifiers)]);
++        CHECK(sink->other == 4 && second->other == 1 && third->other == 1);
++        [search removeItem:exact];
++        [search removeItem:alternative];
++        CHECK([[show _keyEquivalentDescription] isEqualToString:@"Ctrl+Alt+F"]);
++        CHECK([search performKeyEquivalent:press(@"f", desktopModifiers)]);
++        CHECK(sink->other == 5 && second->other == 1 && third->other == 1);
+         [show setKeyEquivalentModifierMask:NSCommandKeyMask];
+         [show setKeyEquivalent:@"w"];
+         CHECK([[show _keyEquivalentDescription] isEqualToString:@"Ctrl+W"]);

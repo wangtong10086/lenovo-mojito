@@ -1,0 +1,10 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+sh_binary {
+    name: "recovery-wrapper.sh",
+    src: "root/system/bin/recovery-wrapper.sh",
+    recovery: true,
+}

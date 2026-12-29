@@ -1,0 +1,33 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+index 5821cca..945c77b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -17,4 +17,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/linux_premigration/ext/mremap.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+@@ -592,4 +593,22 @@ kern_return_t _kernelrpc_mach_vm_map_trap_impl(
+ 	}
+
++#if (defined(__arm64__) || defined(__aarch64__)) && !defined(VARIANT_DYLD)
++	// Darwin reserves a whole malloc region before touching its bookkeeping.
++	// Keep partially used regions at base-page granularity on THP-always
++	// hosts. Leave large user blocks, buffers and executable memory alone.
++	if (size >= 1024 * 1024 && !(prot & PROT_EXEC)) {
++		enum { LINUX_MADV_NOHUGEPAGE = 15 };
++		switch ((uint32_t)flags >> 24) {
++		case VM_MEMORY_MALLOC_TINY:
++		case VM_MEMORY_MALLOC_SMALL:
++		case VM_MEMORY_MALLOC_MEDIUM:
++		case VM_MEMORY_MALLOC_NANO:
++			// A host without transparent huge pages may reject this hint.
++			// It must not change the result of an already successful map.
++			(void)LINUX_SYSCALL(__NR_madvise, addr, size, LINUX_MADV_NOHUGEPAGE);
++			break;
++		}
++	}
++#endif
+ 	*address = (uintptr_t)addr;
+ 	return KERN_SUCCESS;

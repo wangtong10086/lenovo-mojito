@@ -1,0 +1,54 @@
+Expose LOW as a standard Vulkan queue priority on KGSL A830.
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1992,6 +1992,13 @@
+       return;
+    }
+
++   if (is_kgsl(pdevice->instance) && pdevice->submitqueue_priority_count == 2) {
++      props->priorityCount = 2;
++      props->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
++      props->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
++      return;
++   }
++
+    props->priorityCount = MIN2(pdevice->submitqueue_priority_count, 3);
+    switch (props->priorityCount) {
+    case 1:
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -43,6 +43,12 @@
+    /* drm/msm requires a priority of 0 */
+    if (type == TU_QUEUE_SPARSE)
+       return 0;
++
++   /* KGSL exposes a lower priority for background compute. All ordinary
++    * queues keep the kernel default. Do not promote unprivileged work. */
++   if (pdevice->submitqueue_priority_count == 2 &&
++       !strcmp(pdevice->instance->knl->name, "kgsl"))
++      return global_priority == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR ? 1 : 0;
+
+    /* Valid values are from 0 to (pdevice->submitqueue_priority_count - 1),
+     * with 0 being the highest priority.
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -59,6 +59,11 @@
+               KGSL_CONTEXT_NO_GMEM_ALLOC |
+               KGSL_CONTEXT_PREAMBLE,
+    };
++
++   /* On this A830, an unspecified KGSL priority maps to 8. Level 12
++    * selects the next lower scheduling band in the Gen8 HWSCHED firmware. */
++   if (queue->priority == 1)
++      req.flags |= 12u << KGSL_CONTEXT_PRIORITY_SHIFT;
+
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+    if (ret)
+@@ -2113,4 +2118,5 @@
+
+    device->has_raytracing = tu_kgsl_get_raytracing(fd);
+
+-   device->submitqueue_priority_count = 1;
++   device->submitqueue_priority_count =
++      (device->dev_id.chip_id & 0xffffff00u) == 0x44050000u ? 2 : 1;

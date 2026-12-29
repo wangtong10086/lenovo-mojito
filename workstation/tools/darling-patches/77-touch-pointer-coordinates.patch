@@ -1,0 +1,103 @@
+diff --git a/AppKit/NSEventQueue.m b/AppKit/NSEventQueue.m
+--- a/AppKit/NSEventQueue.m
++++ b/AppKit/NSEventQueue.m
+@@ -213,6 +213,18 @@
+
+ // Touch events
+
++// Keep a synthesized mouse event and the position queried by tracking loops
++// consistent. Do not move the compositor pointer or alter hardware focus.
++static __thread BOOL directMouse;
++static __thread NSPoint directLocation;
++
++BOOL _NSEventDirectPointer(NSPoint *location) {
++    if (!directMouse)
++        return NO;
++    *location = directLocation;
++    return YES;
++}
++
+ // The NSTouchPhase of a touch event's phase field, 0 for an event that is not a change of a finger
+ static NSTouchPhase touchPhaseOfCGEvent(CGEventRef cgEvent) {
+     if (CGEventGetType(cgEvent) != (CGEventType) kCGSEventTypeGesture)
+@@ -291,6 +303,10 @@
+
+         if (made == NULL)
+             continue;
++        // Preserve the source through the queue without changing the event ABI.
++        if ([event type] == NSLeftMouseDown || [event type] == NSLeftMouseDragged ||
++            [event type] == NSLeftMouseUp)
++            CGEventSetIntegerValueField(made, kCGSTouchPhase, phase);
+         _CGSEventSetClientData(made, (CFTypeRef) event);
+         emit(made, info);
+         CFRelease(made);
+@@ -808,6 +824,8 @@
+ }
+
+ NSEvent *_NSEventQueueNextEvent(NSEventMask mask, NSDate *untilDate, NSString *mode, BOOL dequeue) {
++    if (dequeue)
++        directMouse = NO;
+     struct NextEventFilter filter = {mask, dequeue};
+     NSTimeInterval timeout = untilDate != nil ? [untilDate timeIntervalSinceNow] : 0;
+     OptionBits options = kHIReceiveNextEventSinglePass | kHIReceiveNextEventFilterIsPure;
+@@ -838,6 +856,12 @@
+     }
+
+     NSEvent *event = eventForQueuedEvent(carbonEvent, cgEvent, YES);
++    NSEventType type = [event type];
++    if ((type == NSLeftMouseDown || type == NSLeftMouseDragged || type == NSLeftMouseUp) &&
++        CGEventGetIntegerValueField(cgEvent, kCGSTouchPhase) && [event window] != nil) {
++        directLocation = [[event window] convertBaseToScreen: [event locationInWindow]];
++        directMouse = YES;
++    }
+
+     // QUIRK: a mouse event taken from the queue goes to the Carbon handlers of the event dispatcher
+     // target (which passes it on to the application target) before AppKit returns it; when a
+diff --git a/AppKit/NSEventQueue.h b/AppKit/NSEventQueue.h
+--- a/AppKit/NSEventQueue.h
++++ b/AppKit/NSEventQueue.h
+@@ -28,6 +28,11 @@
+ // does not go through the event taps and is not coalesced. Any thread.
+ __attribute__((visibility("hidden")))
+ void _NSEventQueuePost(NSEvent *event, BOOL atStart);
++
++// A direct touch emulating mouse input in the event being dispatched.
++// Coordinates are in AppKit screen points. Other input uses the real device.
++__attribute__((visibility("hidden")))
++BOOL _NSEventDirectPointer(NSPoint *location);
+
+ // One wait of -[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]: runs the run loop
+ // of the main thread once in the mode (without blocking when a wanted event is queued), then
+diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -196,6 +196,9 @@
+ // event made from nothing is where the pointer is, and the hardware state functions of the event source report
+ // the modifier flags and the buttons that are held.
+ + (NSPoint) mouseLocation {
++    NSPoint direct;
++    if (_NSEventDirectPointer(&direct))
++        return direct;
+     CGEventRef event = CGEventCreate(NULL);
+     if (event == NULL)
+         return NSZeroPoint;
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -31,6 +31,7 @@
+ #import <AppKit/NSEvent_CoreGraphics.h>
+ #import <AppKit/NSEvent_touch.h>
+ #import <AppKit/NSTouchBackend.h>
++#import "NSEventQueue.h"
+ #import <AppKit/NSGraphics.h>
+ #import <AppKit/NSImage.h>
+ #import <AppKit/NSImageView.h>
+@@ -4312,5 +4313,8 @@
+ }
+
+ - (NSPoint) mouseLocationOutsideOfEventStream {
++    NSPoint direct;
++    if (_NSEventDirectPointer(&direct))
++        return [self convertScreenToBase: direct];
+     return [_platformWindow mouseLocationOutsideOfEventStream];
+ }

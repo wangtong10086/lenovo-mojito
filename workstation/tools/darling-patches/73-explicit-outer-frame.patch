@@ -1,0 +1,77 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 42377d3..0a96c50 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -908,6 +908,13 @@ static NSUInteger menuStripMainSequence;
+ // A window was made main since the strips were checked.
+ static BOOL menuStripMainTouched;
+
++// A hidden window may be given its final outer size before the first
++// activation installs its menu. Keep this state private to the window.
++static char explicitOuterHeightKey;
++static void clearOuterHeight(NSWindow *window) {
++    objc_setAssociatedObject(window, &explicitOuterHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
+ // Whether the window could carry the strip now: it is shown, has room and a menu for it, and is no sheet and no
+ // modal window (a dialog), as panels are not either (+[NSPanel hasMainMenuForStyleMask:]).
+ - (BOOL) _canCarryMainWindowMenuStrip {
+@@ -1937,6 +1944,19 @@ static NSArray *onScreenWindowDescriptions(void) {
+           animate: (BOOL) animate
+ {
+     BOOL didSize = !NSEqualSizes(newFrame.size, _frame.size);
++    // Only an explicit change of outer height before activation reserves
++    // room for a pending main-only menu. Moving or changing width alone,
++    // creating with a content rectangle and reactivating do not.
++    if (newFrame.size.height != _frame.size.height && ![self isVisible]) {
++        NSView *strip = NS_EXTRA(NSWindow, self)->_menuView;
++        if (display && [strip isHidden] && [NSWindow _menuStripOnMainWindowOnly] &&
++            [self _menuStripPossible] && [self _hasMenuItemsToShow]) {
++            objc_setAssociatedObject(self, &explicitOuterHeightKey, @(newFrame.size.height),
++                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        } else {
++            clearOuterHeight(self);
++        }
++    }
+     BOOL didMove = !NSEqualPoints(newFrame.origin, _frame.origin);
+     NSSize moved = NSMakeSize(newFrame.origin.x - _frame.origin.x, newFrame.origin.y - _frame.origin.y);
+
+@@ -1987,6 +2007,7 @@ static NSArray *onScreenWindowDescriptions(void) {
+     content.size = size;
+     NSRect frame = [self frameRectForContentRect: content];
+     [self setFrame: frame display: YES];
++    clearOuterHeight(self);
+ }
+
+ - (void) setFrameOrigin: (NSPoint) point {
+@@ -2579,6 +2600,7 @@ static CGFloat savedFrameStripHeight(NSWindow *window) {
+     if (!NSIsEmptyRect(rect)) {
+         rect.size.height += savedFrameStripHeight(self);
+         [self setFrame: rect display: YES];
++        clearOuterHeight(self);
+     }
+ }
+
+@@ -5491,6 +5513,22 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
+         newSize.height = 0;
+     }
+
++    NSNumber *outerHeight = objc_getAssociatedObject(self, &explicitOuterHeightKey);
++    BOOL reserved = (outerHeight != nil && oldSize.height == 0 && newSize.height > 0 &&
++                     [outerHeight doubleValue] == NSHeight(_frame) &&
++                     backSize.height > newSize.height &&
++                     NSHeight([_contentView frame]) >= newSize.height + [self contentMinSize].height);
++    if (outerHeight != nil)
++        clearOuterHeight(self);
++    if (reserved) {
++        // Re-tile the unchanged outer frame exactly once. NSThemeFrame
++        // already accounts for the newly visible strip and toolbar.
++        [_backgroundView resizeSubviewsWithOldSize: backSize];
++        [_backgroundView _updateLayerContextFrames];
++        [self resetCursorRects];
++        [_backgroundView setNeedsDisplay: YES];
++        return;
++    }
+     backSize.height += newSize.height - oldSize.height;
+     [_backgroundView setAutoresizesSubviews: NO];
+     [_backgroundView setFrameSize: backSize];

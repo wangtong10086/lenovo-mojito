@@ -1,0 +1,107 @@
+Turnip: re-emit PC_RESTART_INDEX in each renderpass draw stream
+
+tu_CmdBindIndexBuffer2KHR() previously emitted PC_RESTART_INDEX directly
+into cmd->draw_cs only when cmd->state.index_size changed, while
+tu_reset_render_pass() discards draw_cs at the end of every renderpass
+without clearing index_size and tu_renderpass_begin() only re-dirtied
+PC_CNTL.primitive_restart.
+
+When a multi-renderpass command buffer (such as Zink batching KWin
+OffscreenQuickView offscreen blur/thumbnail layers before the main QML
+scene) runs renderpass #1 in SYSMEM (BR thread only) and renderpass #2
+in GMEM with hardware binning (BV + BR threads), BV never observes the
+PC_RESTART_INDEX written in renderpass #1. BV then executes indexed
+draws with PC_CNTL.primitive_restart=1 and stale PC_RESTART_INDEX=0,
+dropping every triangle or glyph referencing vertex index 0 from the
+visibility stream.
+
+Defer PC_RESTART_INDEX emission from tu_CmdBindIndexBuffer2KHR() to
+tu6_draw_common() and mark it dirty on command buffer begin, renderpass
+begin, index buffer type/restart-index change, secondary execution, and
+TU_CMD_DIRTY_DRAW_STATE (matching upstream Mesa 26.3.x behavior).
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2974,6 +2974,10 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
+     */
+    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+               MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
++   /* PC_RESTART_INDEX is emitted directly into draw_cs and must be
++    * re-emitted for each renderpass so both BV and BR observe it.
++    */
++   cmd->state.restart_index_dirty = true;
+ 
+    cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
+ 
+@@ -4234,6 +4238,7 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+    cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.vi;
+    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
+    cmd_buffer->state.index_size = 0xff; /* dirty restart index */
++   cmd_buffer->state.restart_index_dirty = true;
+    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* dirty value */
+ 
+    tu_cache_init(&cmd_buffer->state.cache);
+@@ -4485,9 +4490,14 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+    }
+ 
+    if (buf) {
+-      /* initialize/update the restart index */
+-      if (cmd->state.index_size != index_size)
+-         tu_cs_emit_regs(&cmd->draw_cs, PC_RESTART_INDEX(CHIP, restart_index));
++      /* Defer PC_RESTART_INDEX emission to tu6_draw_common() so each
++       * renderpass emits it into its active draw_cs.
++       */
++      if (cmd->state.index_size != index_size ||
++          cmd->state.restart_index != restart_index) {
++         cmd->state.restart_index = restart_index;
++         cmd->state.restart_index_dirty = true;
++      }
+ 
+       cmd->state.index_va = vk_buffer_address(&buf->vk, offset);
+       cmd->state.max_index_count = size >> index_shift;
+@@ -4496,6 +4506,8 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+       cmd->state.index_va = 0;
+       cmd->state.max_index_count = 0;
+       cmd->state.index_size = 0;
++      cmd->state.restart_index = restart_index;
++      cmd->state.restart_index_dirty = true;
+    }
+ }
+ TU_GENX(tu_CmdBindIndexBuffer2KHR);
+@@ -6361,6 +6373,8 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+       }
+ 
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
++      cmd->state.restart_index = secondary->state.restart_index;
++      cmd->state.restart_index_dirty = true;
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+ 
+@@ -8123,6 +8137,15 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
++   if (indexed &&
++       (cmd->state.restart_index_dirty ||
++        (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE))) {
++      tu_cs_emit_regs(cs, PC_RESTART_INDEX(CHIP, cmd->state.restart_index));
++      cmd->state.restart_index_dirty = false;
++   } else if (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) {
++      cmd->state.restart_index_dirty = true;
++   }
++
+    if (cmd->device->physical_device->info->props.has_rt_workaround &&
+        cmd->state.program.uses_ray_intersection) {
+       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -506,7 +506,9 @@ struct tu_cmd_state
+    /* Index buffer */
+    uint64_t index_va;
+    uint32_t max_index_count;
++   uint32_t restart_index;
+    uint8_t index_size;
++   bool restart_index_dirty;
+ 
+    /* because streamout base has to be 32-byte aligned
+     * there is an extra offset to deal with when it is

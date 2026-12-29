@@ -1,0 +1,113 @@
+diff --git a/CFString.c b/CFString.c
+index 73bc228..50c46ed 100644
+--- a/CFString.c
++++ b/CFString.c
+@@ -44,6 +44,7 @@
+ #include "CFStringLocalizedFormat.h"
+ #include <unicode/uloc.h>
+ #include <unicode/upluralrules.h>
++#include <unicode/uchar.h>
+ #endif
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -3672,6 +3673,82 @@ CF_INLINE bool _CFStringIsVirama(UTF32Char character, const uint8_t *combClassBM
+     return ((character == COMBINING_GRAPHEME_JOINER) || (CFUniCharGetCombiningPropertyForCharacter(character, (const uint8_t *)((character < 0x10000) ? combClassBMP : CFUniCharGetUnicodePropertyDataForPlane(kCFUniCharCombiningProperty, (character >> 16)))) == 9) ? true : false);
+ }
+
++// UAX #29 GB9, GB11 and GB12/13. Work with scalars, even when a caller
++// asks about the low surrogate or a joiner. Only inspect the adjacent
++// sequence. Script-specific cursor/deletion rules elsewhere stay intact.
++static UTF32Char __CFClusterScalar(CFStringInlineBuffer *buffer, CFIndex start) {
++    UTF16Char c = CFStringGetCharacterFromInlineBuffer(buffer, start);
++    if (CFUniCharIsSurrogateHighCharacter(c)) {
++        UTF16Char low = CFStringGetCharacterFromInlineBuffer(buffer, start + 1);
++        if (CFUniCharIsSurrogateLowCharacter(low))
++            return CFUniCharGetLongCharacterForSurrogatePair(c, low);
++    }
++    return c;
++}
++
++static CFIndex __CFClusterStart(CFStringInlineBuffer *buffer, CFIndex at) {
++    if (at > 0 && CFUniCharIsSurrogateLowCharacter(CFStringGetCharacterFromInlineBuffer(buffer, at)) &&
++        CFUniCharIsSurrogateHighCharacter(CFStringGetCharacterFromInlineBuffer(buffer, at - 1)))
++        --at;
++    return at;
++}
++
++static bool __CFClusterExtend(UTF32Char c) {
++    return u_getIntPropertyValue(c, UCHAR_GRAPHEME_CLUSTER_BREAK) == U_GCB_EXTEND;
++}
++
++static CFRange __CFEmojiRange(CFStringInlineBuffer *buffer, CFIndex at, CFIndex length, CFRange original) {
++    CFIndex first = __CFClusterStart(buffer, at);
++    UTF32Char c = __CFClusterScalar(buffer, first);
++    if (c < 0xa9 || (c >= 0x3400 && c < 0xd800))
++        return original;
++    while (first > 0 && (c == ZERO_WIDTH_JOINER || __CFClusterExtend(c))) {
++        first = __CFClusterStart(buffer, first - 1);
++        c = __CFClusterScalar(buffer, first);
++    }
++    CFIndex end = first + (c > 0xffff ? 2 : 1);
++    if (u_hasBinaryProperty(c, UCHAR_REGIONAL_INDICATOR)) {
++        CFIndex start = first;
++        while (start >= 2 && u_hasBinaryProperty(__CFClusterScalar(buffer, start - 2), UCHAR_REGIONAL_INDICATOR))
++            start -= 2;
++        first -= (first - start) % 4;
++        end = first + 2;
++        if (end < length && u_hasBinaryProperty(__CFClusterScalar(buffer, end), UCHAR_REGIONAL_INDICATOR))
++            end += 2;
++    } else if (u_hasBinaryProperty(c, UCHAR_EXTENDED_PICTOGRAPHIC)) {
++        while (first >= 2 && CFStringGetCharacterFromInlineBuffer(buffer, first - 1) == ZERO_WIDTH_JOINER) {
++            CFIndex prior = __CFClusterStart(buffer, first - 2);
++            UTF32Char previous = __CFClusterScalar(buffer, prior);
++            while (prior > 0 && __CFClusterExtend(previous)) {
++                prior = __CFClusterStart(buffer, prior - 1);
++                previous = __CFClusterScalar(buffer, prior);
++            }
++            if (!u_hasBinaryProperty(previous, UCHAR_EXTENDED_PICTOGRAPHIC))
++                break;
++            first = prior;
++        }
++    } else {
++        return original;
++    }
++    bool join = u_hasBinaryProperty(c, UCHAR_EXTENDED_PICTOGRAPHIC);
++    while (end < length) {
++        UTF32Char next = __CFClusterScalar(buffer, end);
++        if (next == ZERO_WIDTH_JOINER) {
++            ++end;
++            if (end >= length || !join ||
++                !u_hasBinaryProperty(__CFClusterScalar(buffer, end), UCHAR_EXTENDED_PICTOGRAPHIC))
++                break;
++            next = __CFClusterScalar(buffer, end);
++        } else if (!__CFClusterExtend(next)) {
++            break;
++        }
++        end += next > 0xffff ? 2 : 1;
++    }
++    if (at < first || at >= end)
++        return original;
++    return CFRangeMake(first, end - first);
++}
++
+ CFRange CFStringGetRangeOfCharacterClusterAtIndex(CFStringRef string, CFIndex charIndex, CFStringCharacterClusterType type) {
+     CFRange range;
+     CFIndex currentIndex;
+@@ -3684,7 +3761,7 @@ CFRange CFStringGetRangeOfCharacterClusterAtIndex(CFStringRef string, CFIndex ch
+     UTF32Char character;
+     UTF16Char otherSurrogate;
+
+-    if (charIndex >= length) return CFRangeMake(kCFNotFound, 0);
++    if (charIndex < 0 || charIndex >= length) return CFRangeMake(kCFNotFound, 0);
+
+     /* Fast case.  If we're eight-bit, it's either the default encoding is cheap or the content is all ASCII.  Watch out when (or if) adding more 8bit Mac-scripts in CFStringEncodingConverters
+     */
+@@ -3846,7 +3923,7 @@ CFRange CFStringGetRangeOfCharacterClusterAtIndex(CFStringRef string, CFIndex ch
+             if (currentIndex > (range.location + range.length)) range.length = currentIndex - range.location;
+         }
+     }
+-    return range;
++    return __CFEmojiRange(&stringBuffer, charIndex, length, range);
+ }
+
+ CFRange CFStringGetRangeOfComposedCharactersAtIndex(CFStringRef theString, CFIndex theIndex) {

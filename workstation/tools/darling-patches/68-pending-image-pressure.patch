@@ -1,0 +1,18 @@
+diff --git a/src/indium/memory-pool.cpp b/src/indium/memory-pool.cpp
+index cfe043a..f88df2d 100644
+--- a/src/indium/memory-pool.cpp
++++ b/src/indium/memory-pool.cpp
+@@ -245,8 +245,11 @@ Indium::MemoryPool::Allocation Indium::MemoryPool::allocate(VkDevice device, uin
+ 		block->memory = allocateMemory(device, typeIndex, blockSize, deviceAddress);
+ 	} catch (const OutOfMemory&) {
+ 		if (!_spareBytes) throw;
+-		// We already hold _mutex while placing a suballocation.
+-		for (auto& spare : _spares) if (spare) dropSpare(device, spare);
++		// We already hold _mutex while placing a suballocation. A failed
++		// allocation does not make an outstanding image barrier complete.
++		for (auto& spare : _spares) {
++			if (spare && retireImage(device, *spare)) dropSpare(device, spare);
++		}
+ 		block->memory = allocateMemory(device, typeIndex, blockSize, deviceAddress);
+ 	}
+ 	block->ranges = RangeAllocator(blockSize);

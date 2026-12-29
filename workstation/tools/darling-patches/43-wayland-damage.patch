@@ -1,0 +1,439 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index c777b06..cf5dd35 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -22,6 +22,7 @@
+ #include <wayland-util.h>
+ 
+ #import <CoreGraphics/CGSWindow.h>
++#import <CoreGraphics/CGSWindowDamage.h>
+ #import "WaylandDisplay.h"
+ #import "WaylandFullscreen.h"
+ 
+@@ -153,7 +154,8 @@ typedef enum {
+     WaylandFullscreenTracker _fullscreenTracker;
+     BOOL _configureUpdatePending;
+     NSUInteger _surfaceGeneration;
+-    CGRect _pendingDamage;           // backing-pixel region modified since last present; CGRectNull if none
++    CGSWindowDamage _pendingDamage;  // backing pixels modified since last present
++    BOOL _batchDamage;
+     BOOL _pendingDamageFull;         // entire backing needs present (new context, decorations, untracked draw)
+     BOOL _decorationsDirty;          // client-side decorations need redrawing before present
+     BOOL _presentedCurrentContext;   // current _context has been handed to _cgsWindow at least once
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 1278957..add7f09 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -105,7 +105,8 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
+     _hasShadow = [delegate hasShadow];
+     _deviceDictionary = [NSMutableDictionary new];
+     _surfaceOutputs = [NSMutableSet new];
+-    _pendingDamage = CGRectNull;
++    const char *regions = getenv("DARLING_WAYLAND_DAMAGE_REGIONS");
++    _batchDamage = regions && !strcmp(regions, "1");
+     _display = [(WaylandDisplay *) [NSDisplay currentDisplay] retain];
+     // Until Wayland identifies an output, keep the scale NSWindow used
+     // before it acquired a window number. A hidden window can already
+@@ -169,7 +170,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
+ }
+ 
+ - (void) resetBackingTracking {
+-    _pendingDamage = CGRectNull;
++    _pendingDamage.count = 0;
+     _pendingDamageFull = NO;
+     _decorationsDirty = NO;
+     _presentedCurrentContext = NO;
+@@ -1710,7 +1711,7 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
+         if (_context != nil) {
+             _decorationsDirty = YES;
+             _pendingDamageFull = YES;
+-            _pendingDamage = CGRectNull;
++            _pendingDamage.count = 0;
+             _presentedCurrentContext = NO;
+         }
+     }
+@@ -1768,7 +1769,10 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
+     CGRect backingRect = CGRectIntersection(CGRectMake(px0, py0, px1 - px0, py1 - py0), full);
+     if (CGRectIsNull(backingRect) || backingRect.size.width <= 0 || backingRect.size.height <= 0)
+         return;
+-    _pendingDamage = CGRectIsNull(_pendingDamage) ? backingRect : CGRectUnion(_pendingDamage, backingRect);
++    if (!_batchDamage && _pendingDamage.count)
++        _pendingDamage.rects[0] = CGRectUnion(_pendingDamage.rects[0], backingRect);
++    else
++        CGSAddDamage(&_pendingDamage, backingRect);
+ }
+ 
+ - (void) drawDecorations {
+@@ -1819,7 +1823,7 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
+     if (_context == nil)
+         return;
+     [self drawDecorations];
+-    if (_presentedCurrentContext && !_pendingDamageFull && CGRectIsNull(_pendingDamage))
++    if (_presentedCurrentContext && !_pendingDamageFull && !_pendingDamage.count)
+         return;
+     [self drawShadowEdge];
+     O2ContextFlush(_context);
+@@ -1839,19 +1843,18 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
+     size_t stride = O2SurfaceGetBytesPerRow(surface);
+     if (pixels == NULL || width == 0 || height == 0 || stride < width * 4)
+         return;
+-    CGRect damage = (_pendingDamageFull || !_presentedCurrentContext || CGRectIsNull(_pendingDamage))
+-        ? CGRectMake(0, 0, width, height) : _pendingDamage;
++    if (_pendingDamageFull || !_presentedCurrentContext || !_pendingDamage.count)
++        CGSSetDamage(&_pendingDamage, CGRectMake(0, 0, width, height));
+     [_cgsWindow setPresentedBackingScale: _renderScale120
+                             integerScale: _bufferScale
+                              logicalSize: NSSizeToCGSize([self logicalSurfaceSize])];
+-    if ([_cgsWindow presentBackingBytes: pixels
+-                                  width: width
+-                                 height: height
+-                            bytesPerRow: stride
+-                                 damage: damage
+-                                 opaque: _isOpaque
+-                                  owner: _context]) {
+-        _pendingDamage = CGRectNull;
++    BOOL accepted = _pendingDamage.count == 1
++        ? [_cgsWindow presentBackingBytes: pixels width: width height: height bytesPerRow: stride
++                                   damage: _pendingDamage.rects[0] opaque: _isOpaque owner: _context]
++        : [_cgsWindow presentBackingBytes: pixels width: width height: height bytesPerRow: stride
++                              damageRects: _pendingDamage.rects count: _pendingDamage.count opaque: _isOpaque owner: _context];
++    if (accepted) {
++        _pendingDamage.count = 0;
+         _pendingDamageFull = NO;
+         _presentedCurrentContext = YES;
+     }
+diff --git a/CoreGraphics/CGSWindow.m b/CoreGraphics/CGSWindow.m
+index c48b5fa..0e79565 100644
+--- a/CoreGraphics/CGSWindow.m
++++ b/CoreGraphics/CGSWindow.m
+@@ -440,6 +440,18 @@ const CFStringRef kCGSWindowTitle = CFSTR("WindowTitle");
+     return NO;
+ }
+ 
++- (BOOL) presentBackingBytes: (const void *) bytes width: (size_t) width height: (size_t) height
++                 bytesPerRow: (size_t) rowBytes damageRects: (const CGRect *) rects count: (unsigned) count
++                      opaque: (BOOL) opaque owner: (id) owner {
++    if (rects == NULL || count == 0)
++        return NO;
++    CGRect damage = rects[0];
++    for (unsigned i = 1; i < count; ++i)
++        damage = CGRectUnion(damage, rects[i]);
++    return [self presentBackingBytes: bytes width: width height: height bytesPerRow: rowBytes
++                              damage: damage opaque: opaque owner: owner];
++}
++
+ - (void) discardPresentedBacking {
+ }
+ 
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.h b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+index 630e124..dac090c 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.h
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+@@ -43,6 +43,7 @@
+ #define CGSWINDOWWAYLAND_H
+ 
+ #import <CoreGraphics/CGSWindow.h>
++#import <CoreGraphics/CGSWindowDamage.h>
+ #import "WaylandLibrary.h"
+ #ifdef WAYLAND_HAS_IOSURFACE
+ #import <IOSurface/IOSurfaceRef.h>
+@@ -68,9 +69,7 @@ struct CGSWaylandPresentBuffer {
+     uint32_t format;      // wl_shm format, used to reuse a matching buffer
+     BOOL busy;            // attached and not yet released by the compositor
+     BOOL explicitSync;    // committed with a release point: the compositor sends no wl_buffer.release for it
+-    CGRect dirty;         // backing-pixel region not yet copied into this slot; CGRectNull when up to date
+-    CGRect extraDirty[7]; // disjoint updates since this slot was last presented
+-    unsigned extraCount;
++    CGSWindowDamage dirty; // changes since this slot was last presented
+ };
+ 
+ typedef enum {
+@@ -201,7 +200,7 @@ typedef enum {
+     id _uiBacking;
+     const uint8_t *_uiBackingBytes;
+     size_t _uiBackingWidth, _uiBackingHeight, _uiBackingRowBytes;
+-    CGRect _uiBackingDamage; // in backing pixels; CGRectNull while there is none
++    CGSWindowDamage _uiBackingDamage; // changes since the last surface commit
+     BOOL _uiBackingPending, _uiBackingOpaque;
+     struct CGSWaylandPresentBuffer _uiBuffers[2];
+     struct wl_proxy *_uiFrameCallback;
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+index 5e1b31a..a9f4de9 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+@@ -36,38 +36,21 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
+-// A small update in the title bar and another in the player controls should
+-// not cause a full Retina window copy. Keep a bounded list per buffer.
+-static void addDirty(struct CGSWaylandPresentBuffer *slot, CGRect part) {
+-    if (CGRectIsNull(slot->dirty)) {
+-        slot->dirty = part;
+-        return;
+-    }
+-    for (unsigned i = 0; i <= slot->extraCount; i++) {
+-        CGRect *rect = i ? &slot->extraDirty[i - 1] : &slot->dirty;
+-        CGRect merged = CGRectUnion(*rect, part);
+-        if (merged.size.width * merged.size.height <=
+-            rect->size.width * rect->size.height + part.size.width * part.size.height) {
+-            *rect = merged;
+-            return;
+-        }
+-    }
+-    if (slot->extraCount < sizeof(slot->extraDirty) / sizeof(slot->extraDirty[0]))
+-        slot->extraDirty[slot->extraCount++] = part;
+-    else
+-        slot->dirty = CGRectUnion(slot->dirty, part);
+-}
+-
+ static void copyDirty(struct CGSWaylandPresentBuffer *slot, uint8_t *dst, size_t stride,
+                       const uint8_t *src, size_t sourceStride, CGRect full) {
+-    for (unsigned i = 0; i <= slot->extraCount; i++) {
+-        CGRect rect = i ? slot->extraDirty[i - 1] : slot->dirty;
++    for (unsigned i = 0; i < slot->dirty.count; i++) {
++        CGRect rect = slot->dirty.rects[i];
+         CGRect part = CGRectIntersection(CGRectIntegral(rect), full);
+         if (CGRectIsNull(part) || CGRectIsEmpty(part))
+             continue;
+         size_t offset = (size_t) part.origin.x * 4;
+         size_t bytes = (size_t) part.size.width * 4;
+         size_t end = (size_t) CGRectGetMaxY(part);
++        if (offset == 0 && bytes == stride && bytes == sourceStride) {
++            size_t start = (size_t) part.origin.y;
++            memcpy(dst + start * stride, src + start * stride, (end - start) * stride);
++            continue;
++        }
+         for (size_t row = (size_t) part.origin.y; row < end; row++)
+             memcpy(dst + row * stride + offset, src + row * sourceStride + offset, bytes);
+     }
+@@ -164,8 +147,16 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+                       damage: (CGRect) damage
+                       opaque: (BOOL) opaque
+                        owner: (id) owner {
++    return [self presentBackingBytes: bytes width: width height: height bytesPerRow: rowBytes
++                         damageRects: &damage count: 1 opaque: opaque owner: owner];
++}
++
++- (BOOL) presentBackingBytes: (const void *) bytes width: (size_t) width height: (size_t) height
++                 bytesPerRow: (size_t) rowBytes damageRects: (const CGRect *) rects count: (unsigned) count
++                      opaque: (BOOL) opaque owner: (id) owner {
+     if (!_ui || _surface == NULL || bytes == NULL || owner == nil || width == 0 || height == 0 ||
+-        width > INT32_MAX / 4 || height > INT32_MAX / (width * 4) || rowBytes < width * 4)
++        rects == NULL || !count || count > CGSMaxDamageRects ||
++        width > INT32_MAX / 4 || height > INT32_MAX / (width * 4) || rowBytes < width * 4 || rowBytes > SIZE_MAX / height)
+         return NO;
+ 
+     BOOL backingReplaced = (_uiBacking == nil || _uiBacking != owner ||
+@@ -185,23 +176,24 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     CGRect full = CGRectMake(0, 0, width, height);
+     if (backingReplaced) {
+         for (int i = 0; i < 2; i++)
+-            if (_uiBuffers[i].buffer != NULL) {
+-                _uiBuffers[i].dirty = full;
+-                _uiBuffers[i].extraCount = 0;
+-            }
+-        _uiBackingDamage = full;
++            if (_uiBuffers[i].buffer != NULL)
++                CGSSetDamage(&_uiBuffers[i].dirty, full);
++        CGSSetDamage(&_uiBackingDamage, full);
+         _uiBackingPending = YES;
+     } else {
+-        CGRect part = CGRectNull;
+-        if (isfinite(damage.origin.x) && isfinite(damage.origin.y) &&
+-            isfinite(damage.size.width) && isfinite(damage.size.height))
+-            part = CGRectIntersection(CGRectIntegral(damage), full);
+-        if (!CGRectIsNull(part) && part.size.width >= 1 && part.size.height >= 1) {
+-            _uiBackingDamage = _uiBackingPending ? CGRectUnion(_uiBackingDamage, part) : part;
+-            _uiBackingPending = YES;
+-            for (int i = 0; i < 2; i++)
+-                if (_uiBuffers[i].buffer != NULL)
+-                    addDirty(&_uiBuffers[i], part);
++        for (unsigned j = 0; j < count; ++j) {
++            CGRect damage = rects[j];
++            CGRect part = CGRectNull;
++            if (isfinite(damage.origin.x) && isfinite(damage.origin.y) &&
++                isfinite(damage.size.width) && isfinite(damage.size.height))
++                part = CGRectIntersection(CGRectIntegral(damage), full);
++            if (!CGRectIsNull(part) && part.size.width >= 1 && part.size.height >= 1) {
++                CGSAddDamage(&_uiBackingDamage, part);
++                _uiBackingPending = YES;
++                for (int i = 0; i < 2; i++)
++                    if (_uiBuffers[i].buffer != NULL)
++                        CGSAddDamage(&_uiBuffers[i].dirty, part);
++            }
+         }
+     }
+     [self presentBackingIfPossible];
+@@ -213,7 +205,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     _uiBacking = nil;
+     _uiBackingBytes = NULL;
+     _uiBackingPending = NO;
+-    _uiBackingDamage = CGRectNull;
++    _uiBackingDamage.count = 0;
+ }
+ 
+ - (void) toplevelConfigureApplied {
+@@ -237,7 +229,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     _uiConfigureApplied = _uiConfigureUnapplied = NO;
+     if (_uiBacking != nil) {
+         _uiBackingPending = YES;
+-        _uiBackingDamage = CGRectMake(0, 0, _uiBackingWidth, _uiBackingHeight);
++        CGSSetDamage(&_uiBackingDamage, CGRectMake(0, 0, _uiBackingWidth, _uiBackingHeight));
+     }
+ }
+ 
+@@ -340,7 +332,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+                     reusable->width = width;
+                     reusable->height = height;
+                     reusable->format = format;
+-                    reusable->dirty = CGRectMake(0, 0, width, height);
++                    CGSSetDamage(&reusable->dirty, CGRectMake(0, 0, width, height));
+                     return reusable;
+                 }
+                 CFRelease(surface);
+@@ -394,7 +386,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     reusable->width = width;
+     reusable->height = height;
+     reusable->format = format;
+-    reusable->dirty = CGRectMake(0, 0, width, height);
++    CGSSetDamage(&reusable->dirty, CGRectMake(0, 0, width, height));
+     return reusable;
+ }
+ 
+@@ -482,7 +474,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     }
+ 
+     CGRect full = CGRectMake(0, 0, width, height);
+-    if (!CGRectIsNull(buffer->dirty)) {
++    if (buffer->dirty.count) {
+ #ifdef WAYLAND_HAS_IOSURFACE
+         if (buffer->surface != NULL) {
+             if (IOSurfaceLock(buffer->surface, 0, NULL) != kIOSurfaceSuccess)
+@@ -500,8 +492,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+         {
+             copyDirty(buffer, buffer->data, width * 4, pixels, sourceStride, full);
+         }
+-        buffer->dirty = CGRectNull;
+-        buffer->extraCount = 0;
++        buffer->dirty.count = 0;
+     }
+ 
+     uint32_t compositorVersion = WL.wl_proxy_get_version(_waylandConnection->_compositor);
+@@ -518,20 +509,21 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     union wl_argument attach[3] = {{.o = (struct wl_object *) buffer->buffer}, {.i = 0}, {.i = 0}};
+     WaylandMarshal(_surface, WP_SURFACE_ATTACH, NULL, 0, attach);
+ 
+-    union wl_argument damage[4] = {{.i = 0}, {.i = 0}, {.i = logicalWidth}, {.i = logicalHeight}};
+     if (compositorVersion >= 4) {
+-        CGRect part = full;
+-        if (CGSizeEqualToSize(_uiCommittedSize, CGSizeMake(logicalWidth, logicalHeight))) {
+-            part = CGRectIntersection(_uiBackingDamage, full);
+-            if (CGRectIsNull(part) || part.size.width < 1 || part.size.height < 1)
+-                part = full;
++        // Tell the compositor what changed since the previous commit. The
++        // selected slot can be older and required additional catch-up copies.
++        if (!_uiBackingDamage.count || !CGSizeEqualToSize(_uiCommittedSize, CGSizeMake(logicalWidth, logicalHeight)))
++            CGSSetDamage(&_uiBackingDamage, full);
++        for (unsigned i = 0; i < _uiBackingDamage.count; ++i) {
++            CGRect part = _uiBackingDamage.rects[i];
++            union wl_argument damage[4] = {{.i = (int32_t) part.origin.x}, {.i = (int32_t) part.origin.y},
++                                           {.i = (int32_t) part.size.width}, {.i = (int32_t) part.size.height}};
++            WaylandMarshal(_surface, WP_SURFACE_DAMAGE_BUFFER, NULL, 0, damage);
+         }
+-        damage[0].i = (int32_t) part.origin.x;
+-        damage[1].i = (int32_t) part.origin.y;
+-        damage[2].i = (int32_t) part.size.width;
+-        damage[3].i = (int32_t) part.size.height;
++    } else {
++        union wl_argument damage[4] = {{.i = 0}, {.i = 0}, {.i = logicalWidth}, {.i = logicalHeight}};
++        WaylandMarshal(_surface, WP_SURFACE_DAMAGE, NULL, 0, damage);
+     }
+-    WaylandMarshal(_surface, compositorVersion >= 4 ? WP_SURFACE_DAMAGE_BUFFER : WP_SURFACE_DAMAGE, NULL, 0, damage);
+ 
+     _uiCommittedSize = CGSizeMake(logicalWidth, logicalHeight);
+     _uiFrameCallback = [self newFrameCallback];
+@@ -542,7 +534,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     [self commitUISurface];
+     buffer->busy = YES;
+     _uiBackingPending = NO;
+-    _uiBackingDamage = CGRectNull;
++    _uiBackingDamage.count = 0;
+     [_waylandConnection flush];
+ }
+ 
+diff --git a/CoreGraphics/include/CoreGraphics/CGSWindow.h b/CoreGraphics/include/CoreGraphics/CGSWindow.h
+index dde7341..ea2e68b 100644
+--- a/CoreGraphics/include/CoreGraphics/CGSWindow.h
++++ b/CoreGraphics/include/CoreGraphics/CGSWindow.h
+@@ -466,6 +466,11 @@ typedef struct {
+ // other means), YES when the window shows the backing now or will.
+ -(BOOL) presentBackingBytes:(const void*) bytes width:(size_t) width height:(size_t) height
+ 	bytesPerRow:(size_t) rowBytes damage:(CGRect) damage opaque:(BOOL) opaque owner:(id) owner;
++// Private batch form. The list is borrowed for the call only. All rectangles
++// belong to the same frame and must be recorded before any commit.
++-(BOOL) presentBackingBytes:(const void*) bytes width:(size_t) width height:(size_t) height
++	bytesPerRow:(size_t) rowBytes damageRects:(const CGRect*) rects count:(unsigned) count
++	opaque:(BOOL) opaque owner:(id) owner;
+ // The backing given to -presentBackingBytes:... is replaced or gone (the window was resized, the scale changed): the window
+ // releases its owner and forgets the damage, and shows nothing until it is given the next one.
+ -(void) discardPresentedBacking;
+diff --git a/CoreGraphics/include/CoreGraphics/CGSWindowDamage.h b/CoreGraphics/include/CoreGraphics/CGSWindowDamage.h
+new file mode 100644
+index 0000000..82ee0df
+--- /dev/null
++++ b/CoreGraphics/include/CoreGraphics/CGSWindowDamage.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <CoreGraphics/CGGeometry.h>
++
++// Private, bounded list of integral backing-pixel rectangles. A region belongs
++// either to a pending commit or to a slot that may be several commits behind.
++enum { CGSMaxDamageRects = 8 };
++typedef struct {
++    CGRect rects[CGSMaxDamageRects];
++    unsigned count;
++} CGSWindowDamage;
++
++static inline void CGSSetDamage(CGSWindowDamage *region, CGRect rect) {
++    region->rects[0] = rect;
++    region->count = 1;
++}
++
++static inline double CGSDamageArea(CGRect rect) {
++    return (double) rect.size.width * rect.size.height;
++}
++
++// Callers clip to the backing first. Merge adjacent updates with no extra
++// traffic, including a new rectangle that subsumes several queued updates.
++// On overflow extend the least expensive existing rectangle, never drop one.
++static inline void CGSAddDamage(CGSWindowDamage *region, CGRect rect) {
++    unsigned best = 0;
++    double least = 0;
++    for (unsigned i = 0; i < region->count;) {
++        CGRect current = region->rects[i];
++        CGRect merged = CGRectUnion(current, rect);
++        double increase = CGSDamageArea(merged) - CGSDamageArea(current);
++        if (increase <= CGSDamageArea(rect)) {
++            if (region->count == 1) {
++                region->rects[0] = merged;
++                return;
++            }
++            rect = merged;
++            region->rects[i] = region->rects[--region->count];
++            i = 0;
++            continue;
++        }
++        if (i == 0 || increase < least) {
++            best = i;
++            least = increase;
++        }
++        ++i;
++    }
++    if (region->count < CGSMaxDamageRects)
++        region->rects[region->count++] = rect;
++    else
++        region->rects[best] = CGRectUnion(region->rects[best], rect);
++}

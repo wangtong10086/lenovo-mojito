@@ -1,0 +1,110 @@
+diff --git a/private/domain.te b/private/domain.te
+index 7d5869e163a20568d45033b659f520d7ed9aa0fd..06f055b8c037dcd9f46566fe9d1b4da3a043c947 100644
+--- a/private/domain.te
++++ b/private/domain.te
+@@ -1962,6 +1962,7 @@ neverallow {
+     -appdomain
+     with_asan(`-asan_extract')
+     -shell
++    -mojito_linux_mgr
+     userdebug_or_eng(`-su')
+     -system_server_startup # for memfd backed executable regions
+     -app_zygote
+@@ -2098,6 +2099,7 @@ neverallow {
+     domain
+     -apexd
+     -dexopt_chroot_setup
++    -mojito_linux_mgr
+     recovery_only(`-fastbootd')
+     -init
+     -kernel
+@@ -2376,8 +2378,8 @@ neverallow { domain -init } kcmdlinectrl:process { dyntransition transition };
+ # For now, don't allow processes other than gmscore to access /data/misc_ce/<userid>/checkin
+ neverallow { domain -gmscore_app -init -vold_prepare_subdirs } checkin_data_file:{dir file} *;
+ 
+-neverallow { domain -dexopt_chroot_setup -init } proc:{ file dir } mounton;
+-neverallow { domain -dexopt_chroot_setup -init -zygote } proc_type:{ file dir } mounton;
++neverallow { domain -dexopt_chroot_setup -mojito_linux_mgr -init } proc:{ file dir } mounton;
++neverallow { domain -dexopt_chroot_setup -mojito_linux_mgr -init -zygote } proc_type:{ file dir } mounton;
+ 
+ # Only init/vendor are allowed to write sysfs_pgsize_migration;
+ # ueventd needs write access to all sysfs files.
+diff --git a/private/mojito_linux_mgr.te b/private/mojito_linux_mgr.te
+new file mode 100644
+index 0000000000000000000000000000000000000000..c162efc12c3ba3e442f1c233d6169c053bd3aac3
+--- /dev/null
++++ b/private/mojito_linux_mgr.te
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: Apache-2.0
++# Core domain declaration for mojito_linux_mgr (referenced in private/domain.te
++# alongside dexopt_chroot_setup for pure-native zero-Magisk chroot mount/unmount).
++# All policy rules live in vendor/mojito/workstation/sepolicy/private/mojito_linux_mgr.te.
++type mojito_linux_mgr, domain, coredomain, mlstrustedsubject;
+diff --git a/private/untrusted_app_25.te b/private/untrusted_app_25.te
+index a8e73ca754e6e8e6c8d40ffa613f426a2b3b0c77..7cbadd45ccf9dac00d299a15f84a1b9e4b07ba6c 100644
+--- a/private/untrusted_app_25.te
++++ b/private/untrusted_app_25.te
+@@ -49,11 +49,7 @@ auditallow untrusted_app_25 ashmem_device:chr_file open;
+ # Read /mnt/sdcard symlink.
+ allow untrusted_app_25 mnt_sdcard_file:lnk_file r_file_perms;
+ 
+-# allow sending RTM_GETNEIGH{TBL} messages.
+-allow untrusted_app_25 self:netlink_route_socket nlmsg_getneigh;
+-auditallow untrusted_app_25 self:netlink_route_socket nlmsg_getneigh;
+-allowxperm untrusted_app_25 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
+-auditallowxperm untrusted_app_25 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
++# RTM_GETNEIGH{TBL} disabled for privacy hardening (matches targetSdk >= 31).
+ 
+ # Connect to mdnsd via mdnsd socket.
+ unix_socket_connect(untrusted_app_25, mdnsd, mdnsd)
+diff --git a/private/untrusted_app_27.te b/private/untrusted_app_27.te
+index 484355b969da77b8e90b4fb5b547f030b1c17ca8..ce4a4f3e50a406e1bb4c72eded2fcbf6c29dd496 100644
+--- a/private/untrusted_app_27.te
++++ b/private/untrusted_app_27.te
+@@ -37,11 +37,7 @@ auditallow untrusted_app_27 ashmem_device:chr_file open;
+ # Read /mnt/sdcard symlink.
+ allow untrusted_app_27 mnt_sdcard_file:lnk_file r_file_perms;
+ 
+-# allow sending RTM_GETNEIGH{TBL} messages.
+-allow untrusted_app_27 self:netlink_route_socket nlmsg_getneigh;
+-auditallow untrusted_app_27 self:netlink_route_socket nlmsg_getneigh;
+-allowxperm untrusted_app_27 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
+-auditallowxperm untrusted_app_27 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
++# RTM_GETNEIGH{TBL} disabled for privacy hardening (matches targetSdk >= 31).
+ 
+ # Connect to mdnsd via mdnsd socket.
+ unix_socket_connect(untrusted_app_27, mdnsd, mdnsd)
+diff --git a/private/untrusted_app_29.te b/private/untrusted_app_29.te
+index 5ce4e790ca351fa02d60f1aeb351d8285154fb8e..8f92b18f052a23dce6867265517f70b8bb0c2805 100644
+--- a/private/untrusted_app_29.te
++++ b/private/untrusted_app_29.te
+@@ -15,11 +15,7 @@ untrusted_app_domain(untrusted_app_29)
+ net_domain(untrusted_app_29)
+ bluetooth_domain(untrusted_app_29)
+ 
+-# allow sending RTM_GETNEIGH{TBL} messages.
+-allow untrusted_app_29 self:netlink_route_socket nlmsg_getneigh;
+-auditallow untrusted_app_29 self:netlink_route_socket nlmsg_getneigh;
+-allowxperm untrusted_app_29 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
+-auditallowxperm untrusted_app_29 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
++# RTM_GETNEIGH{TBL} disabled for privacy hardening (matches targetSdk >= 31).
+ 
+ # Connect to mdnsd via mdnsd socket.
+ unix_socket_connect(untrusted_app_29, mdnsd, mdnsd)
+diff --git a/private/untrusted_app_30.te b/private/untrusted_app_30.te
+index 74d8d7fd6a1fd5ccaf5ab669c717f0c8db536597..1597ca944c66634153a693f78cb374e9272ed4fa 100644
+--- a/private/untrusted_app_30.te
++++ b/private/untrusted_app_30.te
+@@ -17,11 +17,7 @@ untrusted_app_domain(untrusted_app_30)
+ net_domain(untrusted_app_30)
+ bluetooth_domain(untrusted_app_30)
+ 
+-# allow sending RTM_GETNEIGH{TBL} messages.
+-allow untrusted_app_30 self:netlink_route_socket nlmsg_getneigh;
+-auditallow untrusted_app_30 self:netlink_route_socket nlmsg_getneigh;
+-allowxperm untrusted_app_30 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
+-auditallowxperm untrusted_app_30 self:netlink_route_socket nlmsg { RTM_GETNEIGH RTM_GETNEIGHTBL };
++# RTM_GETNEIGH{TBL} disabled for privacy hardening (matches targetSdk >= 31).
+ 
+ # Connect to mdnsd via mdnsd socket.
+ unix_socket_connect(untrusted_app_30, mdnsd, mdnsd)

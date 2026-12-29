@@ -1,0 +1,265 @@
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -59,6 +59,8 @@
+    struct wsi_base_image_params base;
+
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
++   /* Optional importable transfer storage. Return -1 to use memcpy. */
++   int (*alloc_shm_fd)(uint64_t size);
+ };
+
+ struct wsi_drm_image_params {
+@@ -122,6 +124,7 @@
+    wsi_memory_type_select_cb select_blit_dst_memory_type;
+
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
++   int (*alloc_shm_fd)(uint64_t size);
+
+    VkResult (*create_mem)(const struct wsi_swapchain *chain,
+                           const struct wsi_image_info *info,
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -46,6 +46,7 @@
+
+ #ifndef _WIN32
+ #include <unistd.h>
++#include <fcntl.h>
+ #endif
+
+ uint64_t WSI_DEBUG;
+@@ -2493,8 +2494,11 @@
+       }
+
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++         results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
++                                         &swapchain->fences[image_index],
++                                         true, ~0ull);
++         if (results[i] != VK_SUCCESS)
++            continue;
+       }
+
+       const VkPresentRegionKHR *region = NULL;
+@@ -2757,6 +2761,11 @@
+       sw_host_ptr = info->alloc_shm(image, info->linear_size);
+
+    VkExportMemoryAllocateInfo memory_export_info;
++   VkImportMemoryFdInfoKHR incoming = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .fd = -1,
++   };
+    VkImportMemoryHostPointerInfoEXT host_ptr_info;
+    if (sw_host_ptr != NULL) {
+       image->blit.to_foreign_queue = true;
+@@ -2766,6 +2775,15 @@
+          .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+       };
+       __vk_append_struct(&buf_mem_info, &host_ptr_info);
++   } else if (info->alloc_shm_fd && image->dma_buf_fd >= 0) {
++      /* Vulkan takes ownership on successful import. WSI keeps the
++       * original descriptor for Wayland and closes it with the image.
++       */
++      incoming.fd = fcntl(image->dma_buf_fd, F_DUPFD_CLOEXEC, 0);
++      if (incoming.fd < 0)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      image->blit.to_foreign_queue = true;
++      __vk_append_struct(&buf_mem_info, &incoming);
+    } else if (handle_types != 0) {
+       image->blit.to_foreign_queue = true;
+       memory_export_info = (VkExportMemoryAllocateInfo) {
+@@ -2777,8 +2795,11 @@
+
+    result = wsi->AllocateMemory(chain->device, &buf_mem_info,
+                                 &chain->alloc, &image->blit.memory);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      if (incoming.fd >= 0)
++         close(incoming.fd);
+       return result;
++   }
+
+    result = wsi->BindBufferMemory(chain->device, image->blit.buffer,
+                                   image->blit.memory, 0);
+@@ -3187,8 +3208,15 @@
+ {
+    VkResult result;
+
+-   result = wsi_create_buffer_blit_context(chain, info, image, 0);
+-   if (result != VK_SUCCESS)
++   VkExternalMemoryHandleTypeFlags handle_types = 0;
++   if (info->alloc_shm_fd) {
++      image->dma_buf_fd = info->alloc_shm_fd(info->linear_size);
++      if (image->dma_buf_fd >= 0)
++         handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   }
++
++   result = wsi_create_buffer_blit_context(chain, info, image, handle_types);
++   if (result != VK_SUCCESS || image->dma_buf_fd >= 0)
+       return result;
+
+    result = chain->wsi->MapMemory(chain->device, image->blit.memory,
+@@ -3233,9 +3261,13 @@
+
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+       wsi_configure_buffer_image(chain, pCreateInfo,
+-                                 1 /* stride_align */,
+-                                 1 /* size_align */,
+-                                 info);
++                                 params->alloc_shm_fd ? 64 : 1, 1, info);
++      if (params->alloc_shm_fd) {
++         /* A8xx linear resolves can access the last four-row tile. */
++         info->linear_size = align64((uint64_t)info->linear_stride *
++                                     align(pCreateInfo->imageExtent.height, 4), 4096);
++         info->alloc_shm_fd = params->alloc_shm_fd;
++      }
+
+       info->select_blit_dst_memory_type = wsi_select_host_memory_type;
+       info->select_image_memory_type = wsi_select_device_memory_type;
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -31,6 +31,10 @@
+ #include <string.h>
+ #include <poll.h>
+ #include <sys/mman.h>
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
+ #include <sys/types.h>
+
+ #include "drm-uapi/drm_fourcc.h"
+@@ -3241,7 +3245,8 @@
+    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
+    bool mode_fifo = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+
+-   if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
++   if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY &&
++       chain->images[image_index].base.dma_buf_fd < 0) {
+       struct wsi_wl_image *image = &chain->images[image_index];
+       memcpy(image->shm_ptr, image->base.cpu_map,
+              image->base.row_pitches[0] * chain->extent.height);
+@@ -3460,6 +3465,37 @@
+    buffer_handle_release,
+ };
+
++/* KGSL supports DMA-BUF imports even without a DRM device. Use the
++ * transfer destination itself as wl_shm storage. WSI still waits for
++ * GPU completion before attach, and wl_buffer.release controls reuse.
++ */
++static int
++wsi_wl_alloc_shm_fd(uint64_t size)
++{
++   if (!size || size > 40u * 1024u * 1024u)
++      return -1;
++
++   int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++   if (heap < 0)
++      return -1;
++   struct dma_heap_allocation_data alloc = {
++      .len = size,
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int rc = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   close(heap);
++   if (rc < 0)
++      return -1;
++   /* The compositor still validates the format, pitch and backing size.
++    * The name only identifies candidate wl_shm buffers.
++    */
++   if (ioctl(alloc.fd, DMA_BUF_SET_NAME, "mojito-wsi") < 0) {
++      close(alloc.fd);
++      return -1;
++   }
++   return alloc.fd;
++}
++
+ static uint8_t *
+ wsi_wl_alloc_image_shm(struct wsi_image *imagew, unsigned size)
+ {
+@@ -3494,30 +3530,45 @@
+
+    result = wsi_create_image(&chain->base, &chain->base.image_info,
+                              &image->base);
++   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST &&
++       chain->base.image_info.alloc_shm_fd) {
++      /* wsi_create_image releases partially created objects on error.
++       * Retry with an ordinary transfer buffer when import is unavailable.
++       */
++      struct wsi_image_info local = chain->base.image_info;
++      local.alloc_shm_fd = NULL;
++      result = wsi_create_image(&chain->base, &local, &image->base);
++   }
+    if (result != VK_SUCCESS)
+       return result;
+
+    switch (chain->buffer_type) {
+    case WSI_WL_BUFFER_GPU_SHM:
+    case WSI_WL_BUFFER_SHM_MEMCPY: {
+-      if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
++      const bool shared = image->base.dma_buf_fd >= 0;
++      if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY && !shared) {
+          wsi_wl_alloc_image_shm(&image->base, image->base.row_pitches[0] *
+                                               chain->extent.height);
+       }
+-      assert(image->shm_ptr != NULL);
++      if (!shared && !image->shm_ptr)
++         goto fail_image;
+
+       /* Share it in a wl_buffer */
+-      struct wl_shm_pool *pool = wl_shm_create_pool(display->wl_shm,
+-                                                    image->shm_fd,
+-                                                    image->shm_size);
++      int fd = shared ? image->base.dma_buf_fd : image->shm_fd;
++      unsigned size = shared ? image->base.sizes[0] : image->shm_size;
++      struct wl_shm_pool *pool = wl_shm_create_pool(display->wl_shm, fd, size);
++      if (!pool)
++         goto fail_image;
+       wl_proxy_set_queue((struct wl_proxy *)pool, display->queue);
+       struct wl_buffer *buffer =
+          wl_shm_pool_create_buffer(pool, 0, chain->extent.width,
+                                    chain->extent.height,
+                                    image->base.row_pitches[0],
+                                    chain->shm_format);
++      wl_shm_pool_destroy(pool);
++      if (!buffer)
++         goto fail_image;
+       loader_wayland_wrap_buffer(&image->wayland_buffer, buffer);
+-      wl_shm_pool_destroy(pool);
+       break;
+    }
+
+@@ -3575,6 +3626,10 @@
+    return VK_SUCCESS;
+
+ fail_image:
++   if (image->shm_size) {
++      close(image->shm_fd);
++      munmap(image->shm_ptr, image->shm_size);
++   }
+    for (uint32_t i = 0; i < WSI_ES_COUNT; i++) {
+       if (image->wl_syncobj_timeline[i])
+          wp_linux_drm_syncobj_timeline_v1_destroy(image->wl_syncobj_timeline[i]);
+@@ -3818,6 +3873,21 @@
+          cpu_image_params.alloc_shm = wsi_wl_alloc_image_shm;
+       } else {
+          buffer_type = WSI_WL_BUFFER_SHM_MEMCPY;
++         const char *share = getenv("MOJITO_WSI_DMA");
++         if (share && strcmp(share, "1") == 0 &&
++             pCreateInfo->imageArrayLayers == 1 &&
++             !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
++            switch (pCreateInfo->imageFormat) {
++            case VK_FORMAT_R8G8B8A8_UNORM:
++            case VK_FORMAT_R8G8B8A8_SRGB:
++            case VK_FORMAT_B8G8R8A8_UNORM:
++            case VK_FORMAT_B8G8R8A8_SRGB:
++               cpu_image_params.alloc_shm_fd = wsi_wl_alloc_shm_fd;
++               break;
++            default:
++               break;
++            }
++         }
+       }
+       image_params = &cpu_image_params.base;
+    } else {

@@ -1,0 +1,119 @@
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -53,6 +53,7 @@
+ #include <util/compiler.h>
+ #include <util/hash_table.h>
+ #include <util/timespec.h>
++#include <util/u_atomic.h>
+ #include <util/u_endian.h>
+ #include <util/u_vector.h>
+ #include <util/u_dynarray.h>
+@@ -177,6 +178,14 @@
+ struct wsi_wl_surface {
+    VkIcdSurfaceWayland base;
+
++   /* Qt Wayland can release a popup's VkSurfaceKHR on the GUI thread
++    * before the render thread tears down its swapchains.  The event queue
++    * and its listener data must outlive every wl_buffer and wl_callback,
++    * including any still owned by a retired chain.
++    */
++   VkAllocationCallbacks alloc;
++   unsigned int refs;
++   bool lost;
+    unsigned int chain_count;
+
+    struct wsi_wl_swapchain *chain;
+@@ -2195,13 +2204,11 @@
+    return vk_outarray_status(&out);
+ }
+
+-void
+-wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
+-                       const VkAllocationCallbacks *pAllocator)
++static void
++wsi_wl_surface_unref(struct wsi_wl_surface *wsi_wl_surface)
+ {
+-   VK_FROM_HANDLE(vk_instance, instance, _instance);
+-   struct wsi_wl_surface *wsi_wl_surface =
+-      wl_container_of((VkIcdSurfaceWayland *)icd_surface, wsi_wl_surface, base);
++   if (!p_atomic_dec_zero(&wsi_wl_surface->refs))
++      return;
+
+    if (wsi_wl_surface->wl_syncobj_surface)
+       wp_linux_drm_syncobj_surface_v1_destroy(wsi_wl_surface->wl_syncobj_surface);
+@@ -2220,7 +2227,18 @@
+    if (wsi_wl_surface->display)
+       wsi_wl_display_destroy(wsi_wl_surface->display);
+
+-   vk_free2(&instance->alloc, pAllocator, wsi_wl_surface);
++   vk_free(&wsi_wl_surface->alloc, wsi_wl_surface);
++}
++
++void
++wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
++                       const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_wl_surface *surface =
++      wl_container_of((VkIcdSurfaceWayland *)icd_surface, surface, base);
++
++   p_atomic_set(&surface->lost, true);
++   wsi_wl_surface_unref(surface);
+ }
+
+ static struct wsi_wl_format *
+@@ -2511,6 +2529,8 @@
+    surface->surface = pCreateInfo->surface;
+
+    wsi_wl_surface->instance = instance;
++   wsi_wl_surface->alloc = pAllocator ? *pAllocator : instance->alloc;
++   wsi_wl_surface->refs = 1;
+    wsi_wl_surface->color.colorspace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+
+    *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
+@@ -2850,6 +2870,9 @@
+
+    MESA_TRACE_FUNC_FLOW(&flow);
+
++   if (p_atomic_read(&chain->wsi_wl_surface->lost))
++      return VK_ERROR_SURFACE_LOST_KHR;
++
+    /* See comments in queue_present() */
+    if (chain->retired)
+       return VK_ERROR_OUT_OF_DATE_KHR;
+@@ -2891,6 +2914,9 @@
+
+    MESA_TRACE_FUNC_FLOW(&flow);
+
++   if (p_atomic_read(&chain->wsi_wl_surface->lost))
++      return VK_ERROR_SURFACE_LOST_KHR;
++
+    /* See comments in queue_present() */
+    if (chain->retired)
+       return VK_ERROR_OUT_OF_DATE_KHR;
+@@ -3187,6 +3213,9 @@
+    bool timestamped = false;
+    bool queue_dispatched = false;
+
++   if (p_atomic_read(&chain->wsi_wl_surface->lost))
++      return VK_ERROR_SURFACE_LOST_KHR;
++
+    MESA_TRACE_FUNC_FLOW(&chain->images[image_index].wayland_buffer.flow);
+
+    /* In case we're sending presentation feedback requests, make sure the
+@@ -3643,6 +3672,7 @@
+
+    wsi_wl_swapchain_images_free(chain);
+    wsi_wl_swapchain_chain_free(chain, pAllocator);
++   wsi_wl_surface_unref(chain->wsi_wl_surface);
+
+    vk_free(pAllocator, chain);
+
+@@ -3935,6 +3965,8 @@
+    chain->present_ids.valid_refresh_nsec = false;
+    chain->present_ids.refresh_nsec = 0;
+
++   /* Failed creations never reach the public destroy entry point. */
++   p_atomic_inc(&wsi_wl_surface->refs);
+    *swapchain_out = &chain->base;
+
+    return VK_SUCCESS;

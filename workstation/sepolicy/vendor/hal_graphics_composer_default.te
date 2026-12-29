@@ -1,0 +1,12 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Preserve vendor Display HAL (HWC) read/write access after relabeling
+# /sys/devices/platform/soc/af54000.qcom,dp_display and card0-DP-1 to public types.
+#
+
+allow hal_graphics_composer_default sysfs_dp_display:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_dp_display:file rw_file_perms;
+allow hal_graphics_composer_default sysfs_drm_dp:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_drm_dp:file rw_file_perms;

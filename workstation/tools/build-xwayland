@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rebuild the private Xwayland from Debian's source. Never replace /usr/bin,
+# install build dependencies globally in the guest or change its apt sources.
+set -euo pipefail
+# Run from an Android checkout with a disposable Debian builder.
+source "$(cd "$(dirname "$0")" && pwd -P)/desktop-container/environment"
+dir=/opt/mojito-build/xwl-24.1.6
+cache=$PWD/out/devloop/xwl-24.1.6
+mkdir -p "$cache"
+stock=eb75578b20b3429e721149e3c8b625278c9f91c3f41974a930f2f6b4066e2def
+guest "test \"\$(dpkg-query -W -f=\\\${Version} xwayland)\" = 2:24.1.6-1
+echo \"$stock  /usr/bin/Xwayland\" | sha256sum --check"
+fetch() {
+    local path=$1 hash=$2 file=${1##*/}
+    [[ "$path" == pool/main/* && "$hash" =~ ^[a-f0-9]{64}$ ]]
+    if ! echo "$hash  $file" | sha256sum --check --status; then
+        curl -fsSL --retry 2 --max-time 120 "https://deb.debian.org/debian/$path" -o "$file.part"
+        echo "$hash  $file.part" | sha256sum --check
+        mv "$file.part" "$file"
+    fi
+}
+(
+    cd "$cache"
+    fetch pool/main/x/xwayland/xwayland_24.1.6.orig.tar.xz 737e612ca36bbdf415a911644eb7592cf9389846847b47fa46dc705bd754d2d7
+    fetch pool/main/x/xwayland/xwayland_24.1.6-1.debian.tar.xz fcfc0c634b7aaaa059c2e9337da2330c6b5c20b084009494d144c34bac9715ef
+)
+if [[ ${1:-} == --fallback ]]; then dir=$dir-fallback; fi
+tar -C "$cache" -cf - xwayland_24.1.6.orig.tar.xz xwayland_24.1.6-1.debian.tar.xz |
+    guest "mkdir -p $dir/dist; cd $dir/dist; tar --no-same-owner -xf -"
+guest "cd $dir
+tar --no-same-owner -xf dist/xwayland_24.1.6.orig.tar.xz
+cd xwayland-24.1.6
+tar --no-same-owner -xf ../dist/xwayland_24.1.6-1.debian.tar.xz
+! grep -Eq \"^[[:space:]]*[^#[:space:]]\" debian/patches/series || exit 10
+patch --batch --fuzz=0 -p1" < "$w/tools/xwayland-shm.patch"
+if [[ ${1:-} != --fallback ]]; then
+guest "cd $dir/xwayland-24.1.6; patch --batch --fuzz=0 -p1" < "$w/tools/xwayland-dmabuf.patch"
+guest "cd $dir/xwayland-24.1.6; patch --batch --fuzz=0 -p1" < "$w/tools/xwayland-presentation.patch"
+guest "cd $dir/xwayland-24.1.6; cat > os/mojito_display_peers.h" < "$w/chroot_src/kwin_hwc/mojito_display_peers.h"
+guest "cd $dir/xwayland-24.1.6; patch --batch --fuzz=0 -p1" < "$w/tools/xwayland-clients.patch"
+fi
+guest "cd $dir; sh -es" <<'BUILD'
+set -eu
+export DEB_BUILD_MAINT_OPTIONS=hardening=+all
+export CFLAGS="$(dpkg-buildflags --get CFLAGS)"
+export CPPFLAGS="$(dpkg-buildflags --get CPPFLAGS)"
+export LDFLAGS="$(dpkg-buildflags --get LDFLAGS)"
+reload=
+if [ -f build/build.ninja ]; then reload=--reconfigure; fi
+meson setup $reload build xwayland-24.1.6 --prefix=/usr --buildtype=release --wrap-mode=nofallback \
+    -Dxvfb=false -Ddocs=false -Ddevel-docs=false -Dlisten_tcp=false
+grep -Fx '#define DRI_DRIVER_PATH "/usr/lib/aarch64-linux-gnu/dri"' build/include/dix-config.h
+test -r /usr/lib/aarch64-linux-gnu/dri/swrast_dri.so
+nice -n 12 ninja -C build -j4 hw/xwayland/Xwayland
+strip -o candidate build/hw/xwayland/Xwayland
+./candidate -version
+ldd -r ./candidate >deps.txt
+if grep -E 'undefined symbol|not found' deps.txt; then exit 11; fi
+needed() {
+    readelf -d "$1" | awk '/NEEDED/{print $NF}' | sort
+}
+test "$(needed ./candidate)" = "$(needed /usr/bin/Xwayland)"
+BUILD
+tmp=$(mktemp -d "$cache/stage.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+guest_file "$dir/candidate" > "$tmp/Xwayland"
+digest=$(guest "sha256sum $dir/candidate" | cut -d' ' -f1)
+echo "$digest  $tmp/Xwayland" | sha256sum --check
+readelf -h "$tmp/Xwayland" | grep 'Machine:.*AArch64' >/dev/null
+output=mojito-xwayland-glx
+if [[ ${1:-} == --fallback ]]; then output=mojito-xwayland; fi
+install -m 0755 "$tmp/Xwayland" "$w/prebuilt/$output"
+tar -xOf "$cache/xwayland_24.1.6.orig.tar.xz" xwayland-24.1.6/COPYING > "$w/prebuilt/mojito-xwayland.LICENSE"
+printf '%s  %s\n' "$stock" /usr/bin/Xwayland "$digest" /usr/local/lib/mojito-kwin-kgsl/libexec/Xwayland > "$w/prebuilt/$output.sha256"

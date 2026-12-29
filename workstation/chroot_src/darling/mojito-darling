@@ -1,0 +1,643 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Manage immutable Darling releases, /opt/darling symlink, and desktop integration on mojito."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+ROOT = Path('/opt/mojito-darling')
+OPT_LINK = Path('/opt/darling')
+LOCAL_BIN = Path('/usr/local/bin')
+LOCAL_APPS = Path('/usr/local/share/applications')
+LOCAL_MIME = Path('/usr/local/share/mime')
+BINFMT_DIR = Path('/proc/sys/fs/binfmt_misc')
+DISABLE_MARKER = Path('/etc/mojito-darling-binfmt.disabled')
+PROCS_ROOT = Path('/proc')
+HOST_LIB_DIR = Path('/usr/lib/aarch64-linux-gnu')
+HOST_FONT_DIRS = (Path('/usr/share/fonts'), Path('/usr/local/share/fonts'))
+
+# Debian 13 (trixie) runtime dependencies required by native Wayland, Metal, OpenGL, media, and emoji.
+HOST_RUNTIME_LIBS = (
+    ('libGLU.so.1', 'libglu1-mesa'),
+    ('libwebp.so.7', 'libwebp7'),
+    ('libjpeg.so.62', 'libjpeg62-turbo'),
+    ('libavcodec.so.61', 'libavcodec61'),
+    ('libavformat.so.61', 'libavformat61'),
+    ('libLLVM.so.19.1', 'libllvm19'),
+    ('libpulse.so.0', 'libpulse0'),
+    ('libwayland-client.so.0', 'libwayland-client0'),
+)
+HOST_EMOJI_FONT = ('NotoColorEmoji.ttf', 'fonts-noto-color-emoji')
+
+SUMS_NAME = 'SHA256SUMS'
+META_NAME = 'RELEASE.json'
+LAUNCHER_BINARY = 'bin/darling'
+REQUIRED_BINARIES = (
+    'bin/darling',
+    'bin/darlingserver',
+    'libexec/darling/bin/mldr',
+    'libexec/darling/bin/darling-binfmt',
+)
+FEXCORE_CANDIDATES = (
+    'libexec/darling/lib/libdarling-fexcore.so',
+    'libexec/darling/usr/lib/libdarling-fexcore.so',
+)
+BINFMT_ENTRIES = (
+    'Darling-host-Mach-O-64',
+    'Darling-host-Mach-O-32',
+    'Darling-host-Mach-O-be32',
+    'Darling-host-Mach-O-be64',
+    'Darling-host-fat-Mach-O',
+    'Darling-host-fat64-Mach-O',
+)
+MANAGED_SYMLINKS = ('darling', 'darling-desktop', 'darpath')
+RELEASE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}-[a-f0-9]{16}$')
+LEGACY_NAME_RE = re.compile(r'^legacy-[A-Za-z0-9][A-Za-z0-9._-]{0,47}$')
+ELF_MAGIC = b'\x7fELF'
+EM_AARCH64 = 183
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_aarch64_elf(path: Path) -> bool:
+    try:
+        with path.open('rb') as f:
+            hdr = f.read(20)
+    except OSError:
+        return False
+    if len(hdr) < 20 or hdr[:4] != ELF_MAGIC:
+        return False
+    ei_class, ei_data = hdr[4], hdr[5]
+    if ei_class != 2 or ei_data != 1:
+        return False
+    e_machine = struct.unpack('<H', hdr[18:20])[0]
+    return e_machine == EM_AARCH64
+
+
+def find_running_darlingservers(procs_root: Path = None) -> list[int]:
+    base = PROCS_ROOT if procs_root is None else procs_root
+    pids = []
+    if not base.is_dir():
+        return pids
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            continue
+        if comm == 'darlingserver':
+            pids.append(int(entry.name))
+    return sorted(pids)
+
+
+def _check_not_fuse_overlay_env() -> None:
+    for var in ('DARLING_OVERLAY', 'DARLING_FS_MODE'):
+        val = os.environ.get(var, '').strip().lower()
+        if 'fuse' in val:
+            raise ValueError(
+                f'{var}={val!r} is disallowed under SELinux Enforcing '
+                '(domain.te:1951 forbids fuse:file execute); use kernel overlayfs'
+            )
+
+
+def _validate_relpath(raw: str) -> Path:
+    cleaned = raw[2:] if raw.startswith('./') else raw
+    rel = Path(cleaned)
+    if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+        raise ValueError(f'Unsafe manifest path: {raw!r}')
+    return rel
+
+
+def find_fexcore(release_dir: Path) -> str | None:
+    for rel in FEXCORE_CANDIDATES:
+        candidate = release_dir / rel
+        if candidate.is_file() and not candidate.is_symlink() and is_aarch64_elf(candidate):
+            return rel
+    return None
+
+
+def verify_release(
+    release_dir: Path,
+    *,
+    allow_legacy: bool = False,
+    check_ownership: bool = True,
+) -> dict:
+    if release_dir.is_symlink() or not release_dir.is_dir():
+        raise ValueError(f'Not a release directory: {release_dir}')
+    name = release_dir.name
+    is_legacy = bool(LEGACY_NAME_RE.match(name))
+    if not RELEASE_NAME_RE.match(name) and not (allow_legacy and is_legacy):
+        raise ValueError(f'Invalid release directory name: {name}')
+
+    st_dir = release_dir.lstat()
+    if check_ownership and (st_dir.st_uid != 0 or st_dir.st_gid != 0 or (st_dir.st_mode & 0o7777) != 0o755):
+        raise ValueError(
+            f'Release directory {release_dir} must be 0:0 0755, got '
+            f'{st_dir.st_uid}:{st_dir.st_gid} {oct(st_dir.st_mode & 0o7777)}'
+        )
+
+    manifest_files = 0
+    manifest_digest = None
+    if not is_legacy:
+        sums_path = release_dir / SUMS_NAME
+        if sums_path.is_symlink() or not sums_path.is_file():
+            raise ValueError(f'Missing {SUMS_NAME} in {release_dir}')
+        manifest_digest = sha256_file(sums_path)
+        expected_suffix = name.rsplit('-', 1)[1]
+        if manifest_digest[:16] != expected_suffix:
+            raise ValueError(
+                f'Manifest digest prefix {manifest_digest[:16]} does not match directory suffix {expected_suffix}'
+            )
+        seen = set()
+        for raw_line in sums_path.read_text(encoding='utf-8').splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or not re.fullmatch(r'[a-f0-9]{64}', parts[0]):
+                raise ValueError(f'Malformed {SUMS_NAME} line: {raw_line!r}')
+            expected_hash, raw_path = parts
+            rel = _validate_relpath(raw_path)
+            rel_key = rel.as_posix()
+            if rel_key in seen:
+                raise ValueError(f'Duplicate {SUMS_NAME} entry: {rel_key}')
+            seen.add(rel_key)
+            full = release_dir / rel
+            if full.is_symlink() or not full.is_file():
+                raise ValueError(f'Missing or non-regular file in manifest: {full}')
+            actual = sha256_file(full)
+            if actual != expected_hash:
+                raise ValueError(f'SHA-256 mismatch for {rel_key}')
+            manifest_files += 1
+        if manifest_files == 0:
+            raise ValueError(f'Empty {SUMS_NAME} in {release_dir}')
+        for req in REQUIRED_BINARIES:
+            if req not in seen:
+                raise ValueError(f'Required binary {req} missing from {SUMS_NAME}')
+
+    for req in REQUIRED_BINARIES:
+        full = release_dir / req
+        if full.is_symlink() or not full.is_file():
+            raise ValueError(f'Missing required binary: {full}')
+        if not is_aarch64_elf(full):
+            raise ValueError(f'Binary is not AArch64 ELF: {full}')
+
+    darling_bin = release_dir / LAUNCHER_BINARY
+    st_bin = darling_bin.lstat()
+    mode = st_bin.st_mode & 0o7777
+    if mode & 0o4000:
+        raise ValueError(
+            f'{darling_bin} must NOT have setuid bit under SELinux Enforcing '
+            f'(use 0755 LAUNCHER_MODE_NONROOT), got {oct(mode)}'
+        )
+    non_setuid_ok = (mode == 0o755) and (st_bin.st_uid == 0 and st_bin.st_gid == 0)
+    if check_ownership and not non_setuid_ok:
+        raise ValueError(
+            f'{darling_bin} must be 0:0 0755 (LAUNCHER_MODE_NONROOT), got '
+            f'{st_bin.st_uid}:{st_bin.st_gid} {oct(mode)}'
+        )
+
+    meta = {}
+    meta_path = release_dir / META_NAME
+    if meta_path.is_file() and not meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Invalid {META_NAME}: {exc}') from exc
+        if str(meta.get('overlay_backend', '')).lower().startswith('fuse'):
+            raise ValueError('Release requests fuse-overlayfs, disallowed under SELinux Enforcing')
+
+    fexcore = find_fexcore(release_dir)
+    return {
+        'name': name,
+        'legacy': is_legacy,
+        'manifest_files': manifest_files,
+        'manifest_sha256': manifest_digest,
+        'non_setuid_0755': non_setuid_ok,
+        'fexcore_present': fexcore is not None,
+        'fexcore_path': fexcore,
+        'meta': meta,
+    }
+
+
+def atomic_symlink(link_path: Path, target: str) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link_path.parent / f'.{link_path.name}.tmp.{os.getpid()}'
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()
+    tmp.symlink_to(target)
+    os.replace(tmp, link_path)
+
+
+def _is_managed_symlink(link_path: Path, opt_link: Path) -> bool:
+    if not link_path.is_symlink():
+        return False
+    target = os.readlink(link_path)
+    prefix = f'{opt_link.as_posix().rstrip("/")}/'
+    return target.startswith(prefix)
+
+
+def refresh_local_bin_links() -> dict[str, str | None]:
+    LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+    result = {}
+    for name in MANAGED_SYMLINKS:
+        link_path = LOCAL_BIN / name
+        target = OPT_LINK / 'bin' / name
+        if target.is_file() and os.access(target, os.X_OK):
+            if not link_path.exists() and not link_path.is_symlink():
+                atomic_symlink(link_path, str(target))
+                result[name] = str(target)
+            elif _is_managed_symlink(link_path, OPT_LINK):
+                atomic_symlink(link_path, str(target))
+                result[name] = str(target)
+            else:
+                result[name] = f'preserved:{link_path}'
+        else:
+            if _is_managed_symlink(link_path, OPT_LINK):
+                link_path.unlink()
+            result[name] = None
+    return result
+
+
+def desktop_sync() -> dict:
+    links = refresh_local_bin_links()
+    ran = []
+    if LOCAL_MIME.is_dir() and shutil.which('update-mime-database'):
+        subprocess.run(['update-mime-database', str(LOCAL_MIME)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ran.append('update-mime-database')
+    if LOCAL_APPS.is_dir() and shutil.which('update-desktop-database'):
+        subprocess.run(['update-desktop-database', str(LOCAL_APPS)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ran.append('update-desktop-database')
+    return {'links': links, 'refreshed': ran}
+
+
+def adopt_legacy(tag: str = 'orig', *, check_ownership: bool = True) -> str:
+    clean_tag = re.sub(r'[^A-Za-z0-9._-]+', '-', tag.strip()).strip('-') or 'orig'
+    legacy_name = clean_tag if clean_tag.startswith('legacy-') else f'legacy-{clean_tag}'
+    if not LEGACY_NAME_RE.match(legacy_name):
+        raise ValueError(f'Invalid legacy archive name: {legacy_name}')
+
+    if OPT_LINK.is_symlink():
+        raise ValueError(f'{OPT_LINK} is already a symlink (-> {os.readlink(OPT_LINK)})')
+    if not OPT_LINK.is_dir():
+        raise ValueError(f'No existing directory at {OPT_LINK} to adopt')
+
+    pids = find_running_darlingservers()
+    if pids:
+        raise RuntimeError(f'darlingserver is running (pids={pids}); run `darling shutdown` before adopting')
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if check_ownership:
+        os.chmod(ROOT, 0o755)
+    dest = ROOT / legacy_name
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f'Archive destination already exists: {dest}')
+
+    shutil.move(str(OPT_LINK), str(dest))
+    atomic_symlink(ROOT / 'previous', legacy_name)
+    if not (ROOT / 'current').is_symlink():
+        atomic_symlink(ROOT / 'current', legacy_name)
+    rel_current = os.path.relpath(ROOT / 'current', OPT_LINK.parent)
+    atomic_symlink(OPT_LINK, rel_current)
+    refresh_local_bin_links()
+    return legacy_name
+
+
+def _resolve_selector(selector: str) -> Path:
+    if selector in ('candidate', 'previous', 'current'):
+        link = ROOT / selector
+        if not link.is_symlink():
+            raise ValueError(f'No {selector} symlink in {ROOT}')
+        target_name = os.readlink(link)
+        if '/' in target_name or target_name in ('', '.', '..'):
+            raise ValueError(f'Unsafe {selector} symlink target: {target_name!r}')
+        return ROOT / target_name
+    if '/' in selector or selector in ('', '.', '..'):
+        raise ValueError(f'Invalid release selector: {selector!r}')
+    return ROOT / selector
+
+
+def activate(
+    selector: str = 'candidate',
+    *,
+    force: bool = False,
+    check_ownership: bool = True,
+    sync_desktop: bool = True,
+) -> dict:
+    _check_not_fuse_overlay_env()
+    if not force:
+        pids = find_running_darlingservers()
+        if pids:
+            raise RuntimeError(
+                f'Refusing live swap while darlingserver is running (pids={pids}); '
+                'run `darling shutdown` first'
+            )
+
+    if check_ownership and ROOT.exists():
+        st = ROOT.lstat()
+        if st.st_uid != 0 or st.st_gid != 0 or (st.st_mode & 0o7777) != 0o755:
+            raise ValueError(f'{ROOT} must be 0:0 0755')
+
+    target = _resolve_selector(selector)
+    allow_legacy = (selector == 'previous') or bool(LEGACY_NAME_RE.match(target.name))
+    info = verify_release(target, allow_legacy=allow_legacy, check_ownership=check_ownership)
+
+    # Preserve a pre-existing un-managed directory at /opt/darling before flipping to symlink.
+    if OPT_LINK.exists() and not OPT_LINK.is_symlink():
+        adopted = adopt_legacy('pre-managed', check_ownership=check_ownership)
+        info['adopted_legacy'] = adopted
+
+    cur_link = ROOT / 'current'
+    old_name = None
+    if cur_link.is_symlink():
+        old_name = os.readlink(cur_link)
+        if selector != 'previous' and old_name and old_name != target.name:
+            atomic_symlink(ROOT / 'previous', old_name)
+
+    atomic_symlink(cur_link, target.name)
+    rel_current = os.path.relpath(cur_link, OPT_LINK.parent)
+    atomic_symlink(OPT_LINK, rel_current)
+    links = desktop_sync() if sync_desktop else {'links': refresh_local_bin_links(), 'refreshed': []}
+    info['activated'] = target.name
+    info['previous'] = old_name if (selector != 'previous' and old_name != target.name) else (
+        os.readlink(ROOT / 'previous') if (ROOT / 'previous').is_symlink() else None
+    )
+    info['desktop'] = links
+    return info
+
+
+def rollback(*, force: bool = False, check_ownership: bool = True, sync_desktop: bool = True) -> dict:
+    return activate('previous', force=force, check_ownership=check_ownership, sync_desktop=sync_desktop)
+
+
+def binfmt_status() -> dict:
+    disabled = DISABLE_MARKER.exists()
+    present = []
+    missing = []
+    details = {}
+    if not BINFMT_DIR.is_dir():
+        return {
+            'mounted': False,
+            'disabled_marker': disabled,
+            'registered_count': 0,
+            'expected_count': len(BINFMT_ENTRIES),
+            'all_registered': False,
+            'present': [],
+            'missing': list(BINFMT_ENTRIES),
+            'details': {},
+        }
+    try:
+        names = set(os.listdir(BINFMT_DIR))
+    except OSError:
+        names = set()
+    for entry in BINFMT_ENTRIES:
+        if entry in names:
+            present.append(entry)
+            info = {'registered': True}
+            try:
+                content = (BINFMT_DIR / entry).read_text(encoding='utf-8', errors='replace')
+                for line in content.splitlines():
+                    if line in ('enabled', 'disabled'):
+                        info['state'] = line
+                    elif line.startswith('interpreter '):
+                        info['interpreter'] = line.split(' ', 1)[1].strip()
+                    elif line.startswith('flags:'):
+                        info['flags'] = line.split(':', 1)[1].strip()
+            except PermissionError:
+                # Expected under AOSP coredomain.te:245 (init-only binfmt_miscfs:file read).
+                info['state'] = 'restricted_by_selinux'
+            except OSError:
+                info['state'] = 'unreadable'
+            details[entry] = info
+        else:
+            missing.append(entry)
+    return {
+        'mounted': True,
+        'disabled_marker': disabled,
+        'registered_count': len(present),
+        'expected_count': len(BINFMT_ENTRIES),
+        'all_registered': len(missing) == 0,
+        'present': present,
+        'missing': missing,
+        'details': details,
+    }
+
+
+def check_host_runtime_deps() -> dict:
+    present_libs = []
+    missing_libs = []
+    missing_pkgs = []
+    for soname, pkg in HOST_RUNTIME_LIBS:
+        if (HOST_LIB_DIR / soname).exists():
+            present_libs.append(soname)
+        else:
+            missing_libs.append(soname)
+            if pkg not in missing_pkgs:
+                missing_pkgs.append(pkg)
+
+    emoji_font_name, emoji_pkg = HOST_EMOJI_FONT
+    emoji_found = None
+    for fdir in HOST_FONT_DIRS:
+        if not fdir.is_dir():
+            continue
+        try:
+            for match in fdir.rglob(emoji_font_name):
+                if match.is_file():
+                    emoji_found = str(match)
+                    break
+        except OSError:
+            continue
+        if emoji_found:
+            break
+    if not emoji_found and emoji_pkg not in missing_pkgs:
+        missing_pkgs.append(emoji_pkg)
+
+    return {
+        'ok': len(missing_libs) == 0 and emoji_found is not None,
+        'present_libs': present_libs,
+        'missing_libs': missing_libs,
+        'emoji_font_present': emoji_found is not None,
+        'emoji_font_path': emoji_found,
+        'missing_apt_packages': missing_pkgs,
+    }
+
+
+def collect_status(*, check_ownership: bool = True) -> dict:
+    def _readlink_safe(p: Path) -> str | None:
+        if p.is_symlink():
+            return os.readlink(p)
+        return None
+
+    darling_bin = OPT_LINK / LAUNCHER_BINARY
+    installed = darling_bin.is_file() and os.access(darling_bin, os.X_OK)
+    non_setuid_ok = False
+    setuid_bit = False
+    aarch64_ok = False
+    fexcore_path = None
+    release_meta = {}
+    if installed:
+        try:
+            st = darling_bin.stat()
+            mode = st.st_mode & 0o7777
+            setuid_bit = bool(mode & 0o4000)
+            non_setuid_ok = (mode == 0o755) and (
+                not check_ownership or (st.st_uid == 0 and st.st_gid == 0)
+            )
+            aarch64_ok = is_aarch64_elf(darling_bin)
+            resolved_root = OPT_LINK.resolve()
+            fexcore_path = find_fexcore(resolved_root)
+            meta_file = resolved_root / META_NAME
+            if meta_file.is_file():
+                release_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            pass
+
+    local_links = {}
+    for name in MANAGED_SYMLINKS:
+        lp = LOCAL_BIN / name
+        local_links[name] = os.readlink(lp) if lp.is_symlink() else (str(lp) if lp.exists() else None)
+
+    return {
+        'installed': installed,
+        'opt_darling': {
+            'path': str(OPT_LINK),
+            'is_symlink': OPT_LINK.is_symlink(),
+            'target': _readlink_safe(OPT_LINK),
+            'is_relative': bool(OPT_LINK.is_symlink() and not os.path.isabs(os.readlink(OPT_LINK))),
+            'resolved': str(OPT_LINK.resolve()) if OPT_LINK.exists() else None,
+        },
+        'releases': {
+            'root': str(ROOT),
+            'current': _readlink_safe(ROOT / 'current'),
+            'candidate': _readlink_safe(ROOT / 'candidate'),
+            'previous': _readlink_safe(ROOT / 'previous'),
+        },
+        'release_meta': release_meta,
+        'binary_health': {
+            'non_setuid_0755': non_setuid_ok,
+            'setuid_bit': setuid_bit,
+            'aarch64_elf': aarch64_ok,
+            'fexcore_present': fexcore_path is not None,
+            'fexcore_path': fexcore_path,
+        },
+        'binfmt': binfmt_status(),
+        'host_runtime_deps': check_host_runtime_deps(),
+        'running_darlingserver_pids': find_running_darlingservers(),
+        'local_bin_links': local_links,
+        'launch_mode_policy': 'nonroot',
+        'selinux_overlay_policy': 'nonroot-vchroot-zero-avc',
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog='mojito-darling',
+        description='Manage Darling releases and workstation integration on mojito.',
+    )
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    p_st = sub.add_parser('status', help='Show Darling release, setuid, FEXCore, and binfmt_misc status')
+    p_st.add_argument('--json', action='store_true', help='Output JSON')
+
+    p_ver = sub.add_parser('verify', help='Verify a staged or active release directory')
+    p_ver.add_argument('selector', nargs='?', default='current', help='candidate, current, previous, or release dir name')
+
+    p_act = sub.add_parser('activate', help='Atomically publish a verified Darling release')
+    p_act.add_argument('selector', nargs='?', default='candidate', help='candidate or release dir name')
+    p_act.add_argument('--force', action='store_true', help='Allow swap even if darlingserver is running')
+
+    p_rb = sub.add_parser('rollback', help='Atomically roll back to the previous Darling release')
+    p_rb.add_argument('--force', action='store_true', help='Allow rollback even if darlingserver is running')
+
+    p_ad = sub.add_parser('adopt', help='Archive a pre-existing /opt/darling directory into /opt/mojito-darling')
+    p_ad.add_argument('--name', default='orig', help='Legacy tag suffix (default: orig)')
+
+    sub.add_parser('desktop-sync', help='Refresh /usr/local/bin symlinks and MIME/desktop caches')
+    sub.add_parser('binfmt-enable', help='Allow host init registration of Mach-O binfmt_misc handlers')
+    sub.add_parser('binfmt-disable', help='Disable auto-registration of Mach-O binfmt_misc handlers')
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == 'status':
+            st = collect_status()
+            if args.json:
+                print(json.dumps(st, indent=2, sort_keys=True))
+            else:
+                print(f"installed: {st['installed']}")
+                print(f"opt_darling: {st['opt_darling']['target'] or st['opt_darling']['resolved'] or 'absent'}")
+                print(f"current: {st['releases']['current'] or 'none'} (candidate={st['releases']['candidate'] or 'none'}, previous={st['releases']['previous'] or 'none'})")
+                print(f"binary: non_setuid_0755={st['binary_health']['non_setuid_0755']} setuid={st['binary_health']['setuid_bit']} aarch64={st['binary_health']['aarch64_elf']} fexcore={st['binary_health']['fexcore_present']}")
+                bf = st['binfmt']
+                print(f"binfmt_misc: {bf['registered_count']}/{bf['expected_count']} registered (disabled_marker={bf['disabled_marker']})")
+                deps = st['host_runtime_deps']
+                if deps['ok']:
+                    print("host_runtime_deps: ok (libGLU/WebP/JPEG/FFmpeg7/LLVM19/Pulse/Wayland + NotoColorEmoji)")
+                else:
+                    pkgs = ' '.join(deps['missing_apt_packages'])
+                    print(
+                        f"host_runtime_deps: WARN missing libs={deps['missing_libs']} "
+                        f"emoji_font={deps['emoji_font_present']} (install: apt-get install -y {pkgs})"
+                    )
+                print(f"darlingserver_pids: {st['running_darlingserver_pids']}")
+            return 0
+        if args.cmd == 'verify':
+            target = _resolve_selector(args.selector)
+            allow_legacy = (args.selector == 'previous') or bool(LEGACY_NAME_RE.match(target.name))
+            info = verify_release(target, allow_legacy=allow_legacy)
+            print(json.dumps(info, indent=2, sort_keys=True))
+            return 0
+        if args.cmd == 'activate':
+            info = activate(args.selector, force=args.force)
+            print(f"Activated {info['activated']} (previous={info['previous'] or 'none'})")
+            return 0
+        if args.cmd == 'rollback':
+            info = rollback(force=args.force)
+            print(f"Rolled back to {info['activated']}")
+            return 0
+        if args.cmd == 'adopt':
+            name = adopt_legacy(args.name)
+            print(f"Adopted existing {OPT_LINK} as {ROOT / name}")
+            return 0
+        if args.cmd == 'desktop-sync':
+            res = desktop_sync()
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+        if args.cmd == 'binfmt-enable':
+            DISABLE_MARKER.unlink(missing_ok=True)
+            print('Enabled Darling Mach-O binfmt_misc auto-registration')
+            return 0
+        if args.cmd == 'binfmt-disable':
+            DISABLE_MARKER.parent.mkdir(parents=True, exist_ok=True)
+            DISABLE_MARKER.write_text('disabled\n', encoding='utf-8')
+            print('Disabled Darling Mach-O binfmt_misc auto-registration (host prop mojito.linux.binfmt.darling=0 unregisters live)')
+            return 0
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'mojito-darling: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

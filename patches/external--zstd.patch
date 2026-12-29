@@ -1,0 +1,12 @@
+diff --git a/Android.bp b/Android.bp
+index 51f5d112f94d45c589827fe4921708bbe0b99799..0ed0a18070cafdb4239ed6c211908c808b7dce6a 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -92,6 +92,7 @@ cc_library {
+         "//system/fs/fs_mgr/libsnapshot:__subpackages__",
+         "//system/unwinding/libunwindstack:__subpackages__",
+         "//test/pts:__subpackages__",
++        "//device/lenovo/mojito/installer:__pkg__",
+     ],
+     product_available: true,
+     recovery_available: true,

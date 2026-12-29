@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+ro.mojito.native_environment          u:object_r:mojito_environment_enabled_prop:s0 exact bool
+ro.mojito.privacy.bpf_lsm             u:object_r:mojito_environment_enabled_prop:s0 exact int

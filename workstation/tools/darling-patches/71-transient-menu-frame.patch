@@ -1,0 +1,36 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index f405d23..42377d3 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2562,16 +2562,30 @@ static NSArray *onScreenWindowDescriptions(void) {
+     }
+ }
+ 
++// A window can be saved as the main window and restored before it
++// becomes main or even before the app installs a menu. The in-window
++// menu is added to the outer height at that point. Persist the frame
++// without this transient strip, retaining the origin and the toolbar.
++static CGFloat savedFrameStripHeight(NSWindow *window) {
++    NSView *strip = NS_EXTRA(NSWindow, window)->_menuView;
++    if (strip == nil || [strip isHidden] || ![window hasMainMenu])
++        return 0;
++    return NSHeight([strip frame]);
++}
++
+ - (void) setFrameFromString: (NSString *) value {
+     NSRect rect = NSRectFromString(value);
+ 
+     if (!NSIsEmptyRect(rect)) {
++        rect.size.height += savedFrameStripHeight(self);
+         [self setFrame: rect display: YES];
+     }
+ }
+ 
+ - (NSString *) stringWithSavedFrame {
+-    return NSStringFromRect([self frame]);
++    NSRect frame = [self frame];
++    frame.size.height -= savedFrameStripHeight(self);
++    return NSStringFromRect(frame);
+ }
+ 
+ - (NSEventModifierFlags) resizeFlags {

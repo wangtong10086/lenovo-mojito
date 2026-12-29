@@ -1,0 +1,1032 @@
+#!/system/bin/sh
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pure-native zero-Magisk Linux Workstation rootfs bootstrap for Lenovo Legion Y900 13 (mojito).
+# Runs as oneshot init service `mojito_linux_setup` in domain `u:r:mojito_linux_mgr:s0`.
+#
+# Guarantees:
+# - ZERO Magisk, ZERO /data/adb, ZERO magiskpolicy, ZERO resetprop, ZERO chmod 0666 hacks
+# - Rootfs image lives at /data/misc/mojito/linux/root_part (no app_data_file conflict)
+# - IPC tmpfs lives at /mnt/linux_ipc (bind-mounted to /mnt/deb_root/run/mojito-hwc)
+# - User `droid` inside Debian chroot is added to Android GIDs 1003 (graphics), 1006 (camera),
+#   and 3003 (inet) so /dev/video32, /dev/video33, /dev/kgsl-3d0, and sockets work natively.
+# - Default on-demand start: persist.mojito.linux.autostart=0 => CHROOT_PROCS=0 at boot.
+#
+
+set -u
+# Android init spawns services with umask 0077; enforce 022 so created chroot
+# directories and rewritten config files (/etc/group, PipeWire, Turnip) stay readable.
+umask 022
+
+LOG_TAG="mojito-linux-setup"
+DATA_DIR="/data/misc/mojito/linux"
+ROOT_PART="${DATA_DIR}/root_part"
+ROOTFS_MNT="/mnt/deb_root"
+DEV_TREE="/mnt/mojito_devices/dev"
+IPC_MNT="/mnt/linux_ipc"
+STAGE_DIR="/system_ext/share/mojito-linux"
+GUI_SCRIPT="/system_ext/bin/start-mojito-gui.sh"
+HOTKEY_BIN="/system_ext/bin/mojito-hotkey"
+
+log_i() { log -p i -t "$LOG_TAG" "$1" 2>/dev/null || true; }
+log_w() { log -p w -t "$LOG_TAG" "$1" 2>/dev/null || true; }
+
+if [ "${1:-}" = --shutdown ]; then
+    # A thermal power-off has its own shortened shutdown deadline in init.
+    # Do not add a guest teardown ahead of it.
+    case "$(getprop sys.shutdown.requested 2>/dev/null)" in
+        0thermal|0thermal,*) exit 0 ;;
+    esac
+    # CE can still be locked or the workstation may not be provisioned.
+    grep -qE '^/dev/block/loop[0-9]+ /mnt/deb_root ext4 ' /proc/mounts || exit 0
+    gui=/sys/fs/cgroup/mojito_linux_gui/cgroup.events
+    sys=/sys/fs/cgroup/mojito_linux_sys/cgroup.events
+    work=/sys/fs/cgroup/mojito_linux_work/cgroup.events
+    [ -e "$work" ] || work=$gui
+    # init no longer services normal service timeouts during shutdown.
+    # Use the normal desktop stop path only for an active session.
+    if grep -qs '^populated 1$' "$gui" "$sys" "$work"; then
+        timeout -s KILL 3 "$GUI_SCRIPT" --stop || log_w "Guest stop did not complete"
+    fi
+    for events in "$gui" "$sys" "$work"; do
+        if ! grep -qs '^populated 0$' "$events"; then
+            log_w "Leaving Debian mounted while guest processes are active"
+            exit 1
+        fi
+    done
+    if ! timeout -s KILL 3 "$HOTKEY_BIN" --loop-shutdown; then
+        log_w "Could not retire the Debian loop mount before shutdown"
+        exit 1
+    fi
+    exit 0
+fi
+
+# Escape init's transient service cgroup so mounted daemons are not throttled
+echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+
+mkdir -p "$DATA_DIR" "$ROOTFS_MNT" "$IPC_MNT" 2>/dev/null || true
+
+# Ensure IPC tmpfs is mounted at /mnt/linux_ipc (init post-fs-data normally mounts this)
+if ! grep -q " ${IPC_MNT} " /proc/mounts 2>/dev/null; then
+    mount -t tmpfs -o rw,nosuid,nodev,noexec,mode=0777,size=16m,fscontext=u:object_r:mojito_ipc_fs:s0,rootcontext=u:object_r:mojito_linux_ipc_file:s0 tmpfs "$IPC_MNT" 2>/dev/null || true
+    # If fallback mount ran after mojito_sysctrl started, re-expose sysctrl*.sock on the new tmpfs
+    setprop ctl.restart mojito_sysctrl 2>/dev/null || true
+fi
+
+# Ensure cgroup hierarchies for on-demand Linux GUI scheduling (SM8750P Oryon 2+6: cpu0..7)
+mkdir -p \
+    /sys/fs/cgroup/mojito_linux_gui \
+    /sys/fs/cgroup/mojito_linux_sys \
+    /sys/fs/cgroup/mojito_linux_work \
+    /dev/cpuset/mojito_linux_gui \
+    /dev/cpuctl/mojito_linux_gui \
+    /dev/cpuctl/mojito_linux_rt 2>/dev/null || true
+[ -w /sys/fs/cgroup/mojito_linux_gui/cgroup.freeze ] && echo 0 > /sys/fs/cgroup/mojito_linux_gui/cgroup.freeze 2>/dev/null || true
+[ -w /dev/cpuset/mojito_linux_gui/mems ] && { cat /dev/cpuset/top-app/mems 2>/dev/null || echo 0; } > /dev/cpuset/mojito_linux_gui/mems 2>/dev/null || true
+[ -w /dev/cpuset/mojito_linux_gui/cpus ] && echo 0-7 > /dev/cpuset/mojito_linux_gui/cpus 2>/dev/null || true
+
+configure_linux_memory_limits() {
+    [ -r /proc/meminfo ] || return 0
+    _cg_root="${1:-/sys/fs/cgroup}"
+    _limits="$(awk '
+        /^MemTotal:/ { mem_kb = $2 }
+        /^SwapTotal:/ { swap_kb = $2 }
+        END {
+            if (mem_kb <= 0) exit 1
+            mem_mb = int(mem_kb / 1024)
+            swap_mb = int(swap_kb / 1024)
+
+            # Reserve >= 4 GiB RAM (soft >= 5.5 GiB) for Android so a runaway Linux
+            # process triggers memcg OOM inside mojito_linux_* instead of Android lmkd
+            # killing VmTerminalApp, SystemUI, or foreground Android apps.
+            gui_max = mem_mb - 4096
+            if (gui_max < 2048) gui_max = int(mem_mb * 3 / 4)
+            gui_high = mem_mb - 5632
+            if (gui_high < 1536) gui_high = int(gui_max * 4 / 5)
+            if (gui_high >= gui_max) gui_high = gui_max - 512
+
+            # Reserve >= 4 GiB swap for Android (well above lmkd 10% low-swap kill floor).
+            if (swap_mb > 4608) {
+                gui_smax = swap_mb - 4096
+                gui_shigh = gui_smax - 1024
+                if (gui_shigh < 512) gui_shigh = int(gui_smax * 3 / 4)
+            } else if (swap_mb > 0) {
+                gui_smax = int(swap_mb / 2)
+                gui_shigh = int(gui_smax * 3 / 4)
+            } else {
+                gui_smax = 0
+                gui_shigh = 0
+            }
+
+            work_max = int(gui_max / 2)
+            if (work_max > 4096) work_max = 4096
+            if (work_max < 1024) work_max = 1024
+            work_high = int(work_max * 3 / 4)
+            work_smax = int(gui_smax / 2)
+            if (work_smax > 2048) work_smax = 2048
+
+            sys_max = 2048
+            if (sys_max > int(gui_max / 2)) sys_max = int(gui_max / 2)
+            sys_high = int(sys_max / 2)
+            sys_smax = 1024
+            if (sys_smax > gui_smax) sys_smax = gui_smax
+
+            printf "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", \
+                gui_high * 1048576, gui_max * 1048576, gui_shigh * 1048576, gui_smax * 1048576, \
+                work_high * 1048576, work_max * 1048576, work_smax * 1048576, \
+                sys_high * 1048576, sys_max * 1048576, sys_smax * 1048576
+        }
+    ' /proc/meminfo 2>/dev/null || true)"
+    [ -n "$_limits" ] || { unset _cg_root _limits; return 0; }
+    set -- $_limits
+    if [ "$#" -eq 10 ]; then
+        _apply_cg_mem() {
+            _cg="$1"; _hi="$2"; _mx="$3"; _shi="$4"; _smx="$5"
+            [ -d "$_cg" ] || return 0
+            [ -w "${_cg}/memory.oom.group" ] && printf '0\n' > "${_cg}/memory.oom.group" 2>/dev/null || true
+            [ -w "${_cg}/memory.high" ] && printf '%s\n' "$_hi" > "${_cg}/memory.high" 2>/dev/null || true
+            [ -w "${_cg}/memory.max" ] && printf '%s\n' "$_mx" > "${_cg}/memory.max" 2>/dev/null || true
+            if [ "$_smx" != "0" ]; then
+                [ -w "${_cg}/memory.swap.high" ] && [ "$_shi" != "0" ] && printf '%s\n' "$_shi" > "${_cg}/memory.swap.high" 2>/dev/null || true
+                [ -w "${_cg}/memory.swap.max" ] && printf '%s\n' "$_smx" > "${_cg}/memory.swap.max" 2>/dev/null || true
+            fi
+        }
+        _apply_cg_mem "${_cg_root}/mojito_linux_gui"  "$1" "$2" "$3" "$4"
+        _apply_cg_mem "${_cg_root}/mojito_linux_work" "$5" "$6" "0"  "$7"
+        _apply_cg_mem "${_cg_root}/mojito_linux_sys"  "$8" "$9" "0"  "${10}"
+    fi
+    unset _cg_root _limits
+}
+configure_linux_memory_limits /sys/fs/cgroup
+
+if [ "${1:-}" = --provision ]; then
+    /system_ext/bin/mojito-install-linux || exit $?
+elif [ ! -f "$ROOT_PART" ]; then
+    log_i "No Debian rootfs image at ${ROOT_PART}; skipping chroot mount (provision root_part to enable Linux Workstation)"
+    exit 0
+fi
+
+# 1. Loop-mount Debian 13 arm64 ext4 rootfs with Direct-I/O (avoids UFS 4.1 double page cache)
+if ! grep -q " ${ROOTFS_MNT} " /proc/mounts 2>/dev/null; then
+    LOOPDEV=""
+    if [ -x "$HOTKEY_BIN" ]; then
+        LOOPDEV="$("$HOTKEY_BIN" --loop-attach "$ROOT_PART" 2>"${DATA_DIR}/loop_dio.log" || true)"
+    fi
+
+    if [ -n "$LOOPDEV" ] && [ -b "$LOOPDEV" ]; then
+        # Replay the journal and let ext4 decide when a full scan is due.
+        # Only a clean or successfully repaired filesystem is safe to mount.
+        fsck_rc=0
+        # This service runs after CE unlock. Resolve e2fsck's dependencies
+        # from the live system, avoiding its early-boot bootstrap search.
+        LD_LIBRARY_PATH=/system/lib64 /system/bin/e2fsck -p "$LOOPDEV" \
+            >"${DATA_DIR}/last_fsck.log" 2>&1 || fsck_rc=$?
+        case "$fsck_rc" in
+            0|1) ;;
+            *)
+                log_w "Debian rootfs check failed (e2fsck status ${fsck_rc}), leaving ${LOOPDEV} unmounted"
+                exit 1
+                ;;
+        esac
+        if ! mount -t ext4 -o rw,nodiscard,noatime,nodiratime,fscontext=u:object_r:mojito_linux_fs:s0,context=u:object_r:mojito_linux_rootfs_file:s0 "$LOOPDEV" "$ROOTFS_MNT" 2>"${DATA_DIR}/last_mount.err"; then
+            log_w "Failed to mount ${LOOPDEV} (${ROOTFS_MNT}) with SELinux context"
+            exit 1
+        fi
+        log_i "Mounted ${ROOT_PART} via ${LOOPDEV} on ${ROOTFS_MNT}"
+    else
+        log_w "Unable to allocate loop device for ${ROOT_PART}"
+        exit 1
+    fi
+else
+    mount -o remount,rw,nodiscard,noatime,nodiratime "$ROOTFS_MNT" 2>/dev/null || true
+    CUR_LOOP="$(awk -v m="$ROOTFS_MNT" '$2==m {print $1; exit}' /proc/mounts 2>/dev/null || true)"
+    if [ -n "$CUR_LOOP" ] && [ -b "$CUR_LOOP" ] && [ -x "$HOTKEY_BIN" ]; then
+        "$HOTKEY_BIN" --loop-dio "$CUR_LOOP" >"${DATA_DIR}/loop_dio.log" 2>&1 || true
+    fi
+fi
+
+if ! grep -q " ${ROOTFS_MNT} " /proc/mounts 2>/dev/null; then
+    exit 1
+fi
+
+# 2. Chroot virtual filesystems & IPC bind mount (/mnt/linux_ipc -> /mnt/deb_root/run/mojito-hwc)
+mkdir -p \
+    "${ROOTFS_MNT}/proc" \
+    "${ROOTFS_MNT}/sys" \
+    "${ROOTFS_MNT}/sys/fs/cgroup" \
+    "${ROOTFS_MNT}/dev" \
+    "${ROOTFS_MNT}/tmp" \
+    "${ROOTFS_MNT}/sdcard" \
+    "${ROOTFS_MNT}/run/mojito-hwc" 2>/dev/null || true
+
+grep -q " ${ROOTFS_MNT}/proc " /proc/mounts || mount -t proc proc "${ROOTFS_MNT}/proc" 2>/dev/null || true
+if [ -d "${ROOTFS_MNT}/proc/sys/fs/binfmt_misc" ] && ! grep -q " ${ROOTFS_MNT}/proc/sys/fs/binfmt_misc " /proc/mounts 2>/dev/null; then
+    mount -t binfmt_misc binfmt_misc "${ROOTFS_MNT}/proc/sys/fs/binfmt_misc" 2>/dev/null || true
+fi
+grep -q " ${ROOTFS_MNT}/sys " /proc/mounts || mount -t sysfs sysfs "${ROOTFS_MNT}/sys" 2>/dev/null || true
+# No PCI endpoints are passed through to Debian. libpci exits the calling
+# process when it sees Android's entries but cannot read their vendor files.
+# Keep the list empty on the guest sysfs only. Never mount over a symlink or
+# a mount that shares propagation with Android's /sys.
+_pci="${ROOTFS_MNT}/sys/bus/pci/devices"
+if [ -d "$_pci" ] && [ "$(readlink -f "$_pci")" = "$_pci" ] &&
+        ! grep -q " $_pci " /proc/mounts &&
+        awk -v guest="${ROOTFS_MNT}/sys" '
+            $5 == "/sys" || $5 == guest {
+                if ($4 != "/" || $0 !~ / - sysfs /) bad = 1
+                count[$5]++
+                for (i = 7; $i != "-" && i <= NF; i++)
+                    if ($i ~ /^shared:/) group[$5] = $i
+            }
+            END { exit (bad || count["/sys"] != 1 || count[guest] != 1 ||
+                        (group[guest] && group[guest] == group["/sys"])) }
+        ' /proc/self/mountinfo; then
+    mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0555,size=4k mojito_pci "$_pci" ||
+        log_w "Failed to isolate the guest PCI device list"
+fi
+unset _pci
+if [ -d /sys/fs/cgroup ]; then
+    grep -q " ${ROOTFS_MNT}/sys/fs/cgroup " /proc/mounts || mount -o bind /sys/fs/cgroup "${ROOTFS_MNT}/sys/fs/cgroup" 2>/dev/null || true
+fi
+# Expose only the Linux-dedicated virtual DRM render node (renderD129) inside
+# the masked /mnt/mojito_devices/dev/dri tmpfs. Android's card0 / renderD128
+# never appear inside the chroot and remain blocked by SELinux neverallow.
+# Use mojito-hotkey --bind-render-node (raw mount(2) MS_BIND) because Android
+# toybox mount mishandles bind-mounting a char device onto a regular file.
+if [ -c /dev/dri/renderD129 ] && [ -d "${DEV_TREE}/dri" ] &&
+        grep -q " ${DEV_TREE}/dri tmpfs " /proc/mounts 2>/dev/null &&
+        ! [ -c "${DEV_TREE}/dri/renderD129" ]; then
+    if [ ! -x "$HOTKEY_BIN" ] || ! "$HOTKEY_BIN" --bind-render-node "${DEV_TREE}/dri/renderD129" 2>/dev/null; then
+        rm -f "${DEV_TREE}/dri/renderD129" 2>/dev/null || true
+        log_w "Could not expose virtual DRM render node renderD129"
+    fi
+fi
+# Only the workstation submounts are included. Never recursively bind
+# Android's /dev, which would also expose binderfs, USB and cpuctl mounts.
+if ! grep -q " ${ROOTFS_MNT}/dev " /proc/mounts; then
+    if ! grep -q " ${DEV_TREE}/pts devpts " /proc/mounts ||
+            ! grep -q " ${DEV_TREE}/shm tmpfs " /proc/mounts ||
+            ! mount -o rbind "$DEV_TREE" "${ROOTFS_MNT}/dev"; then
+        log_w "Could not attach the private workstation device tree"
+        exit 1
+    fi
+elif [ -c /dev/dri/renderD129 ] && [ -d "${ROOTFS_MNT}/dev/dri" ] &&
+        grep -q " ${ROOTFS_MNT}/dev/dri tmpfs " /proc/mounts 2>/dev/null &&
+        ! [ -c "${ROOTFS_MNT}/dev/dri/renderD129" ]; then
+    if [ ! -x "$HOTKEY_BIN" ] || ! "$HOTKEY_BIN" --bind-render-node "${ROOTFS_MNT}/dev/dri/renderD129" 2>/dev/null; then
+        rm -f "${ROOTFS_MNT}/dev/dri/renderD129" 2>/dev/null || true
+    fi
+fi
+grep -q " ${ROOTFS_MNT}/tmp " /proc/mounts || mount -t tmpfs -o mode=1777,size=1024m tmpfs "${ROOTFS_MNT}/tmp" 2>/dev/null || true
+grep -q " ${ROOTFS_MNT}/run/mojito-hwc " /proc/mounts || mount -o bind "$IPC_MNT" "${ROOTFS_MNT}/run/mojito-hwc" 2>/dev/null || true
+if [ -d /data/media/0 ] && ! grep -q " ${ROOTFS_MNT}/sdcard " /proc/mounts; then
+    if ! mount -o bind /data/media/0 "${ROOTFS_MNT}/sdcard" 2>"${DATA_DIR}/last_sdcard_mount.err"; then
+        log_w "Failed to bind-mount /data/media/0 onto ${ROOTFS_MNT}/sdcard"
+    fi
+fi
+
+# Keep removable storage separate from /sdcard. The helper waits for vold
+# mount notifications, including cards inserted after this setup completes.
+setprop ctl.start mojito_linux_tfcard 2>/dev/null || log_w "TF card mirror unavailable"
+
+# 3. Prepare chroot target directories & sync read-only ROM-bundled Linux workstation artifacts
+mkdir -p \
+    "${ROOTFS_MNT}/system/bin" \
+    "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu" \
+    "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri" \
+    "${ROOTFS_MNT}/usr/local/lib" \
+    "${ROOTFS_MNT}/usr/local/lib/mojito-turnip" \
+    "${ROOTFS_MNT}/usr/local/lib/mojito-kwin-kgsl/libexec" \
+    "${ROOTFS_MNT}/usr/local/share/mojito/kwin-pipewire/client.conf.d" \
+    "${ROOTFS_MNT}/usr/local/bin" \
+    "${ROOTFS_MNT}/usr/local/share/applications" \
+    "${ROOTFS_MNT}/usr/local/share/mime/packages" \
+    "${ROOTFS_MNT}/usr/local/share/mojito" \
+    "${ROOTFS_MNT}/etc/fonts/conf.d" \
+    "${ROOTFS_MNT}/etc/vulkan/icd.d" \
+    "${ROOTFS_MNT}/etc/vulkan/implicit_layer.d" \
+    "${ROOTFS_MNT}/etc/dbus-1/system.d" \
+    "${ROOTFS_MNT}/etc/pipewire/client.conf.d" \
+    "${ROOTFS_MNT}/etc/pipewire/client-rt.conf.d" \
+    "${ROOTFS_MNT}/etc/polkit-1/rules.d" \
+    "${ROOTFS_MNT}/etc/profile.d" \
+    "${ROOTFS_MNT}/etc/zsh" 2>/dev/null || true
+# Heal any workstation directories previously created under init's umask 0077.
+chmod 0755 \
+    "${ROOTFS_MNT}/usr/local/lib/mojito-turnip" \
+    "${ROOTFS_MNT}/usr/local/lib/mojito-kwin-kgsl" \
+    "${ROOTFS_MNT}/usr/local/lib/mojito-kwin-kgsl/libexec" \
+    "${ROOTFS_MNT}/usr/local/share/mojito" \
+    "${ROOTFS_MNT}/usr/local/share/mojito/kwin-pipewire" \
+    "${ROOTFS_MNT}/usr/local/share/mojito/kwin-pipewire/client.conf.d" \
+    "${ROOTFS_MNT}/etc/pipewire" \
+    "${ROOTFS_MNT}/etc/pipewire/client.conf.d" \
+    "${ROOTFS_MNT}/etc/pipewire/client-rt.conf.d" 2>/dev/null || true
+# Heal /etc/group before any chroot setpriv --init-groups call (e.g. mojito-apt-dirs.py --home).
+if [ -f "${ROOTFS_MNT}/etc/group" ]; then
+    chown 0:0 "${ROOTFS_MNT}/etc/group" 2>/dev/null || true
+    chmod 0644 "${ROOTFS_MNT}/etc/group" 2>/dev/null || true
+fi
+
+ln -sf /bin/bash "${ROOTFS_MNT}/system/bin/sh" 2>/dev/null || true
+
+sync_deb_artifact() {
+    src="$1"
+    dst="$2"
+    mode="$3"
+    [ -s "$src" ] || return 0
+    if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst" 2>/dev/null; then
+        tmp="${dst}.tmp.$$"
+        cp "$src" "$tmp" 2>/dev/null && chown 0:0 "$tmp" 2>/dev/null && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null || rm -f "$tmp"
+    else
+        chown 0:0 "$dst" 2>/dev/null || true
+        chmod "$mode" "$dst" 2>/dev/null || true
+    fi
+}
+
+# The private RUNPATH is relative to the compositor. Install the exact
+# library first, leaving Debian's copy and every other Qt client alone.
+# The read-only ROM supplies the four expected hashes in fixed order.
+install_kwin_pair() (
+    pair="${STAGE_DIR}/kwin-pair"
+    prefix="${ROOTFS_MNT}/usr/local"
+    abi="${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu"
+    [ -f "$pair/manifest" ] && [ ! -L "$pair/manifest" ] || exit 1
+    [ "$(readlink "$abi/libkwin.so.6")" = libkwin.so.6.3.6 ] || exit 1
+    kwin_hash() {
+        [ -f "$1" ] && [ ! -L "$1" ] || return 1
+        sum="$(sha256sum "$1")" || return 1
+        printf '%s' "${sum%% *}"
+    }
+    stock=$(kwin_hash "$abi/libkwin.so.6.3.6") || exit 1
+    core=$(kwin_hash "$pair/libkwin.so.6") || exit 1
+    kwin=$(kwin_hash "$pair/kwin_wayland_mojito") || exit 1
+    mux=$(kwin_hash "$pair/mojito-input-mux") || exit 1
+    [ "$stock" != "$core" ] && [ "$(cat "$pair/manifest")" = "$stock $core $kwin $mux" ] || exit 1
+
+    umask 022
+    lib="$prefix/lib/mojito-kwin/$core"
+    for dir in "$prefix" "$prefix/bin" "$prefix/lib" "$prefix/lib/mojito-kwin" "$lib"; do
+        [ ! -L "$dir" ] && { [ -d "$dir" ] || mkdir "$dir"; } || exit 1
+        [ "$(readlink -f "$dir")" = "$dir" ] && [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:755 ] || exit 1
+    done
+    # Prepare every changed file on the target filesystem before publishing
+    # any executable. A failed copy cannot leave a half-written program.
+    tmpdir=
+    trap 'if [ -n "$tmpdir" ]; then
+        rm -f "$tmpdir/libkwin.so.6" "$tmpdir/mojito-input-mux" "$tmpdir/kwin_wayland_mojito" "$tmpdir/previous-mux"
+        rmdir "$tmpdir"
+    fi' 0
+    for name in libkwin.so.6 mojito-input-mux kwin_wayland_mojito; do
+        case "$name" in
+            libkwin.so.6) dest="$lib/$name"; mode=644 ;;
+            *) dest="$prefix/bin/$name"; mode=755 ;;
+        esac
+        [ ! -L "$dest" ] && { [ ! -e "$dest" ] || [ -f "$dest" ]; } || exit 1
+        if [ -f "$dest" ] && [ "$(stat -c '%u:%g:%a' "$dest")" = "0:0:$mode" ] &&
+                cmp -s "$pair/$name" "$dest"; then
+            continue
+        fi
+        if [ -z "$tmpdir" ]; then
+            tmpdir=$(mktemp -d "$prefix/.mojito-kwin.XXXXXX") || exit 1
+        fi
+        cp "$pair/$name" "$tmpdir/$name" && chown 0:0 "$tmpdir/$name" &&
+            chmod "$mode" "$tmpdir/$name" && cmp -s "$pair/$name" "$tmpdir/$name" || exit 1
+    done
+    [ -n "$tmpdir" ] || exit 0
+    if [ -f "$tmpdir/libkwin.so.6" ]; then
+        mv -f "$tmpdir/libkwin.so.6" "$lib/libkwin.so.6" || exit 1
+    fi
+    # Keep the previous input service available without allocating a second
+    # copy. If the last rename fails, restore it before trying the ROM default.
+    mux_bin="$prefix/bin/mojito-input-mux"
+    replaced_mux=0
+    if [ -f "$tmpdir/mojito-input-mux" ]; then
+        if [ -f "$mux_bin" ]; then
+            ln "$mux_bin" "$tmpdir/previous-mux" || exit 1
+        fi
+        mv -f "$tmpdir/mojito-input-mux" "$mux_bin" || exit 1
+        replaced_mux=1
+    fi
+    if [ -f "$tmpdir/kwin_wayland_mojito" ] &&
+            ! mv -f "$tmpdir/kwin_wayland_mojito" "$prefix/bin/kwin_wayland_mojito"; then
+        if [ "$replaced_mux" = 1 ]; then
+            if [ -f "$tmpdir/previous-mux" ]; then
+                mv -f "$tmpdir/previous-mux" "$mux_bin"
+            else
+                rm -f "$mux_bin"
+            fi
+        fi
+        exit 1
+    fi
+)
+
+# A Debian upgrade, a failed copy or a rollback must leave the stock Qt
+# selectable. Publish one root-owned, versioned library and select it only
+# for new workstation sessions. Never write to a package-owned directory.
+sync_quick_library() (
+    package="$STAGE_DIR/qt-quick"
+    prefix="$ROOTFS_MNT/usr/local"
+    root="$prefix/lib/mojito-qt"
+    abi="$ROOTFS_MNT/usr/lib/aarch64-linux-gnu"
+    name=libQt6Quick.so.6
+    umask 022
+    if [ ! -e "$root" ] && [ ! -e "$package" ]; then exit 0; fi
+    for dir in "$prefix" "$prefix/lib" "$root"; do
+        [ ! -L "$dir" ] && { [ -d "$dir" ] || mkdir "$dir"; } &&
+            [ "$(readlink -f "$dir")" = "$dir" ] &&
+            [ "$(stat -c '%u:%g:%a' "$dir")" = 0:0:755 ] || exit 1
+    done
+    if [ -e "$root/active" ] || [ -L "$root/active" ]; then
+        [ ! -L "$root/active" ] && [ -f "$root/active" ] && rm -f "$root/active" || exit 1
+    fi
+    [ -d "$package" ] || exit 0
+    cmp -s "$STAGE_DIR/kwin-pair/kwin_wayland_mojito" "$prefix/bin/kwin_wayland_mojito" &&
+        cmp -s "$STAGE_DIR/kwin-pair/mojito-input-mux" "$prefix/bin/mojito-input-mux" || exit 1
+    [ "$(readlink -f "$abi")" = "$abi" ] &&
+        [ "$(readlink "$abi/$name")" = "$name.8.2" ] && [ ! -L "$abi/$name.8.2" ] &&
+        [ -f "$abi/$name.8.2" ] && [ -f "$package/$name" ] && [ ! -L "$package/$name" ] || exit 1
+    stock=$(sha256sum "$abi/$name.8.2") || exit 1
+    patched=$(sha256sum "$package/$name") || exit 1
+    stock=$(printf '%s' "$stock" | cut -d ' ' -f1)
+    patched=$(printf '%s' "$patched" | cut -d ' ' -f1)
+    [ "$stock" != "$patched" ] && [ "$(cat "$package/manifest")" = "$stock $patched" ] || exit 1
+    target="$root/$patched"
+    [ ! -L "$target" ] && { [ -d "$target" ] || mkdir "$target"; } &&
+        [ "$(stat -c '%u:%g:%a' "$target")" = 0:0:755 ] || exit 1
+    [ ! -L "$target/$name" ] && { [ ! -e "$target/$name" ] || [ -f "$target/$name" ]; } || exit 1
+    temp=$(mktemp -d "$root/.install.XXXXXXXX") || exit 1
+    trap 'rm -f "$temp/$name" "$temp/active"; rmdir "$temp"' 0
+    if [ ! -f "$target/$name" ] || [ "$(stat -c '%u:%g:%a' "$target/$name")" != 0:0:644 ] ||
+            ! cmp -s "$package/$name" "$target/$name"; then
+        cp "$package/$name" "$temp/$name" && chmod 0644 "$temp/$name" &&
+            cmp -s "$package/$name" "$temp/$name" && mv -f "$temp/$name" "$target/$name" || exit 1
+    fi
+    printf '%s %s\n' "$stock" "$patched" > "$temp/active" &&
+        chmod 0644 "$temp/active" && mv "$temp/active" "$root/active"
+)
+
+sync_desktop_artifacts() {
+    if [ -d "${STAGE_DIR}/kwin-pair" ]; then
+        _desktop_bin="${ROOTFS_MNT}/usr/local/bin"
+        if [ "$(readlink -f "$_desktop_bin")" != "$_desktop_bin" ] ||
+                [ -L "$_desktop_bin/kwin_wayland_mojito" ] || [ -L "$_desktop_bin/mojito-input-mux" ]; then
+            log_w "Desktop paths are redirected, keeping the existing installation"
+            return 1
+        fi
+        if install_kwin_pair; then
+            return 0
+        fi
+        log_w "Private KWin pair unavailable or incompatible, using the regular desktop"
+    fi
+    sync_deb_artifact "${STAGE_DIR}/kwin_wayland_mojito" "${ROOTFS_MNT}/usr/local/bin/kwin_wayland_mojito" 0755
+    sync_deb_artifact "${STAGE_DIR}/mojito-input-mux" "${ROOTFS_MNT}/usr/local/bin/mojito-input-mux" 0755
+}
+
+# Even sudo's uid 0 cannot bypass directory permissions in this domain.
+# Prepare the private ext4 cache before telling APT to leave its ACLs alone.
+# Run home setup as droid so user-controlled paths never run as root.
+_apt_dirs=/usr/local/share/mojito/mojito-apt-dirs.py
+_apt_conf=/etc/apt/apt.conf.d/90mojito-directories
+if [ -x "${ROOTFS_MNT}/usr/bin/apt-get" ] && [ -d "${ROOTFS_MNT}/etc/apt/apt.conf.d" ] &&
+   [ -s "${STAGE_DIR}/mojito-apt-dirs.py" ] && [ -s "${STAGE_DIR}/90mojito-directories" ]; then
+    sync_deb_artifact "${STAGE_DIR}/mojito-apt-dirs.py" "${ROOTFS_MNT}${_apt_dirs}" 0644
+    if cmp -s "${STAGE_DIR}/mojito-apt-dirs.py" "${ROOTFS_MNT}${_apt_dirs}" &&
+       /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I "$_apt_dirs"; then
+        sync_deb_artifact "${STAGE_DIR}/90mojito-directories" "${ROOTFS_MNT}${_apt_conf}" 0644
+    else
+        log_w "Could not prepare Debian APT cache directories"
+    fi
+    /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin \
+        /usr/bin/setpriv --reuid=droid --regid=users --init-groups \
+        /usr/bin/python3 -I "$_apt_dirs" --home || log_w "Could not prepare Debian download directories"
+fi
+
+# Create identities inside a newly unpacked guest. An interrupted setup can
+# resume here on the next mount. Legacy workstations do not have the marker.
+if [ -f "$ROOTFS_MNT/etc/mojito-first-install" ]; then
+    /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
+        /bin/sh -es <<'FIRST_INSTALL' || exit 13
+# libclc is Architecture: all but needs a Multi-Arch: same arm64 package.
+# Complete only the pinned payload on the native dpkg. An older empty
+# first-install marker does not request any package configuration.
+if grep -qxF 'libclc-19=1:19.1.7-3' /etc/mojito-first-install; then
+    clc_status() { dpkg-query -W -f='${Status} ${Version}' libclc-19; }
+    case "$(clc_status)" in
+        'install ok installed 1:19.1.7-3') ;;
+        'install ok unpacked 1:19.1.7-3')
+            dpkg --no-triggers --configure libclc-19 </dev/null
+            test "$(clc_status)" = 'install ok installed 1:19.1.7-3'
+            ;;
+        *) exit 15 ;;
+    esac
+    test -s /usr/lib/clc/spirv64-mesa3d-.spv
+    test -s /usr/lib/aarch64-linux-gnu/libLLVMSPIRVLib.so.19.1
+fi
+# GLU and the SPIR-V translator leave an ARM64 cache rebuild pending.
+# Never configure arbitrary user packages or unrelated triggers.
+case "$(dpkg-query -W -f='${Status}' libc-bin)" in
+    'install ok installed') ;;
+    'install ok triggers-pending')
+        test "$(dpkg-query -s libc-bin | grep '^Triggers-Pending:')" = 'Triggers-Pending: ldconfig'
+        dpkg --triggers-only libc-bin </dev/null
+        test "$(dpkg-query -W -f='${Status}' libc-bin)" = 'install ok installed'
+        ;;
+    *) exit 14 ;;
+esac
+ldconfig -p | grep -F 'libGLU.so.1 ' >/dev/null
+umask 077
+dbus-uuidgen --ensure=/etc/machine-id
+rm /etc/mojito-first-install
+FIRST_INSTALL
+fi
+
+# Sync GPU / Wayland / Audio / Input / D-Bus / Video / Sandbox binaries & configs from /system_ext/share/mojito-linux/
+# A single, versioned Debian update. The guest validates both packages,
+# keeps local policy and holds, and never overwrites a later manual rollback.
+# Use separate descriptors for script and package, independent of guest /tmp.
+if [ ! -e "$ROOTFS_MNT/var/lib/mojito-fuse3-1.applied" ] &&
+        [ -s "$STAGE_DIR/mojito-fuse3.deb" ] && [ -s "$STAGE_DIR/mojito-fuse3.sh" ]; then
+    /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+        /bin/sh -es 3<"$STAGE_DIR/mojito-fuse3.deb" <"$STAGE_DIR/mojito-fuse3.sh" ||
+        log_w "Could not complete the Debian FUSE update. Check dpkg --audit before retrying."
+fi
+
+# Private KGSL ICD for KWin, Wayland Qt Quick and Chromium. Keep this driver out
+# of global Vulkan discovery, including on software-only sessions.
+_kwin_lib="${ROOTFS_MNT}/usr/local/lib/mojito-kwin-kgsl"
+_kwin_pw="${ROOTFS_MNT}/usr/local/share/mojito/kwin-pipewire"
+sync_deb_artifact "${STAGE_DIR}/libmojito_kwin_turnip.so" "${_kwin_lib}/libvulkan_freedreno.so" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-kwin-icd.json" "${_kwin_lib}/icd.json" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-kwin-turnip.LICENSE" "${_kwin_lib}/LICENSE" 0644
+# Keep the server's original comm for sysctrl and the session cleanup scripts.
+sync_deb_artifact "${STAGE_DIR}/mojito-xwayland" "${_kwin_lib}/libexec/Xwayland" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-xwayland.LICENSE" "${_kwin_lib}/mojito-xwayland.LICENSE" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-xwayland.sha256" "${_kwin_lib}/mojito-xwayland.sha256" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-xwayland-launch" "${_kwin_lib}/Xwayland" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-kwin-pipewire.conf" "${_kwin_pw}/client.conf.d/10-no-rt.conf" 0644
+ln -sfn /usr/share/pipewire/client.conf "${_kwin_pw}/client.conf"
+sync_deb_artifact "${STAGE_DIR}/mojito-plasma-pipewire.conf" "${ROOTFS_MNT}/etc/pipewire/client.conf.d/30-mojito-plasma.conf" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-plasma-pipewire.conf" "${ROOTFS_MNT}/etc/pipewire/client-rt.conf.d/30-mojito-no-rt.conf" 0644
+
+# Stage custom KGSL Turnip ICD into /usr/local/lib/mojito-turnip/ (separate from stock Debian msm libvulkan_freedreno.so)
+if [ -s "${STAGE_DIR}/libvulkan_freedreno.so" ]; then
+    sync_deb_artifact "${STAGE_DIR}/libvulkan_freedreno.so"  "${ROOTFS_MNT}/usr/local/lib/mojito-turnip/libvulkan_freedreno.so" 0755
+    _icd_tmp="${ROOTFS_MNT}/etc/vulkan/icd.d/freedreno_kgsl_icd.json.tmp.$$"
+    printf '{\n    "ICD": {\n        "api_version": "1.4.305",\n        "library_path": "/usr/local/lib/mojito-turnip/libvulkan_freedreno.so"\n    },\n    "file_format_version": "1.0.0"\n}\n' > "$_icd_tmp" 2>/dev/null
+    chown 0:0 "$_icd_tmp" 2>/dev/null && chmod 0644 "$_icd_tmp" 2>/dev/null && mv -f "$_icd_tmp" "${ROOTFS_MNT}/etc/vulkan/icd.d/freedreno_kgsl_icd.json" 2>/dev/null || rm -f "$_icd_tmp"
+fi
+sync_deb_artifact "${STAGE_DIR}/btop"                        "${ROOTFS_MNT}/usr/local/bin/btop" 0755
+sync_deb_artifact "${STAGE_DIR}/btop.LICENSE"                "${ROOTFS_MNT}/usr/local/share/btop.LICENSE" 0644
+sync_desktop_artifacts
+sync_quick_library || log_w "Qt Quick candidate unavailable, keeping Debian's library"
+sync_deb_artifact "${STAGE_DIR}/mojito-pactl"                "${ROOTFS_MNT}/usr/local/bin/mojito-pactl" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-pactl.LICENSE"        "${ROOTFS_MNT}/usr/local/share/mojito-pactl.LICENSE" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-pw-bridge"            "${ROOTFS_MNT}/usr/local/bin/mojito-pw-bridge" 0755
+sync_deb_artifact "${STAGE_DIR}/libVkLayer_mojito_drm.so"    "${ROOTFS_MNT}/usr/local/lib/libVkLayer_mojito_drm.so" 0755
+if [ -s "${STAGE_DIR}/libmojito_iris3.so" ]; then
+    sync_deb_artifact "${STAGE_DIR}/libmojito_iris3.so"       "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri/msm_drm_drv_video.so" 0755
+else
+    sync_deb_artifact "${STAGE_DIR}/msm_drm_drv_video.so"     "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri/msm_drm_drv_video.so" 0755
+fi
+sync_deb_artifact "${STAGE_DIR}/mojito_drm.json"             "${ROOTFS_MNT}/etc/vulkan/implicit_layer.d/mojito_drm.json" 0644
+# Plasma already ships the Solid battery model. Use the Android UPower
+# bridge without installing a second power-management daemon.
+_battery_ui="${ROOTFS_MNT}/usr/local/share/plasma/plasmoids/org.mojito.plasma.battery"
+mkdir -p "$_battery_ui/contents/ui"
+sync_deb_artifact "${STAGE_DIR}/battery/metadata.json" "$_battery_ui/metadata.json" 0644
+sync_deb_artifact "${STAGE_DIR}/battery/contents/ui/main.qml" "$_battery_ui/contents/ui/main.qml" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-dbus-bridge.py"       "${ROOTFS_MNT}/usr/local/bin/mojito-dbus-bridge" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-bridges.conf"         "${ROOTFS_MNT}/etc/dbus-1/system.d/mojito-bridges.conf" 0644
+sync_deb_artifact "${STAGE_DIR}/50-mojito-droid.rules"       "${ROOTFS_MNT}/etc/polkit-1/rules.d/50-mojito-droid.rules" 0644
+chown 0:988 "${ROOTFS_MNT}/etc/polkit-1/rules.d" "${ROOTFS_MNT}/etc/polkit-1/rules.d/50-mojito-droid.rules" 2>/dev/null || true
+chmod 0750 "${ROOTFS_MNT}/etc/polkit-1/rules.d" 2>/dev/null || true
+
+sync_deb_artifact "${GUI_SCRIPT}"                            "${ROOTFS_MNT}/usr/local/bin/start-mojito-gui.sh" 0755
+sync_deb_artifact "${STAGE_DIR}/gpu_env.sh"                  "${ROOTFS_MNT}/usr/local/share/mojito/gpu_env.sh" 0644
+# Stage only. Never switch the running session, distro libva or KWin drivers.
+_gpu_in="${ROOTFS_MNT}/usr/local/lib/mojito-gpu/incoming"
+if [ -s "$STAGE_DIR/mojito-gpu.sha256" ]; then
+    mkdir -p "$_gpu_in"
+    sync_deb_artifact "$STAGE_DIR/mojito-gpu" "$ROOTFS_MNT/usr/local/bin/mojito-gpu" 0755
+    sync_deb_artifact "$STAGE_DIR/mojito-gpu-work.py" "$ROOTFS_MNT/usr/local/share/mojito/mojito-gpu-work.py" 0644
+    # The terminal's private Bash entry preserves shell integration.
+    # Install it only with the matching monitor and leave other shells alone.
+    _pty_dir="$ROOTFS_MNT/usr/local/lib/mojito-pty"
+    _pty_bin="$ROOTFS_MNT/usr/local/bin/mojito-pty"
+    if [ -s "$STAGE_DIR/mojito-pty" ] &&
+       cmp -s "$STAGE_DIR/mojito-gpu-work.py" "$ROOTFS_MNT/usr/local/share/mojito/mojito-gpu-work.py"; then
+        sync_deb_artifact "$STAGE_DIR/mojito-pty" "$_pty_bin" 0755
+        # Android init may create this directory with mode 0700. Repair
+        # earlier installs too, without following a substituted symlink.
+        if cmp -s "$STAGE_DIR/mojito-pty" "$_pty_bin" &&
+           [ ! -L "$_pty_dir" ] && mkdir -p "$_pty_dir" &&
+           [ "$(stat -c %u:%g "$_pty_dir")" = 0:0 ] && chmod 0755 "$_pty_dir"; then
+            if [ ! -e "$_pty_dir/bash" ] && [ ! -L "$_pty_dir/bash" ]; then
+                ln -s ../../bin/mojito-pty "$_pty_dir/bash"
+            fi
+        fi
+    fi
+    _gpu_root="${ROOTFS_MNT}/usr/local/lib/mojito-gpu"
+    _had_gpu_candidate=0
+    _had_gpu_active=0
+    [ -L "${_gpu_root}/candidate" ] && _had_gpu_candidate=1
+    [ -L "${_gpu_root}/active" ] && _had_gpu_active=1
+    for f in mojito-gpu.sha256 libmojito_rusticl.so libmojito_desktop_egl.so libmojito_desktop_glx.so libmojito_gbm.so libmojito_chrome_gallium.so \
+            libmojito_chrome_turnip.so libmojito_va_drm.so libmojito_va_x11.so libmojito_va_wayland.so libmojito_iris3.so \
+            mojito-xwayland-glx mojito-xwayland-glx.sha256 check-egl.c check-opencl.c check-prime.c check-vidc.py; do
+        sync_deb_artifact "$STAGE_DIR/$f" "$_gpu_in/$f" 0644
+    done
+    if /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin \
+            /usr/bin/python3 -I /usr/local/bin/mojito-gpu install; then
+        # Auto-activate a freshly staged ROM GPU bundle on boot when upgrading an
+        # already-active install (or fresh rootfs) and no GUI session is running.
+        # Never override an explicit `mojito-gpu rollback` (candidate present, active absent).
+        _cand_tgt="$(readlink "${_gpu_root}/candidate" 2>/dev/null || true)"
+        _act_tgt="$(readlink "${_gpu_root}/active" 2>/dev/null || true)"
+        if { [ "$_had_gpu_active" -eq 1 ] || [ "$_had_gpu_candidate" -eq 0 ]; } &&
+           [ -n "$_cand_tgt" ] && [ "$_cand_tgt" != "$_act_tgt" ] &&
+           ! grep -qs '^populated 1$' /sys/fs/cgroup/mojito_linux_gui/cgroup.events 2>/dev/null; then
+            if /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin \
+                    /usr/bin/python3 -I /usr/local/bin/mojito-gpu activate; then
+                log_i "Auto-activated GPU bundle ${_cand_tgt} (previous=${_act_tgt:-none})"
+            else
+                log_w "GPU candidate ${_cand_tgt} auto-activation skipped; retaining ${_act_tgt:-stable}"
+            fi
+        fi
+        unset _cand_tgt _act_tgt
+    else
+        log_w "GPU candidate rejected"
+    fi
+    unset _gpu_root _had_gpu_candidate _had_gpu_active
+fi
+# Chrome's Linux GPU broker allows the standard arm64 Freedreno manifest.
+# Only link our own file into an empty slot. The ICD is opt-in, and the
+# GLVND vendor is deliberately absent from global EGL discovery.
+_chrome_lib="${ROOTFS_MNT}/usr/local/lib/mojito-chrome-mesa"
+_chrome_icd="${ROOTFS_MNT}/etc/vulkan/icd.d/freedreno_icd.aarch64.json"
+(umask 022; mkdir -p "${_chrome_lib}/egl" "${_chrome_lib}/gbm/backends/dri" "${_chrome_lib}/gallium/targets/dri" "${ROOTFS_MNT}/etc/vulkan/icd.d")
+sync_deb_artifact "${STAGE_DIR}/libmojito_chrome_turnip.so" "${_chrome_lib}/libvulkan_freedreno.so" 0755
+sync_deb_artifact "${STAGE_DIR}/libmojito_chrome_egl.so" "${_chrome_lib}/egl/libEGL_mojito.so.0" 0755
+sync_deb_artifact "${STAGE_DIR}/libmojito_gbm.so" "${_chrome_lib}/gbm/backends/dri/mojito_gbm.so" 0755
+sync_deb_artifact "${STAGE_DIR}/libmojito_chrome_gallium.so" "${_chrome_lib}/gallium/targets/dri/libgallium-26.1.0-devel.so" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-kwin-turnip.LICENSE" "${_chrome_lib}/LICENSE" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-chrome-icd.json" "${_chrome_lib}/icd.json" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-chrome-egl.json" "${_chrome_lib}/egl.json" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-chrome-env.sh" "${_chrome_lib}/env.sh" 0644
+_active_gpu="${ROOTFS_MNT}/usr/local/lib/mojito-gpu/active"
+_icd_link=""
+if [ -L "$_chrome_icd" ]; then
+    _icd_link="$(readlink "$_chrome_icd" 2>/dev/null || true)"
+fi
+if [ -f "${_active_gpu}/libvulkan_freedreno.so" ]; then
+    if { [ ! -e "$_chrome_icd" ] && [ ! -L "$_chrome_icd" ]; } ||
+       [ "$_icd_link" = "../../../usr/local/lib/mojito-chrome-mesa/icd.json" ] ||
+       [ "$_icd_link" = "/usr/local/lib/mojito-chrome-mesa/icd.json" ] ||
+       [ "$_icd_link" = "../../../usr/local/lib/mojito-gpu/active/icd.json" ] ||
+       [ "$_icd_link" = "/usr/local/lib/mojito-gpu/active/icd.json" ] ||
+       { [ -f "$_chrome_icd" ] && [ ! -L "$_chrome_icd" ] && grep -q 'mojito-gpu/active/libvulkan_freedreno.so' "$_chrome_icd" 2>/dev/null; }; then
+        _vk_tmp="${_chrome_icd}.tmp.$$"
+        printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/usr/local/lib/mojito-gpu/active/libvulkan_freedreno.so", "api_version": "1.3.0"}}\n' > "$_vk_tmp" 2>/dev/null \
+            && chown 0:0 "$_vk_tmp" 2>/dev/null \
+            && chmod 0644 "$_vk_tmp" 2>/dev/null \
+            && mv -f "$_vk_tmp" "$_chrome_icd" 2>/dev/null \
+            || rm -f "$_vk_tmp" 2>/dev/null
+    fi
+elif [ -s "${_chrome_lib}/icd.json" ]; then
+    if { [ ! -e "$_chrome_icd" ] && [ ! -L "$_chrome_icd" ]; } ||
+       [ "$_icd_link" = "../../../usr/local/lib/mojito-gpu/active/icd.json" ] ||
+       [ "$_icd_link" = "/usr/local/lib/mojito-gpu/active/icd.json" ] ||
+       { [ -f "$_chrome_icd" ] && [ ! -L "$_chrome_icd" ] && grep -q 'mojito-gpu/active/libvulkan_freedreno.so' "$_chrome_icd" 2>/dev/null; }; then
+        ln -sfn ../../../usr/local/lib/mojito-chrome-mesa/icd.json "$_chrome_icd" ||
+            log_w "Could not register the private Chrome Vulkan driver"
+    fi
+fi
+unset _icd_link _vk_tmp
+# Zero-config Linux GBM, VA-API, GLX, Vulkan, and GLVND EGL discovery for virtual DRM renderD129.
+# libEGL_mojito.so.0 and Turnip ICD stay inert when renderD129 is absent or LIBGL_ALWAYS_SOFTWARE=1.
+if [ -d "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/gbm" ]; then
+    if [ -f "${_active_gpu}/gbm/backends/dri/mojito_gbm.so" ]; then
+        ln -sfn /usr/local/lib/mojito-gpu/active/gbm/backends/dri/mojito_gbm.so \
+            "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so" 2>/dev/null || true
+    elif [ -f "${_chrome_lib}/gbm/backends/dri/mojito_gbm.so" ]; then
+        ln -sfn /usr/local/lib/mojito-chrome-mesa/gbm/backends/dri/mojito_gbm.so \
+            "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/gbm/mojito_gbm.so" 2>/dev/null || true
+    fi
+fi
+if [ -d "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri" ]; then
+    if [ -f "${_active_gpu}/va/dri/msm_drm_drv_video.so" ]; then
+        ln -sfn /usr/local/lib/mojito-gpu/active/va/dri/msm_drm_drv_video.so \
+            "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri/mojito_drv_video.so" 2>/dev/null || true
+    elif [ -f "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri/msm_drm_drv_video.so" ]; then
+        ln -sfn msm_drm_drv_video.so \
+            "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/dri/mojito_drv_video.so" 2>/dev/null || true
+    fi
+fi
+if [ -d "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu" ]; then
+    if [ -f "${_active_gpu}/va/libGLX_mojito.so.0" ]; then
+        ln -sfn /usr/local/lib/mojito-gpu/active/va/libGLX_mojito.so.0 \
+            "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/libGLX_mojito.so.0" 2>/dev/null || true
+    elif [ -L "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/libGLX_mojito.so.0" ]; then
+        rm -f "${ROOTFS_MNT}/usr/lib/aarch64-linux-gnu/libGLX_mojito.so.0" 2>/dev/null || true
+    fi
+fi
+if [ -f "${_active_gpu}/egl/libEGL_mojito.so.0" ]; then
+    (umask 022; mkdir -p "${ROOTFS_MNT}/etc/glvnd/egl_vendor.d")
+    _egl_tmp="${ROOTFS_MNT}/etc/glvnd/egl_vendor.d/10_mojito.json.tmp.$$"
+    printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/usr/local/lib/mojito-gpu/active/egl/libEGL_mojito.so.0"}}\n' > "$_egl_tmp" 2>/dev/null \
+        && chown 0:0 "$_egl_tmp" 2>/dev/null \
+        && chmod 0644 "$_egl_tmp" 2>/dev/null \
+        && mv -f "$_egl_tmp" "${ROOTFS_MNT}/etc/glvnd/egl_vendor.d/10_mojito.json" 2>/dev/null \
+        || rm -f "$_egl_tmp" 2>/dev/null
+else
+    rm -f "${ROOTFS_MNT}/etc/glvnd/egl_vendor.d/10_mojito.json" 2>/dev/null || true
+fi
+unset _chrome_lib _chrome_icd _active_gpu _egl_tmp
+sync_deb_artifact "${STAGE_DIR}/mojito-google-chrome"        "${ROOTFS_MNT}/usr/local/bin/google-chrome-stable" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-google-chrome"        "${ROOTFS_MNT}/usr/local/bin/google-chrome" 0755
+if [ -x "${ROOTFS_MNT}/opt/google/chrome/google-chrome" ]; then
+    sync_deb_artifact "${STAGE_DIR}/google-chrome.desktop"   "${ROOTFS_MNT}/usr/local/share/applications/google-chrome.desktop" 0644
+else
+    rm -f "${ROOTFS_MNT}/usr/local/share/applications/google-chrome.desktop" 2>/dev/null || true
+fi
+sync_deb_artifact "${STAGE_DIR}/kitty_zoom_persist.py"       "${ROOTFS_MNT}/usr/local/share/mojito/kitty_zoom_persist.py" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-codex"                "${ROOTFS_MNT}/usr/local/bin/codex" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-codex-env.sh"         "${ROOTFS_MNT}/etc/profile.d/mojito-codex-env.sh" 0644
+
+# Darling macOS compatibility layer control plane, MIME/desktop integration, and macOS CJK/Emoji fontconfig
+sync_deb_artifact "${STAGE_DIR}/mojito-darling"              "${ROOTFS_MNT}/usr/local/bin/mojito-darling" 0755
+sync_deb_artifact "${STAGE_DIR}/mojito-darling-env.sh"       "${ROOTFS_MNT}/usr/local/share/mojito/darling_env.sh" 0644
+sync_deb_artifact "${STAGE_DIR}/mojito-darling-launch"       "${ROOTFS_MNT}/usr/local/bin/darling-app" 0755
+sync_deb_artifact "${STAGE_DIR}/95-mojito-macos-fonts.conf"  "${ROOTFS_MNT}/etc/fonts/conf.d/95-mojito-macos-fonts.conf" 0644
+
+_darling_mime_changed=0
+_darling_apps_changed=0
+if [ -s "${STAGE_DIR}/org.darlinghq.Darling.xml" ]; then
+    if ! cmp -s "${STAGE_DIR}/org.darlinghq.Darling.xml" "${ROOTFS_MNT}/usr/local/share/mime/packages/org.darlinghq.Darling.xml" 2>/dev/null; then
+        _darling_mime_changed=1
+    fi
+    sync_deb_artifact "${STAGE_DIR}/org.darlinghq.Darling.xml" "${ROOTFS_MNT}/usr/local/share/mime/packages/org.darlinghq.Darling.xml" 0644
+fi
+# Heal any legacy absolute /opt/darling -> /opt/mojito-darling/current symlink to relative
+# mojito-darling/current so Android host checks under /mnt/deb_root/opt/darling resolve cleanly.
+if [ -L "${ROOTFS_MNT}/opt/darling" ] &&
+   [ "$(readlink "${ROOTFS_MNT}/opt/darling" 2>/dev/null || true)" = "/opt/mojito-darling/current" ]; then
+    ln -sfn mojito-darling/current "${ROOTFS_MNT}/opt/darling" 2>/dev/null || true
+fi
+if [ -x "${ROOTFS_MNT}/opt/darling/bin/darling" ]; then
+    # Enforce non-setuid 0755 root:root (LAUNCHER_MODE_NONROOT) under strict SELinux Enforcing
+    # only when target resolves inside /opt/darling or /opt/mojito-darling.
+    _darling_real="$(readlink -f "${ROOTFS_MNT}/opt/darling/bin/darling" 2>/dev/null || true)"
+    case "$_darling_real" in
+        "${ROOTFS_MNT}/opt/darling/"*|"${ROOTFS_MNT}/opt/mojito-darling/"*)
+            if [ -f "$_darling_real" ] && [ ! -L "$_darling_real" ]; then
+                chown 0:0 "$_darling_real" 2>/dev/null || true
+                chmod 0755 "$_darling_real" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    unset _darling_real
+    for _dbin in darling darling-desktop darpath; do
+        _dst="${ROOTFS_MNT}/usr/local/bin/${_dbin}"
+        if [ -x "${ROOTFS_MNT}/opt/darling/bin/${_dbin}" ]; then
+            if [ ! -e "$_dst" ] && [ ! -L "$_dst" ]; then
+                ln -s "/opt/darling/bin/${_dbin}" "$_dst" 2>/dev/null || true
+            elif [ -L "$_dst" ]; then
+                case "$(readlink "$_dst" 2>/dev/null || true)" in
+                    /opt/darling/*) ln -sfn "/opt/darling/bin/${_dbin}" "$_dst" 2>/dev/null || true ;;
+                esac
+            fi
+        elif [ -L "$_dst" ]; then
+            case "$(readlink "$_dst" 2>/dev/null || true)" in
+                /opt/darling/*) rm -f "$_dst" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    unset _dbin _dst
+    for _ddesk in org.darlinghq.Darling.AppBundle.desktop org.darlinghq.Darling.MachOBinary.desktop; do
+        if [ -s "${STAGE_DIR}/${_ddesk}" ]; then
+            if ! cmp -s "${STAGE_DIR}/${_ddesk}" "${ROOTFS_MNT}/usr/local/share/applications/${_ddesk}" 2>/dev/null; then
+                _darling_apps_changed=1
+            fi
+            sync_deb_artifact "${STAGE_DIR}/${_ddesk}" "${ROOTFS_MNT}/usr/local/share/applications/${_ddesk}" 0644
+        fi
+    done
+    unset _ddesk
+else
+    for _dbin in darling darling-desktop darpath; do
+        _dst="${ROOTFS_MNT}/usr/local/bin/${_dbin}"
+        if [ -L "$_dst" ]; then
+            case "$(readlink "$_dst" 2>/dev/null || true)" in
+                /opt/darling/*) rm -f "$_dst" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    unset _dbin _dst
+    for _ddesk in org.darlinghq.Darling.AppBundle.desktop org.darlinghq.Darling.MachOBinary.desktop; do
+        if [ -e "${ROOTFS_MNT}/usr/local/share/applications/${_ddesk}" ] || [ -L "${ROOTFS_MNT}/usr/local/share/applications/${_ddesk}" ]; then
+            rm -f "${ROOTFS_MNT}/usr/local/share/applications/${_ddesk}" 2>/dev/null || true
+            _darling_apps_changed=1
+        fi
+    done
+    unset _ddesk
+fi
+if [ "$_darling_mime_changed" -eq 1 ] && [ -x "${ROOTFS_MNT}/usr/bin/update-mime-database" ]; then
+    /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin \
+        /usr/bin/update-mime-database /usr/local/share/mime >/dev/null 2>&1 || true
+fi
+if [ "$_darling_apps_changed" -eq 1 ] && [ -x "${ROOTFS_MNT}/usr/bin/update-desktop-database" ]; then
+    /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env -i PATH=/usr/bin:/bin \
+        /usr/bin/update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
+fi
+unset _darling_mime_changed _darling_apps_changed
+
+if [ -s "${STAGE_DIR}/mojito-bwrap" ]; then
+    if [ ! -f "${ROOTFS_MNT}/usr/bin/bwrap.distrib" ] && [ -x "${ROOTFS_MNT}/usr/bin/dpkg-divert" ]; then
+        /system/bin/chroot "$ROOTFS_MNT" /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            /usr/bin/dpkg-divert --local --rename --divert /usr/bin/bwrap.distrib --add /usr/bin/bwrap >/dev/null 2>&1 || true
+    fi
+    # With CONFIG_USER_NS=y, run bwrap unprivileged (0755) so CLONE_NEWUSER works cleanly
+    # for Codex CLI, agy, Flatpak, and rootless sandboxes; keep 04755 fallback on legacy kernels.
+    if [ -e /proc/self/ns/user ]; then
+        sync_deb_artifact "${STAGE_DIR}/mojito-bwrap" "${ROOTFS_MNT}/usr/bin/bwrap" 0755
+    else
+        sync_deb_artifact "${STAGE_DIR}/mojito-bwrap" "${ROOTFS_MNT}/usr/bin/bwrap" 04755
+    fi
+elif [ -e /proc/self/ns/user ] && [ -f "${ROOTFS_MNT}/usr/bin/bwrap" ]; then
+    chmod 0755 "${ROOTFS_MNT}/usr/bin/bwrap" 2>/dev/null || true
+fi
+
+# 3b. Ensure unprivileged user-namespace sysctl & subordinate UID/GID ranges (Podman/Docker/newuidmap)
+if [ -r /proc/sys/user/max_user_namespaces ]; then
+    _max_uns="$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 0)"
+    case "$_max_uns" in
+        ''|*[!0-9]*) _max_uns=0 ;;
+    esac
+    if [ "$_max_uns" -eq 0 ] && [ -w /proc/sys/user/max_user_namespaces ]; then
+        echo 65536 > /proc/sys/user/max_user_namespaces 2>/dev/null || true
+    fi
+    unset _max_uns
+fi
+ensure_subid_entry() {
+    _sub_file="$1"
+    _sub_user="$2"
+    _sub_range="$3"
+    if [ -f "$_sub_file" ] && grep -q "^${_sub_user}:" "$_sub_file" 2>/dev/null; then
+        chown 0:0 "$_sub_file" 2>/dev/null || true
+        chmod 0644 "$_sub_file" 2>/dev/null || true
+        return 0
+    fi
+    _sub_tmp="${_sub_file}.tmp.$$"
+    {
+        [ -f "$_sub_file" ] && cat "$_sub_file" 2>/dev/null || true
+        printf '%s:%s\n' "$_sub_user" "$_sub_range"
+    } > "$_sub_tmp" 2>/dev/null \
+        && chown 0:0 "$_sub_tmp" 2>/dev/null \
+        && chmod 0644 "$_sub_tmp" 2>/dev/null \
+        && mv -f "$_sub_tmp" "$_sub_file" 2>/dev/null \
+        || rm -f "$_sub_tmp" 2>/dev/null
+    unset _sub_file _sub_user _sub_range _sub_tmp
+}
+ensure_subid_entry "${ROOTFS_MNT}/etc/subuid" droid 100000:65536
+ensure_subid_entry "${ROOTFS_MNT}/etc/subgid" droid 100000:65536
+ensure_subid_entry "${ROOTFS_MNT}/etc/subuid" root 165536:65536
+ensure_subid_entry "${ROOTFS_MNT}/etc/subgid" root 165536:65536
+
+# 3c. Ask init to register any installed QEMU user-static and Darling Mach-O interpreters into binfmt_misc
+for _qemu_arch in x86_64 i386 arm; do
+    if [ -x "${ROOTFS_MNT}/usr/bin/qemu-${_qemu_arch}-static" ]; then
+        setprop "mojito.linux.binfmt.${_qemu_arch}" 1 2>/dev/null || true
+    fi
+done
+unset _qemu_arch
+if [ -x "${ROOTFS_MNT}/opt/darling/libexec/darling/bin/darling-binfmt" ] &&
+   [ ! -e "${ROOTFS_MNT}/etc/mojito-darling-binfmt.disabled" ]; then
+    setprop mojito.linux.binfmt.darling 1 2>/dev/null || true
+fi
+
+# 4. Ensure Debian users `droid` & `root` belong to Android hardware, network & storage GIDs
+#    (ZERO chmod 0666 hacks, and sudo/su initgroups never drops paranoid-network GIDs!):
+#    1003 = aid_graphics     (/dev/kgsl-3d0, /dev/dri/*)
+#    1006 = aid_camera       (/dev/video32, /dev/video33 V4L2 Venus/Iris3 codec)
+#    1016 = aid_vpn          (/dev/tun, /dev/net/tun VPN/WireGuard)
+#    1018 = aid_usb          (/dev/bus/usb/*/* libusb/lsusb)
+#    1023 = aid_media_rw     (/data/media/0 bind-mounted at /sdcard)
+#    2998 = aid_mojito_fuse  (document portal, vendor_mojito_fuse in ueventd)
+#    3003 = aid_inet         (AF_INET / AF_INET6 under CONFIG_ANDROID_PARANOID_NETWORK)
+#    3004 = aid_net_raw      (raw sockets / ping / tcpdump)
+#    3005 = aid_net_admin    (interface / routing admin)
+#    3006 = aid_net_bw_stats (network bandwidth statistics)
+#    3009 = aid_readproc     (/proc inspection)
+ensure_aid_group_members() {
+    grp_name="$1"
+    grp_gid="$2"
+    shift 2
+    grp_file="${ROOTFS_MNT}/etc/group"
+    [ -f "$grp_file" ] || return 0
+    if ! grep -q "^[^:]*:[^:]*:${grp_gid}:" "$grp_file" 2>/dev/null; then
+        _members=""
+        for _u in "$@"; do
+            _members="${_members:+${_members},}${_u}"
+        done
+        printf '%s:x:%s:%s\n' "$grp_name" "$grp_gid" "$_members" >> "$grp_file" 2>/dev/null || true
+        unset _members _u
+        return 0
+    fi
+    for _u in "$@"; do
+        if ! awk -F: -v g="$grp_gid" -v u="$_u" '$3 == g { found = ($4 ~ ("(^|,)" u "(,|$)")) } END { exit(found ? 0 : 1) }' "$grp_file" 2>/dev/null; then
+            tmp="${grp_file}.tmp.$$"
+            awk -F: -v OFS=: -v g="$grp_gid" -v u="$_u" '
+                $3 == g { $4 = ($4 == "" ? u : $4 "," u) }
+                { print }
+            ' "$grp_file" > "$tmp" 2>/dev/null && chown 0:0 "$tmp" 2>/dev/null && chmod 0644 "$tmp" 2>/dev/null && mv -f "$tmp" "$grp_file" 2>/dev/null || rm -f "$tmp"
+        fi
+    done
+    unset _u
+}
+# The Android inode is shared through the private /dev tree. Leave its
+# ownership to ueventd. Never repurpose a local group during an upgrade.
+ensure_document_group() {
+    _fuse_node="${ROOTFS_MNT}/dev/fuse"
+    [ -c "$_fuse_node" ] && [ ! -L "$_fuse_node" ] &&
+        [ "$(stat -c '%t:%T:%a:%u:%g' "$_fuse_node" 2>/dev/null)" = a:e5:660:0:2998 ] || return 0
+    if ! awk -F: '
+        $1 == "aid_mojito_fuse" || $3 == 2998 {
+            if (++matches > 1 || $1 != "aid_mojito_fuse" || $3 != 2998) exit 1
+        }
+    ' "${ROOTFS_MNT}/etc/group"; then
+        log_w "Group conflict for the document portal. Kept the original groups."
+        return 0
+    fi
+    ensure_aid_group_members aid_mojito_fuse 2998 droid
+}
+ensure_existing_group_member() {
+    grp_name="$1"
+    user_name="$2"
+    grp_file="${ROOTFS_MNT}/etc/group"
+    [ -f "$grp_file" ] || return 0
+    grep -q "^${grp_name}:" "$grp_file" 2>/dev/null || return 0
+    if ! awk -F: -v n="$grp_name" -v u="$user_name" '$1 == n { found = ($4 ~ ("(^|,)" u "(,|$)")) } END { exit(found ? 0 : 1) }' "$grp_file" 2>/dev/null; then
+        tmp="${grp_file}.tmp.$$"
+        awk -F: -v OFS=: -v n="$grp_name" -v u="$user_name" '
+            $1 == n { $4 = ($4 == "" ? u : $4 "," u) }
+            { print }
+        ' "$grp_file" > "$tmp" 2>/dev/null && chown 0:0 "$tmp" 2>/dev/null && chmod 0644 "$tmp" 2>/dev/null && mv -f "$tmp" "$grp_file" 2>/dev/null || rm -f "$tmp"
+    fi
+}
+ensure_aid_group_members "aid_graphics"     1003 droid root
+ensure_aid_group_members "aid_camera"       1006 droid root
+ensure_aid_group_members "aid_vpn"          1016 droid root
+ensure_aid_group_members "aid_usb"          1018 droid root
+ensure_aid_group_members "aid_media_rw"     1023 droid root
+ensure_document_group
+ensure_aid_group_members "aid_inet"         3003 droid root
+ensure_aid_group_members "aid_net_raw"      3004 droid root
+ensure_aid_group_members "aid_net_admin"    3005 droid root
+ensure_aid_group_members "aid_net_bw_stats" 3006 droid root
+ensure_aid_group_members "aid_readproc"     3009 droid root
+for _std_grp in sudo video render audio input plugdev netdev dialout adm; do
+    ensure_existing_group_member "$_std_grp" droid
+done
+unset _std_grp
+# Unconditionally heal /etc/group permissions in case a prior boot rewrote it under umask 0077.
+if [ -f "${ROOTFS_MNT}/etc/group" ]; then
+    chown 0:0 "${ROOTFS_MNT}/etc/group" 2>/dev/null || true
+    chmod 0644 "${ROOTFS_MNT}/etc/group" 2>/dev/null || true
+fi
+
+# 4b. Seed /etc/resolv.conf at mount time if missing or empty (mojito-dbus-bridge later keeps it synced live)
+if [ ! -s "${ROOTFS_MNT}/etc/resolv.conf" ]; then
+    _res_tmp="${ROOTFS_MNT}/etc/resolv.conf.tmp.$$"
+    {
+        echo "# Generated by mojito-linux-setup"
+        # Match the bridge's initial fallback. The bridge obtains Android
+        # DNS updates through LinkProperties without accessing net.dns* here.
+        for _d in 223.5.5.5 119.29.29.29 1.1.1.1 8.8.8.8; do
+            echo "nameserver ${_d}"
+        done
+    } > "$_res_tmp" 2>/dev/null \
+        && chown 0:0 "$_res_tmp" 2>/dev/null \
+        && chmod 0644 "$_res_tmp" 2>/dev/null \
+        && mv -f "$_res_tmp" "${ROOTFS_MNT}/etc/resolv.conf" 2>/dev/null \
+        || rm -f "$_res_tmp" 2>/dev/null
+fi
+
+# 5. Reclaim any un-trimmed blocks in sparse root_part back to Android /data (non-blocking bounded trim)
+if [ -x "${ROOTFS_MNT}/usr/sbin/fstrim" ]; then
+    timeout 4 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot "$ROOTFS_MNT" /usr/sbin/fstrim / >/dev/null 2>&1 || true
+fi
+
+# 6. Respect on-demand policy (persist.mojito.linux.autostart=0 => CHROOT_PROCS=0 at boot)
+LINUX_AUTOSTART="$(getprop persist.mojito.linux.autostart 2>/dev/null || true)"
+if [ "$LINUX_AUTOSTART" = "1" ] && [ "${1:-}" != --provision ]; then
+    log_i "persist.mojito.linux.autostart=1: requesting mojito_linux_gui_start"
+    setprop ctl.start mojito_linux_gui_start 2>/dev/null || true
+else
+    touch "${ROOTFS_MNT}/tmp/mojito-desktop.stopped" 2>/dev/null || true
+    log_i "Debian rootfs mounted and synced; on-demand mode active (CHROOT_PROCS=0)"
+fi
+
+exit 0

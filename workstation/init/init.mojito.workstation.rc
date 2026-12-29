@@ -1,0 +1,197 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pure-native zero-Magisk init services for Lenovo Legion Y900 13 (mojito)
+# Linux Workstation (Debian 13 arm64 chroot) & External Display stack.
+#
+# Architecture guarantees:
+# - ZERO Magisk, ZERO /data/adb, ZERO u:r:su:s0, ZERO debugfs mounts
+# - Default on-demand Linux GUI (persist.mojito.linux.autostart=0 => CHROOT_PROCS=0 at boot)
+# - Strict SELinux Enforcing domain split:
+#     mojito_linux_mgr  : loop mount /data/misc/mojito/linux/root_part -> /mnt/deb_root & GUI supervisor
+#     mojito_sysctrl    : Android <-> Debian JSON-RPC bridge (/mnt/linux_ipc/sysctrl*.sock)
+#     mojito_extdisplay : Type-C DP guard (sysfs + drm_dp_aux), 4-mode daemon, Win+P hotkey monitor
+#
+
+on post-fs-data
+    mkdir /data/misc/mojito 0751 root system
+    mkdir /data/misc/mojito/linux 0750 root system
+    mkdir /data/misc/mojito/extdisplay 0770 root system
+    mkdir /data/misc/mojito/extdisplay/ipc 0770 root system
+    restorecon_recursive /data/misc/mojito
+
+    mkdir /mnt/deb_root 0755 root root
+    mkdir /mnt/linux_ipc 0777 root system
+    mount tmpfs tmpfs /mnt/linux_ipc nosuid nodev noexec mode=0777,size=16m,fscontext=u:object_r:mojito_ipc_fs:s0,rootcontext=u:object_r:mojito_linux_ipc_file:s0
+
+    # A plain bind of Android's shared /dev propagates a subsequent devpts
+    # mount back over Android's live PTYs. Prepare a private view first.
+    # Only the empty, root-only mount point exists on the Android side.
+    mkdir /dev/shm 0700 root root
+    mkdir /dev/dri 0755 root root
+    mkdir /mnt/mojito_devices 0700 root root
+    mkdir /mnt/mojito_devices/dev 0755 root root
+    mount none /dev /mnt/mojito_devices/dev bind
+    mount none none /mnt/mojito_devices/dev private
+    mount devpts devpts /mnt/mojito_devices/dev/pts nosuid noexec newinstance,gid=5,mode=620
+    # Shell and desktop clients can open the same named POSIX SHM objects.
+    # Keep the label local to this mount, independent of the first creator.
+    mount tmpfs tmpfs /mnt/mojito_devices/dev/shm nosuid nodev noexec mode=1777,size=1024m,fscontext=u:object_r:mojito_linux_shm_fs:s0,context=u:object_r:mojito_linux_shm_file:s0
+    # Mask Android's /dev/dri/{card0,renderD128} inside the private workstation
+    # device tree. mojito-linux-setup binds only the Linux-dedicated virtual
+    # render node /dev/dri/renderD129 (mojito_drm) into this tmpfs.
+    mount tmpfs tmpfs /mnt/mojito_devices/dev/dri nosuid noexec mode=0755,size=64k
+
+    mkdir /sys/fs/cgroup/mojito_linux_gui 0755 root system
+    mkdir /sys/fs/cgroup/mojito_linux_sys 0755 root system
+    mkdir /sys/fs/cgroup/mojito_linux_work 0755 root system
+    mkdir /dev/cpuset/mojito_linux_gui 0755 root system
+    mkdir /dev/cpuctl/mojito_linux_gui 0755 root system
+    mkdir /dev/cpuctl/mojito_linux_rt 0755 root system
+
+    # Mount binfmt_misc so init can register QEMU user-static and Darling Mach-O
+    # interpreters for the Linux workstation (coredomain.te:245 restricts binfmt_miscfs:file to init).
+    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+
+on property:sys.boot_completed=1
+    # Refresh cached Binder handles and observers after a framework restart.
+    # init also starts the disabled service here on the first boot.
+    restart mojito_sysctrl
+
+on property:sys.user.0.ce_available=true
+    start mojito_linux_setup
+
+# Register installed QEMU user-static interpreters with OC flags; interpreter paths
+# resolve inside the pivot_root Debian mount namespace (zero init access to rootfs).
+on property:mojito.linux.binfmt.x86_64=1
+    write /proc/sys/fs/binfmt_misc/register :qemu-x86_64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/usr/bin/qemu-x86_64-static:OC
+
+on property:mojito.linux.binfmt.i386=1
+    write /proc/sys/fs/binfmt_misc/register :qemu-i386:M::\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x03\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/usr/bin/qemu-i386-static:OC
+
+on property:mojito.linux.binfmt.arm=1
+    write /proc/sys/fs/binfmt_misc/register :qemu-arm:M::\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x28\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/usr/bin/qemu-arm-static:OC
+
+# Register Darling Mach-O interpreters with P flag ONLY (never F, O, or C):
+# - Resolves /opt/darling/libexec/darling/bin/darling-binfmt inside caller's pivot_root
+#   Debian mount namespace so init never touches /mnt/deb_root and /opt/darling symlink
+#   release swaps take effect atomically without re-registration.
+# - Universal Fat Mach-O mask (\xff\xff\xff\xff\xff\xff\xff\xe0) requires big-endian
+#   nfat_arch < 32, mathematically excluding Java .class files (major_version >= 45).
+on property:mojito.linux.binfmt.darling=1
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-Mach-O-64:M::\\xcf\\xfa\\xed\\xfe::/opt/darling/libexec/darling/bin/darling-binfmt:P
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-Mach-O-32:M::\\xce\\xfa\\xed\\xfe::/opt/darling/libexec/darling/bin/darling-binfmt:P
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-Mach-O-be32:M::\\xfe\\xed\\xfa\\xce::/opt/darling/libexec/darling/bin/darling-binfmt:P
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-Mach-O-be64:M::\\xfe\\xed\\xfa\\xcf::/opt/darling/libexec/darling/bin/darling-binfmt:P
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-fat-Mach-O:M::\\xca\\xfe\\xba\\xbe\\x00\\x00\\x00\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xe0:/opt/darling/libexec/darling/bin/darling-binfmt:P
+    write /proc/sys/fs/binfmt_misc/register :Darling-host-fat64-Mach-O:M::\\xca\\xfe\\xba\\xbf\\x00\\x00\\x00\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xe0:/opt/darling/libexec/darling/bin/darling-binfmt:P
+
+on property:mojito.linux.binfmt.darling=0
+    write /proc/sys/fs/binfmt_misc/Darling-host-Mach-O-64 -1
+    write /proc/sys/fs/binfmt_misc/Darling-host-Mach-O-32 -1
+    write /proc/sys/fs/binfmt_misc/Darling-host-Mach-O-be32 -1
+    write /proc/sys/fs/binfmt_misc/Darling-host-Mach-O-be64 -1
+    write /proc/sys/fs/binfmt_misc/Darling-host-fat-Mach-O -1
+    write /proc/sys/fs/binfmt_misc/Darling-host-fat64-Mach-O -1
+
+on shutdown
+    # Complete the guest journal before init tries to unmount /data. Stop
+    # new launch requests first, and unregister any F-flag binfmt_misc
+    # interpreters pinning files on /mnt/deb_root before retiring the loop mount.
+    stop mojito_sysctrl
+    stop mojito_linux_tfcard
+    write /proc/sys/fs/binfmt_misc/status -1
+    exec_start mojito_linux_shutdown
+
+service mojito_linux_shutdown /system_ext/bin/mojito-linux-setup --shutdown
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+# 1. One-shot chroot rootfs mount & artifact sync (runs once when CE storage is available)
+service mojito_linux_setup /system_ext/bin/mojito-linux-setup
+    class late_start
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+# Start after setup has mounted Debian, including a first offline install.
+# Only this service needs to traverse the owner's FUSE parent directory.
+service mojito_linux_tfcard /system_ext/bin/mojito-tfcard
+    class late_start
+    user root
+    group root media_rw everybody
+    capabilities SYS_ADMIN
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+# 2. On-demand Linux GUI lifecycle services (triggered by mojito_sysctrl via ctl.start)
+# oom_score_adjust 0 prevents Linux desktop/app children from inheriting init's -1000
+# (OOM_SCORE_ADJ_MIN), so memcg memory.max OOM can reap runaway Linux apps without starving Android.
+service mojito_linux_gui_start /system_ext/bin/start-mojito-gui.sh --start
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oom_score_adjust 0
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+service mojito_linux_gui_stop /system_ext/bin/start-mojito-gui.sh --stop
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+service mojito_linux_gui_restart /system_ext/bin/start-mojito-gui.sh --restart
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oom_score_adjust 0
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+service mojito_linux_plasma_restart /system_ext/bin/start-mojito-gui.sh --restart-plasma
+    user root
+    group root system graphics camera vpn usb media_rw inet net_raw net_admin net_bw_stats readproc uhid
+    oom_score_adjust 0
+    oneshot
+    disabled
+    seclabel u:r:mojito_linux_mgr:s0
+
+# 3. Android <-> Debian JSON-RPC system control helper (/mnt/linux_ipc/sysctrl*.sock)
+# Started on sys.boot_completed=1 so system_server, PackageManager (VmTerminalApp UID),
+# Wifi/BT/Audio services, and /mnt/linux_ipc tmpfs are all ready on first cold boot.
+service mojito_sysctrl /system/bin/app_process -Xusejit:false /system/bin com.lenovo.mojito.sysctrl.Main
+    user root
+    group root system inet audio bluetooth
+    setenv CLASSPATH /system_ext/framework/mojito_sysctrl_helper.jar
+    disabled
+    seclabel u:r:mojito_sysctrl:s0
+
+# 4. External Display Type-C DP Guard (pure sysfs + /dev/drm_dp_aux*, ZERO debugfs)
+service mojito_dp_guard /system_ext/bin/mojito-dp-guard
+    class late_start
+    user root
+    group root system graphics usb
+    seclabel u:r:mojito_extdisplay:s0
+
+# 5. External Display 4-Mode Controller & Helper Supervisor
+service mojito_extdisplay /system_ext/bin/mojito-extdisplay-daemon
+    class late_start
+    user root
+    group root system graphics input
+    setenv MOJITO_HOTKEY_MANAGED_BY_INIT 1
+    seclabel u:r:mojito_extdisplay:s0
+
+# 6. Global Win+P & Active-Display Media Key Monitor (Lenovo Pogo 17EF:62DA + USB/BT HID)
+service mojito_hotkey /system_ext/bin/mojito-hotkey
+    class late_start
+    user root
+    group root system input
+    seclabel u:r:mojito_extdisplay:s0

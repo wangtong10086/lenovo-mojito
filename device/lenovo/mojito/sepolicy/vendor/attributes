@@ -1,0 +1,18 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# HAL attributes for all 11 Lenovo vendor AIDL HALs verified live on TB522FU (mojito)
+#
+
+hal_attribute(lenovoai)
+hal_attribute(lenovobattery)
+hal_attribute(lenovodisplay)
+hal_attribute(lenovofactory)
+hal_attribute(lenovohyperschedule)
+hal_attribute(lenovokeyboard)
+hal_attribute(lenovoled)
+hal_attribute(lenovoperformance)
+hal_attribute(lenovotouchscreen)
+hal_attribute(lenovoufs)
+hal_attribute(lenovousb)

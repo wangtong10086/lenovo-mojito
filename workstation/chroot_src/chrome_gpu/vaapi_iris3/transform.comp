@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Every invocation reads and writes whole, aligned words. For a quarter
+// turn, rotate a 4x4 block of bytes, a 2x2 block of pairs, or one RGBA
+// pixel. The destination never has overlapping writers or partial words.
+layout(local_size_x = 8, local_size_y = 32) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { uint src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Output { uint dst[]; };
+layout(push_constant) uniform Layout {
+    uint inBase, inStride, outBase, outStride;  // words
+    uint nx, ny;                             // input blocks
+    uint bytes, flags;                       // sample size, or row width for P010 reduction
+} p;
+
+uint flip(uint word) {
+    if ((p.flags & 2u) == 0u || p.bytes == 4u) return word;
+    word = (word << 16) | (word >> 16);
+    if (p.bytes == 2u) return word;
+    return ((word & 0x00ff00ffu) << 8) | ((word & 0xff00ff00u) >> 8);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    // Map the same 256 lanes to 8x32 for column writes or 64x4 for rows.
+    // Match the dispatch dimensions in mojito_transform_record.
+    if ((p.flags & 1u) == 0u) {
+        x = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex % 64u;
+        y = gl_WorkGroupID.y * 4u + gl_LocalInvocationIndex / 64u;
+    }
+    if (x >= p.nx || y >= p.ny) return;
+    // Pack four P010 samples using the same high eight bits as NEON.
+    // UNORM blits would rescale the codes and round a quarter of them.
+    if (p.flags == 8u) {
+        uint left = p.bytes - x * 4u;
+        uint pos = p.inBase + y * p.inStride + x * 2u;
+        uint lo = src[pos], hi = left > 2u ? src[pos + 1u] : 0u;
+        uint value = ((lo >> 8) & 255u) | ((lo >> 16) & 0xff00u)
+                   | ((hi << 8) & 0xff0000u) | (hi & 0xff000000u);
+        // Zero the padding of the last word instead of exposing extra pixels.
+        if (left < 4u) value &= (1u << (left * 8u)) - 1u;
+        dst[p.outBase + y * p.outStride + x] = value;
+        return;
+    }
+    bool swapXY = (p.flags & 1u) != 0u;
+    bool fy = (p.flags & 4u) != 0u;
+    uint lines = swapXY ? (p.bytes == 1u ? 4u : p.bytes == 2u ? 2u : 1u) : 1u;
+    uint a = p.inBase + x + y * lines * p.inStride;
+    uint u = swapXY ? y : x, v = swapXY ? x : y;
+    if ((p.flags & 2u) != 0u) u = (swapXY ? p.ny : p.nx) - 1u - u;
+    if (fy) v = (swapXY ? p.nx : p.ny) - 1u - v;
+    uint b = p.outBase + u + (v * lines + (fy ? lines - 1u : 0u)) * p.outStride;
+    uint stepY = fy ? -p.outStride : p.outStride;
+    uint r0 = src[a];
+    if (lines == 1u) {
+        dst[b] = flip(r0);
+    } else if (lines == 2u) {
+        uint r1 = src[a + p.inStride];
+        dst[b] = flip((r0 & 0xffffu) | (r1 << 16));
+        dst[b + stepY] = flip((r0 >> 16) | (r1 & 0xffff0000u));
+    } else {
+        uint r1 = src[a + p.inStride];
+        uint r2 = src[a + p.inStride * 2u];
+        uint r3 = src[a + p.inStride * 3u];
+        for (uint i = 0u; i < 4u; ++i) {
+            uint bit = i * 8u;
+            uint word = ((r0 >> bit) & 255u) | (((r1 >> bit) & 255u) << 8)
+                      | (((r2 >> bit) & 255u) << 16) | ((r3 >> bit) << 24);
+            dst[b + i * stepY] = flip(word);
+        }
+    }
+}

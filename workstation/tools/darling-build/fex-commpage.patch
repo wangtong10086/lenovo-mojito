@@ -1,0 +1,103 @@
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 901a922872ca3e8ca0912f5ec91ce6da78797da9..9640b317d2cb5765d035602515ee481d57426de5 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3370,7 +3370,13 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+
+     Ref Result_Src = _AllocateGPR(false);
+     Ref Result_Dst = _AllocateGPR(false);
+-    _MemCpy(CTX->IsAtomicTSOEnabled(), Size, DstAddr, SrcAddr, Counter, LoadDir(1), Result_Dst, Result_Src);
++    // The read alias has inaccessible guards on both sides. Keep the
++    // guest's RSI even for a copy ending at the edge of the page.
++    auto LocalSrc = ReadAddress(SrcAddr, OpSizeToSize(Size));
++    _MemCpy(CTX->IsAtomicTSOEnabled(), Size, DstAddr, LocalSrc, Counter, LoadDir(1), Result_Dst, Result_Src);
++    if (CTX->ReadAlias.Guest) {
++      Result_Src = Add(OpSize::i64Bit, SrcAddr, Sub(OpSize::i64Bit, Result_Src, LocalSrc));
++    }
+
+     if (DstSegment) {
+       Result_Dst = Sub(OpSize::i64Bit, Result_Dst, DstSegment);
+@@ -3393,7 +3399,7 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+       // Store to memory where RDI points
+       _StoreMemGPRAutoTSO(Size, RDI, Src, Size);
+     } else {
+-      auto Src = _LoadMem(RegClass::GPR, Size, RSI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
++      auto Src = _LoadMem(RegClass::GPR, Size, ReadAddress(RSI, OpSizeToSize(Size)), Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+       _StoreMem(RegClass::GPR, Size, Src, RDI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+     }
+
+@@ -4575,7 +4581,7 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
+   const bool ShouldLoad = (IsOperandMem(Operand, true) && LoadData) || ForceLoad;
+   if (ShouldLoad) {
+     if (OpSize == OpSize::f80Bit) {
+-      Ref MemSrc = LoadEffectiveAddress(this, A, GetGPROpSize(), true);
++      Ref MemSrc = ReadAddress(LoadEffectiveAddress(this, A, GetGPROpSize(), true), 10);
+       if (CTX->HostFeatures.SupportsSVE()) {
+         Result = _LoadMemX87SVEOptPredicate(OpSize::i128Bit, OpSize::i16Bit, MemSrc);
+       } else {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 4477c7266c85e92cd7377b374b0fcbb7f8a44bfa..628af0c30933be119754a0de7443906803697ddc 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2603,7 +2603,21 @@ private:
+     return _StoreMemAutoTSO(RegClass::FPR, Size, Addr, Value, Align);
+   }
+
++  // Translate only a memory read's final effective address. LEA, register
++  // values, stores and addresses on either side of the page are unchanged.
++  // Unsigned subtraction rejects all addresses below the guest page.
++  Ref ReadAddress(Ref Address, uint64_t Bytes) {
++    const auto& Alias = CTX->ReadAlias;
++    if (!Alias.Guest) {
++      return Address;
++    }
++    const auto Offset = Sub(OpSize::i64Bit, Address, Constant(Alias.Guest));
++    const auto Local = Add(OpSize::i64Bit, Offset, Constant(Alias.Host));
++    return _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::ULE, Offset, Constant(4096 - Bytes), Local, Address);
++  }
++
+   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, Ref ssa0, OpSize Align = OpSize::i8Bit) {
++    ssa0 = ReadAddress(ssa0, OpSizeToSize(Size));
+     if (IsTSOEnabled(Class)) {
+       return _LoadMemTSO(Class, Size, ssa0, Invalid(), Align, MemOffsetType::SXTX, 1);
+     } else {
+@@ -2618,6 +2632,13 @@ private:
+   }
+
+   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
++    if (CTX->ReadAlias.Guest) {
++      const auto Address = LoadEffectiveAddress(this, A, GetGPROpSize(), true);
++      if (A.NonTSO) {
++        return _LoadMem(Class, Size, ReadAddress(Address, OpSizeToSize(Size)), Invalid(), Align, MemOffsetType::SXTX, 1);
++      }
++      return _LoadMemAutoTSO(Class, Size, Address, Align);
++    }
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+     const auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+
+@@ -2663,7 +2684,7 @@ private:
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+
+     // Use ldp if possible, otherwise fallback on two loads.
+-    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
++    if (!CTX->ReadAlias.Guest && !AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+       const auto B = SelectPairAddressMode(A, Size);
+       return LoadMemPair(Class, Size, B.Base, B.Offset);
+     }
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 8aa448e2e68de002ba7e57da6888fcd024c79e39..71fcbc269508f9fbdf7bf7057d638216738c1fe1 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -48,6 +48,12 @@ using ExitHandler = std::function<void(Core::InternalThreadState* Thread)>;
+
+ class Context {
+ public:
++  // Optional read-only ABI page outside the host VA range. Set before
++  // InitCore and leave unchanged during translation and execution.
++  struct {
++    uint64_t Guest {};
++    uint64_t Host {};
++  } ReadAlias;
+   virtual ~Context() = default;
+   /**
+    * @brief [[threadsafe]] Create a new FEXCore context object

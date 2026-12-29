@@ -1,0 +1,92 @@
+Bound long single-axis OpenCL image scans on KGSL.
+--- a/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
++++ b/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
+@@ -39,6 +39,39 @@
+
+ #include "rusticl_nir.h"
+
++// A work-item scanning a row inside another loop can issue many thousands
++// of texel accesses. Check the optimized kernel once, including cached NIR.
++static inline bool
++rusticl_nested_image_loop(nir_shader *shader)
++{
++   nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
++      unsigned loops = 0;
++      for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
++         loops += n->type == nir_cf_node_loop;
++      if (loops < 2)
++         continue;
++
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex)
++            return true;
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++         case nir_intrinsic_image_deref_load:
++         case nir_intrinsic_image_deref_store:
++         case nir_intrinsic_image_load:
++         case nir_intrinsic_image_store:
++         case nir_intrinsic_bindless_image_load:
++         case nir_intrinsic_bindless_image_store:
++            return true;
++         default:
++            break;
++         }
++      }
++   }
++   return false;
++}
++
+ // Linux sync_files link an exact GL fence to one or more CL events. Use
+ // epoll to allow events to complete out of order across GL contexts.
+ #include <sys/epoll.h>
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -492,6 +492,7 @@
+ }
+
+ pub struct NirKernelBuild {
++    nested_image_loop: bool,
+     nir_or_cso: KernelDevStateVariant,
+     constant_buffer: Option<PipeResourceOwned>,
+     shared_size: u64,
+@@ -510,6 +511,8 @@
+         let cb = Self::create_nir_constant_buffer(dev, &out.nir);
+         let shared_size = out.nir.shared_size() as u64;
+         let printf_info = out.nir.take_printf_info();
++        // SAFETY: the shader is live and cannot be modified during this scan.
++        let nested_image_loop = unsafe { rusticl_nested_image_loop(out.nir.get_nir()) };
+
+         let nir_or_cso = if dev.shareable_shaders() {
+             // SAFETY: The device supports shareable shaders, upholding the
+@@ -522,6 +525,7 @@
+         };
+
+         NirKernelBuild {
++            nested_image_loop,
+             nir_or_cso: nir_or_cso,
+             constant_buffer: cb,
+             shared_size: shared_size,
+@@ -1624,6 +1628,21 @@
+             let mut hw_max_grid = ctx.dev.max_grid_size();
+             let local_size: usize = block.iter().map(|&v| v as usize).product();
+             let mut remaining = (1 << 18).min((1 << 23) / local_size.max(1)).max(1);
++            // When just one dimension varies, a work-item may scan a full
++            // image row, with divergent lanes taking turns in an inner loop.
++            // A grid of only 64K such items can time out on KGSL. Use smaller
++            // batches for these scans, not for pixel-wise video filters.
++            if nir_kernel_builds[NirKernelVariant::Default].nested_image_loop
++                && api_grid.iter().filter(|&&n| n > 1).count() <= 1
++            {
++                let image_bytes = image_arcs
++                    .values()
++                    .fold(0usize, |sum, img| sum.saturating_add(img.size));
++                let items = api_grid.iter().copied().max().unwrap();
++                if image_bytes >= (128 << 20) && items <= image_bytes / 512 {
++                    remaining = remaining.min((1024 / local_size.max(1)).max(1));
++                }
++            }
+             let mut split = false;
+             for i in 0..3 {
+                 hw_max_grid[i] = hw_max_grid[i].min(remaining).max(1);

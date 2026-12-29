@@ -1,0 +1,230 @@
+diff --git a/Sources/OpenSwiftUICore/Graphic/Color/NamedColor.swift b/Sources/OpenSwiftUICore/Graphic/Color/NamedColor.swift
+index caa3da4..8d081d5 100644
+--- a/Sources/OpenSwiftUICore/Graphic/Color/NamedColor.swift
++++ b/Sources/OpenSwiftUICore/Graphic/Color/NamedColor.swift
+@@ -264,6 +264,15 @@ extension SystemColorType {
+     ]
+ }
+ 
++#elseif canImport(Darwin)
++public import Foundation
++
++extension Color {
++    public init(_ name: String, bundle: Bundle? = nil) {
++        self = .clear
++    }
++}
++
+ #endif
+ 
+ #if canImport(Darwin) && canImport(DeveloperToolsSupport)
+diff --git a/Sources/OpenSwiftUICore/Graphic/Shader/Shader.swift b/Sources/OpenSwiftUICore/Graphic/Shader/Shader.swift
+index 6c324de..7cab8fd 100644
+--- a/Sources/OpenSwiftUICore/Graphic/Shader/Shader.swift
++++ b/Sources/OpenSwiftUICore/Graphic/Shader/Shader.swift
+@@ -5,12 +5,169 @@
+ //  Audited for 6.5.4
+ //  Status: Empty
+ 
++public import Foundation
++#if canImport(Darwin)
++public import CoreGraphics
++#endif
+ package import OpenCoreGraphicsShims
+ // package import OpenRenderBoxShims
+ 
+-// MARK: - Shader [TODO]
++// MARK: - ShaderLibrary
+ 
+-public struct Shader {
++@available(OpenSwiftUI_v5_0, *)
++@dynamicMemberLookup
++public struct ShaderLibrary: Equatable, Hashable, Sendable {
++    private enum Source: Equatable, Hashable, Sendable {
++        case `default`
++        case url(URL)
++        case data(Data)
++        case bundlePath(String)
++    }
++
++    private var source: Source
++
++    private init(source: Source) {
++        self.source = source
++    }
++
++    public static var `default`: ShaderLibrary {
++        ShaderLibrary(source: .default)
++    }
++
++    public init(url: URL) {
++        self.source = .url(url)
++    }
++
++    public static func bundle(_ bundle: Bundle) -> ShaderLibrary {
++        ShaderLibrary(source: .bundlePath(bundle.bundlePath))
++    }
++
++    public static func data(_ data: Data) -> ShaderLibrary {
++        ShaderLibrary(source: .data(data))
++    }
++
++    public subscript(dynamicMember name: String) -> ShaderFunction {
++        ShaderFunction(library: self, name: name)
++    }
++}
++
++// MARK: - ShaderFunction
++
++@available(OpenSwiftUI_v5_0, *)
++@dynamicCallable
++public struct ShaderFunction: Equatable, Hashable, Sendable {
++    public var library: ShaderLibrary
++
++    public var name: String
++
++    public init(library: ShaderLibrary, name: String) {
++        self.library = library
++        self.name = name
++    }
++
++    public func dynamicallyCall(withArguments args: [Shader.Argument]) -> Shader {
++        Shader(function: self, arguments: args)
++    }
++}
++
++// MARK: - Shader
++
++@available(OpenSwiftUI_v5_0, *)
++public struct Shader: Equatable, Sendable {
++    public var function: ShaderFunction
++
++    public var arguments: [Shader.Argument]
++
++    public init(function: ShaderFunction, arguments: [Shader.Argument]) {
++        self.function = function
++        self.arguments = arguments
++    }
++
++    // MARK: - Shader.Argument
++
++    public struct Argument: Equatable, Sendable {
++        private enum Storage: Equatable, Sendable {
++            case float(Float)
++            case float2(Float, Float)
++            case float3(Float, Float, Float)
++            case float4(Float, Float, Float, Float)
++            case floatArray([Float])
++            case color(Color)
++            case colorArray([Color])
++            case data(Data)
++            case boundingRect
++        }
++
++        private var storage: Storage
++
++        private init(_ storage: Storage) {
++            self.storage = storage
++        }
++
++        public static func _float(_ x: Float) -> Shader.Argument {
++            Shader.Argument(.float(x))
++        }
++
++        public static func float(_ x: Float) -> Shader.Argument {
++            _float(x)
++        }
++
++        public static func float(_ x: Double) -> Shader.Argument {
++            _float(Float(x))
++        }
++
++        public static func float(_ x: CGFloat) -> Shader.Argument {
++            _float(Float(x))
++        }
++
++        public static func float2(_ x: Float, _ y: Float) -> Shader.Argument {
++            Shader.Argument(.float2(x, y))
++        }
++
++        public static func float2(_ x: Double, _ y: Double) -> Shader.Argument {
++            Shader.Argument(.float2(Float(x), Float(y)))
++        }
++
++        public static func float2(_ x: CGFloat, _ y: CGFloat) -> Shader.Argument {
++            Shader.Argument(.float2(Float(x), Float(y)))
++        }
++
++        public static func float2(_ point: CGPoint) -> Shader.Argument {
++            Shader.Argument(.float2(Float(point.x), Float(point.y)))
++        }
++
++        public static func float2(_ size: CGSize) -> Shader.Argument {
++            Shader.Argument(.float2(Float(size.width), Float(size.height)))
++        }
++
++        public static func float3(_ x: Float, _ y: Float, _ z: Float) -> Shader.Argument {
++            Shader.Argument(.float3(x, y, z))
++        }
++
++        public static func float4(_ x: Float, _ y: Float, _ z: Float, _ w: Float) -> Shader.Argument {
++            Shader.Argument(.float4(x, y, z, w))
++        }
++
++        public static func floatArray(_ array: [Float]) -> Shader.Argument {
++            Shader.Argument(.floatArray(array))
++        }
++
++        public static func color(_ color: Color) -> Shader.Argument {
++            Shader.Argument(.color(color))
++        }
++
++        public static func colorArray(_ array: [Color]) -> Shader.Argument {
++            Shader.Argument(.colorArray(array))
++        }
++
++        public static func data(_ data: Data) -> Shader.Argument {
++            Shader.Argument(.data(data))
++        }
++
++        public static var boundingRect: Shader.Argument {
++            Shader.Argument(.boundingRect)
++        }
++    }
+ 
+     // MARK: - Shader.Options
+ 
+@@ -51,5 +208,33 @@ public struct Shader {
+     }
+ }
+ 
++// MARK: - View + Shader Effects
++
++@available(OpenSwiftUI_v5_0, *)
++extension View {
++    nonisolated public func layerEffect(
++        _ shader: Shader,
++        maxSampleOffset: CGSize,
++        isEnabled: Bool = true
++    ) -> some View {
++        self
++    }
++
++    nonisolated public func colorEffect(
++        _ shader: Shader,
++        isEnabled: Bool = true
++    ) -> some View {
++        self
++    }
++
++    nonisolated public func distortionEffect(
++        _ shader: Shader,
++        maxSampleOffset: CGSize,
++        isEnabled: Bool = true
++    ) -> some View {
++        self
++    }
++}
++
+ // FIXME: RB
+ package class ORBShader {}

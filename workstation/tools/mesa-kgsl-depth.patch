@@ -1,0 +1,24 @@
+Do not advertise D24 raw color descriptors as numerical storage images.
+On A830 a storage write to the RGBA8 alias also modifies stencil.
+
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -239,6 +239,18 @@
+          optimal |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+    }
+
++   /* fdl6_view_init exposes D24 storage descriptors as RGBA8 for raw
++    * copies. A shader would read one byte as depth and overwrite the
++    * stencil byte on store. Keep the native attachment, sampling and
++    * transfer paths, but do not offer storage for either D24 format.
++    */
++   if (vk_format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
++       vk_format == VK_FORMAT_D24_UNORM_S8_UINT) {
++      optimal &= ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
++                   VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
++                   VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT);
++   }
++
+    /* All our depth formats support shadow comparisons. */
+    if (vk_format_has_depth(vk_format) && (optimal & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
+       optimal |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;

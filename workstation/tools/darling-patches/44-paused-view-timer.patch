@@ -1,0 +1,14 @@
+diff --git a/src/MetalKit/MTKView.m b/src/MetalKit/MTKView.m
+index 549c05c..d16d226 100644
+--- a/src/MetalKit/MTKView.m
++++ b/src/MetalKit/MTKView.m
+@@ -414,6 +414,9 @@
+ {
+ 	[_frameTimer invalidate];
+ 	[_frameTimer release];
++	// A paused view may be resumed or destroyed before a replacement
++	// exists. It no longer owns the invalidated timer.
++	_frameTimer = nil;
+ 
+ 	if (_paused) {
+ 		return;

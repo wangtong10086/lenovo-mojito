@@ -1,0 +1,23 @@
+Use a single writer for IR3 broadcasts with a divergent source and index. (Mesa MIT)
+
+--- a/src/compiler/nir/nir_opt_uniform_subgroup.c
++++ b/src/compiler/nir/nir_opt_uniform_subgroup.c
+@@ -183,6 +183,18 @@
+
+    b->cursor = nir_before_instr(&intrin->instr);
+
++   /* IR3 lowers broadcasts to a conditional shared-register write.
++    * A divergent index can select multiple writers and hang the GPU.
++    * Keep uniform indices and values on their existing fast paths. */
++   if (intrin->intrinsic == nir_intrinsic_read_invocation &&
++       options->lower_read_invocation_to_cond &&
++       nir_src_is_divergent(&intrin->src[0]) &&
++       nir_src_is_divergent(&intrin->src[1])) {
++      nir_src_rewrite(&intrin->src[1],
++                      nir_read_first_invocation(b, intrin->src[1].ssa));
++      return true;
++   }
++
+    nir_def *replacement = NULL;
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_quad_swizzle_amd:

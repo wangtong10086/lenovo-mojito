@@ -1,0 +1,92 @@
+Share normalized 10- and 16-bit Wayland images on KGSL and seal copied transfers.
+
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -921,6 +921,12 @@
+    case DRM_FORMAT_ARGB8888: return 2;
+    case DRM_FORMAT_XBGR8888: return 4;
+    case DRM_FORMAT_ABGR8888: return 8;
++   case DRM_FORMAT_XRGB2101010: return 16;
++   case DRM_FORMAT_ARGB2101010: return 32;
++   case DRM_FORMAT_XBGR2101010: return 64;
++   case DRM_FORMAT_ABGR2101010: return 128;
++   case DRM_FORMAT_XBGR16161616: return 256;
++   case DRM_FORMAT_ABGR16161616: return 512;
+    default: return 0;
+    }
+ }
+@@ -3511,9 +3517,9 @@
+  * GPU completion before attach, and wl_buffer.release controls reuse.
+  */
+ static int
+-wsi_wl_alloc_shm_fd(uint64_t size)
++wsi_wl_alloc_transfer(uint64_t size, unsigned bytes_per_pixel)
+ {
+-   if (!size || size > 40u * 1024u * 1024u)
++   if (!size || size > bytes_per_pixel * 10u * 1024u * 1024u)
+       return -1;
+
+    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+@@ -3537,15 +3543,32 @@
+    return alloc.fd;
+ }
+
++static int
++wsi_wl_alloc_shm_fd(uint64_t size)
++{
++   return wsi_wl_alloc_transfer(size, 4);
++}
++
++static int
++wsi_wl_alloc_shm_wide_fd(uint64_t size)
++{
++   return wsi_wl_alloc_transfer(size, 8);
++}
++
+ static uint8_t *
+ wsi_wl_alloc_image_shm(struct wsi_image *imagew, unsigned size)
+ {
+    struct wsi_wl_image *image = (struct wsi_wl_image *)imagew;
+
+    /* Create a shareable buffer */
+-   int fd = os_create_anonymous_file(size, NULL);
++   int fd = os_create_anonymous_file(size, "mojito-wl");
+    if (fd < 0)
+       return NULL;
++   /* Permit bounded, read-only GPU access to the fixed-size wl_shm
++    * backing on compositors with pinned unpack buffers. A plain file
++    * or a compositor without the extension keeps using the copy path.
++    */
++   (void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+
+    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+@@ -3878,6 +3901,12 @@
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+       break;
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_R16G16B16A16_UNORM:
++      if (!debug_get_bool_option("MOJITO_WSI_WIDE", true))
++         return false;
++      break;
+    default:
+       return false;
+    }
+@@ -4089,6 +4118,15 @@
+             case VK_FORMAT_B8G8R8A8_SRGB:
+                cpu_image_params.alloc_shm_fd = wsi_wl_alloc_shm_fd;
+                break;
++            case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++            case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++               if (debug_get_bool_option("MOJITO_WSI_WIDE", true))
++                  cpu_image_params.alloc_shm_fd = wsi_wl_alloc_shm_fd;
++               break;
++            case VK_FORMAT_R16G16B16A16_UNORM:
++               if (debug_get_bool_option("MOJITO_WSI_WIDE", true))
++                  cpu_image_params.alloc_shm_fd = wsi_wl_alloc_shm_wide_fd;
++               break;
+             default:
+                break;
+             }

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow stock CamX HAL to publish AON algorithm status and read Lenovo camera props.
+set_prop(hal_camera_default, lenovo_camera_prop)

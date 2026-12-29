@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_shared {
+    name: "libmojito_btaudio",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["BluetoothAudioOwner.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+    // Headers only. Both the factory and the session ABI belong to the
+    // frozen vendor stack. Never pull a platform Bluetooth DSO into this HAL.
+    include_dirs: ["hardware/lenovo/aidl/bluetooth_audio"],
+    generated_headers: [
+        "android.hardware.bluetooth.audio-V4-ndk-source",
+        "android.hardware.audio.common-V3-ndk-source",
+        "android.media.audio.common.types-V3-ndk-source",
+        "android.hardware.common.fmq-V1-ndk-source",
+        "android.hardware.common-V2-ndk-source",
+    ],
+    shared_libs: [
+        "//vendor/lenovo/mojito:android.hardware.bluetooth.audio-impl-qti",
+        "//vendor/lenovo/mojito:android.hardware.bluetooth.audio-V4-ndk_stock",
+        "//vendor/lenovo/mojito:libbluetooth_audio_session_aidl_qti",
+        "libbinder_ndk",
+        "libfmq",
+        "liblog",
+    ],
+}

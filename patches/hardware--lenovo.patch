@@ -1,0 +1,238 @@
+diff --git a/aidl/bluetooth_audio/Android.bp b/aidl/bluetooth_audio/Android.bp
+index 4b5ffc696575ee5edf76d4826104e632c1401d65..8ae648e920311363af6ac67e86da6fba6ee60587 100644
+--- a/aidl/bluetooth_audio/Android.bp
++++ b/aidl/bluetooth_audio/Android.bp
+@@ -92,7 +92,7 @@ lenovo_bluetooth_audio_config {
+                 "LeAudioSoftwareAudioProvider.cpp",
+                 "service.cpp",
+             ],
+-            vintf_fragments: ["bluetooth_audio.xml"],
++            vintf_fragments: ["lenovo_bluetooth_audio.xml"],
+         },
+     },
+     export_include_dirs: ["."],
+diff --git a/aidl/bluetooth_audio/BluetoothAudioProvider.cpp b/aidl/bluetooth_audio/BluetoothAudioProvider.cpp
+index d68113d8c77af1c03a696e870f0d07a06ffcda03..3a29ff747987975a13a7e8e06f8ee246f0cf12c6 100644
+--- a/aidl/bluetooth_audio/BluetoothAudioProvider.cpp
++++ b/aidl/bluetooth_audio/BluetoothAudioProvider.cpp
+@@ -31,30 +31,21 @@ namespace audio {
+ 
+ struct BluetoothAudioProviderContext {
+   SessionType session_type;
++  std::weak_ptr<IBluetoothAudioPort> host;
+ };
+ 
+ static void binderUnlinkedCallbackAidl(void* cookie) {
+-  LOG(INFO) << __func__;
+-  BluetoothAudioProviderContext* ctx =
+-      static_cast<BluetoothAudioProviderContext*>(cookie);
+-  delete ctx;
++  delete static_cast<BluetoothAudioProviderContext*>(cookie);
+ }
+ 
+ static void binderDiedCallbackAidl(void* cookie) {
+-  LOG(INFO) << __func__;
+-  BluetoothAudioProviderContext* ctx =
+-      static_cast<BluetoothAudioProviderContext*>(cookie);
+-  CHECK_NE(ctx, nullptr);
+-
+-  BluetoothAudioSessionReport::OnSessionEnded(ctx->session_type);
++  auto* ctx = static_cast<BluetoothAudioProviderContext*>(cookie);
++  if (auto host = ctx->host.lock()) {
++    BluetoothAudioSessionReport::OnSessionEnded(ctx->session_type, host);
++  }
+ }
+ 
+-BluetoothAudioProvider::BluetoothAudioProvider() {
+-  death_recipient_ = ::ndk::ScopedAIBinder_DeathRecipient(
+-      AIBinder_DeathRecipient_new(binderDiedCallbackAidl));
+-  AIBinder_DeathRecipient_setOnUnlinked(death_recipient_.get(),
+-                                        binderUnlinkedCallbackAidl);
+-}
++BluetoothAudioProvider::BluetoothAudioProvider() = default;
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::startSession(
+     const std::shared_ptr<IBluetoothAudioPort>& host_if,
+@@ -68,40 +59,55 @@ ndk::ScopedAStatus BluetoothAudioProvider::startSession(
+     return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+   }
+ 
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
++  // One recipient per binding. Replacing or deleting it unlinks that binding,
++  // including its original cookie. Only onUnlinked owns the cookie's deletion.
++  ::ndk::ScopedAIBinder_DeathRecipient recipient;
++  auto binder = host_if->asBinder();
++  if (host_if->isRemote()) {
++    recipient.set(AIBinder_DeathRecipient_new(binderDiedCallbackAidl));
++    AIBinder_DeathRecipient_setOnUnlinked(recipient.get(),
++                                         binderUnlinkedCallbackAidl);
++    auto* cookie = new BluetoothAudioProviderContext{session_type_, host_if};
++    binder_status_t status =
++        AIBinder_linkToDeath(binder.get(), recipient.get(), cookie);
++    if (status != STATUS_OK) {
++      *_aidl_return = DataMQDesc();
++      return ndk::ScopedAStatus::fromStatus(status);
++    }
++  }
++
++  death_recipient_ = std::move(recipient);
+   latency_modes_ = latencyModes;
+   audio_config_ = std::make_unique<AudioConfiguration>(audio_config);
+   stack_iface_ = host_if;
+-  BluetoothAudioProviderContext* cookie =
+-      new BluetoothAudioProviderContext{session_type_};
+-
+-  AIBinder_linkToDeath(stack_iface_->asBinder().get(), death_recipient_.get(),
+-                       cookie);
+ 
+   LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_);
+-  return onSessionReady(_aidl_return);
++  auto status = onSessionReady(_aidl_return);
++  // A death callback can run between linkToDeath and OnSessionStarted.
++  if (!status.isOk() || (host_if->isRemote() && !AIBinder_isAlive(binder.get()))) {
++    *_aidl_return = DataMQDesc();
++    endSession();
++    if (status.isOk()) return ndk::ScopedAStatus::fromStatus(STATUS_DEAD_OBJECT);
++  }
++  return status;
+ }
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::endSession() {
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
+   LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_);
+-
+-  if (stack_iface_ != nullptr) {
+-    BluetoothAudioSessionReport::OnSessionEnded(session_type_);
+-
+-    AIBinder_unlinkToDeath(stack_iface_->asBinder().get(),
+-                           death_recipient_.get(), this);
+-  } else {
+-    LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_)
+-              << " has NO session";
++  death_recipient_.set(nullptr);
++  auto host = std::move(stack_iface_);
++  audio_config_.reset();
++  if (host) {
++    BluetoothAudioSessionReport::OnSessionEnded(session_type_, host);
+   }
+-
+-  stack_iface_ = nullptr;
+-  audio_config_ = nullptr;
+-
+   return ndk::ScopedAStatus::ok();
+ }
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::streamStarted(
+     BluetoothAudioStatus status) {
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
+   if (stack_iface_ != nullptr) {
+     LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_)
+               << ", status=" << toString(status);
+@@ -117,6 +123,7 @@ ndk::ScopedAStatus BluetoothAudioProvider::streamStarted(
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::streamSuspended(
+     BluetoothAudioStatus status) {
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
+   LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_)
+             << ", status=" << toString(status);
+ 
+@@ -132,6 +139,7 @@ ndk::ScopedAStatus BluetoothAudioProvider::streamSuspended(
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::updateAudioConfiguration(
+     const AudioConfiguration& audio_config) {
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
+   if (stack_iface_ == nullptr || audio_config_ == nullptr) {
+     LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_)
+               << " has NO session";
+@@ -154,6 +162,7 @@ ndk::ScopedAStatus BluetoothAudioProvider::updateAudioConfiguration(
+ 
+ ndk::ScopedAStatus BluetoothAudioProvider::setLowLatencyModeAllowed(
+     bool allowed) {
++  std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
+   if (stack_iface_ == nullptr) {
+     LOG(INFO) << __func__ << " - SessionType=" << toString(session_type_)
+               << " has NO session";
+diff --git a/aidl/bluetooth_audio/BluetoothAudioProvider.h b/aidl/bluetooth_audio/BluetoothAudioProvider.h
+index 866eaebad67c502fd4bd5ca8f8a5229125c5155f..65a545ac02690b6f603b781cfee9504b49b225e2 100644
+--- a/aidl/bluetooth_audio/BluetoothAudioProvider.h
++++ b/aidl/bluetooth_audio/BluetoothAudioProvider.h
+@@ -19,6 +19,7 @@
+ #include <aidl/android/hardware/bluetooth/audio/LatencyMode.h>
+ #include <aidl/android/hardware/bluetooth/audio/SessionType.h>
+ #include <fmq/AidlMessageQueue.h>
++#include <mutex>
+ 
+ using ::aidl::android::hardware::common::fmq::MQDescriptor;
+ using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
+@@ -141,6 +142,7 @@ class BluetoothAudioProvider : public BnBluetoothAudioProvider {
+  protected:
+   virtual ndk::ScopedAStatus onSessionReady(DataMQDesc* _aidl_return) = 0;
+ 
++  std::recursive_mutex lifecycle_mutex_;
+   ::ndk::ScopedAIBinder_DeathRecipient death_recipient_;
+ 
+   std::shared_ptr<IBluetoothAudioPort> stack_iface_;
+diff --git a/aidl/bluetooth_audio/bluetooth_audio.xml b/aidl/bluetooth_audio/bluetooth_audio.xml
+deleted file mode 100644
+index 767bf8fc9280ac829f9e6871d4c42ddd602e0ca8..0000000000000000000000000000000000000000
+--- a/aidl/bluetooth_audio/bluetooth_audio.xml
++++ /dev/null
+@@ -1,7 +0,0 @@
+-<manifest version="1.0" type="device">
+-    <hal format="aidl">
+-        <name>android.hardware.bluetooth.audio</name>
+-        <version>5</version>
+-        <fqname>IBluetoothAudioProviderFactory/default</fqname>
+-    </hal>
+-</manifest>
+diff --git a/aidl/bluetooth_audio/lenovo_bluetooth_audio.xml b/aidl/bluetooth_audio/lenovo_bluetooth_audio.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..767bf8fc9280ac829f9e6871d4c42ddd602e0ca8
+--- /dev/null
++++ b/aidl/bluetooth_audio/lenovo_bluetooth_audio.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.bluetooth.audio</name>
++        <version>5</version>
++        <fqname>IBluetoothAudioProviderFactory/default</fqname>
++    </hal>
++</manifest>
+diff --git a/aidl/bluetooth_audio/session/BluetoothAudioSession.h b/aidl/bluetooth_audio/session/BluetoothAudioSession.h
+index 76a18bd8fa586e7018481c4347c344abee1e24e2..a586ffce46ba61c83c2f32282adb19a598c02d36 100644
+--- a/aidl/bluetooth_audio/session/BluetoothAudioSession.h
++++ b/aidl/bluetooth_audio/session/BluetoothAudioSession.h
+@@ -138,6 +138,13 @@ class BluetoothAudioSession {
+    ***/
+   void OnSessionEnded();
+ 
++  // A callback can arrive after unlink. Check ownership under the same lock
++  // as OnSessionStarted, including when two providers share a session type.
++  void OnSessionEndedFor(const std::shared_ptr<IBluetoothAudioPort>& host) {
++    std::lock_guard<std::recursive_mutex> guard(mutex_);
++    if (host && stack_iface_ == host) OnSessionEnded();
++  }
++
+   /***
+    * The report function is used to report that the Bluetooth stack has notified
+    * the result of startStream or suspendStream, and will invoke
+diff --git a/aidl/bluetooth_audio/session/BluetoothAudioSessionReport.h b/aidl/bluetooth_audio/session/BluetoothAudioSessionReport.h
+index 03502595449a53220f82964cee254630c14e4ff4..b7f65a20cfecd744916ab420ac220c53ad39d129 100644
+--- a/aidl/bluetooth_audio/session/BluetoothAudioSessionReport.h
++++ b/aidl/bluetooth_audio/session/BluetoothAudioSessionReport.h
+@@ -47,11 +47,13 @@ class BluetoothAudioSessionReport {
+    * The API reports the Bluetooth stack has ended the session, and will
+    * inform registered bluetooth_audio outputs
+    ***/
+-  static void OnSessionEnded(const SessionType& session_type) {
++  static void OnSessionEnded(
++      const SessionType& session_type,
++      const std::shared_ptr<IBluetoothAudioPort>& host) {
+     std::shared_ptr<BluetoothAudioSession> session_ptr =
+         BluetoothAudioSessionInstance::GetSessionInstance(session_type);
+     if (session_ptr != nullptr) {
+-      session_ptr->OnSessionEnded();
++      session_ptr->OnSessionEndedFor(host);
+     }
+   }
+ 

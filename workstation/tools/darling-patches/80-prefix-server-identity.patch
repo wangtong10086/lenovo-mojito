@@ -1,0 +1,560 @@
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -682,6 +682,10 @@
+ 					close(descendantFds[i]);
+ 			free(descendantFds);
+ 		}
++		// Clean up this server's own marker. A new server may already
++		// have published a different PID by the time shutdown completes.
++		if (stopped)
++			launcherForgetServerPid(prefix, g_originalUid, g_originalGid, pidInit);
+ 		if (!snapshotComplete)
+ 			fprintf(stderr, "Incomplete Darling descendant list during shutdown\n");
+ 		return stopped && snapshotComplete ? 0 : 1;
+@@ -2264,17 +2268,14 @@
+ 
+ 		{
+ 			char fsModePath[4200];
+-			char pidPath[4200];
+ 			long pid;
+ 
+ 			snprintf(fsModePath, sizeof(fsModePath), "%s" FSMODE_FILE, prefix);
+ 			if (launcherStatusReadLine(fsModePath, recordedFsMode, sizeof(recordedFsMode)))
+ 				facts.recordedFsMode = recordedFsMode;
+ 
+-			// darlingserver writes its pid here when it starts (see waitForServerSocket()).
+-			snprintf(pidPath, sizeof(pidPath), "%s/.init.pid", prefix);
+-			pid = launcherStatusReadPid(pidPath);
+-			if (pid > 0 && kill((pid_t) pid, 0) == 0)
++			pid = launcherPrefixServerPid(prefix, getuid(), getgid(), false);
++			if (pid > 0)
+ 			{
+ 				facts.containerRunning = true;
+ 				facts.containerPid = pid;
+@@ -2467,25 +2468,13 @@
+ 
+ void putInitPid(pid_t pidInit)
+ {
+-	const char pidFile[] = "/.init.pid";
+-	char* pidPath;
+-	FILE *fp;
+-
+-	pidPath = (char*) alloca(strlen(prefix) + sizeof(pidFile));
+-	strcpy(pidPath, prefix);
+-	strcat(pidPath, pidFile);
+-
+ 	useInvokingIds();
+-	fp = fopen(pidPath, "w");
++	bool written = launcherWriteServerPid(prefix, pidInit);
++	int error = errno;
+ 	restoreRootIds();
+ 
+-	if (fp == NULL)
+-	{
+-		fprintf(stderr, "Cannot write out PID of the init process: %s\n", strerror(errno));
+-		return;
+-	}
+-	fprintf(fp, "%d", (int) pidInit);
+-	fclose(fp);
++	if (!written)
++		fprintf(stderr, "Cannot write out PID of the init process: %s\n", strerror(error));
+ }
+ 
+ char* defaultPrefixPath(void)
+@@ -3115,164 +3104,7 @@
+ 
+ static pid_t findInitProcess(void)
+ {
+-	const char pidFile[] = "/.init.pid";
+-	char* pidPath;
+-	pid_t pid;
+-	int pid_i;
+-	FILE *fp;
+-	char procBuf[100];
+-	char *exeBuf, *statusBuf;
+-	int uidMatch = 0, gidMatch = 0;
+-
+-	pidPath = (char*) alloca(strlen(prefix) + sizeof(pidFile));
+-	strcpy(pidPath, prefix);
+-	strcat(pidPath, pidFile);
+-
+-	fp = fopen(pidPath, "r");
+-	if (fp == NULL)
+-		return 0;
+-
+-	if (fscanf(fp, "%d", &pid_i) != 1)
+-	{
+-		fclose(fp);
+-		unlink(pidPath);
+-		return 0;
+-	}
+-	fclose(fp);
+-	pid = (pid_t) pid_i;
+-
+-	// Does the process exist?
+-	if (kill(pid, 0) == -1)
+-	{
+-		unlink(pidPath);
+-		return 0;
+-	}
+-
+-	// A server that has exited remains a zombie until its parent reaps it, and a
+-	// zombie passes the other checks here. Once the launcher that started it has
+-	// exited, that parent is init, which in a container started without one may
+-	// never reap it.
+-	snprintf(procBuf, sizeof(procBuf), "/proc/%d/stat", pid);
+-	fp = fopen(procBuf, "r");
+-	if (fp != NULL)
+-	{
+-		char record[1024];
+-		size_t length = fread(record, 1, sizeof(record) - 1, fp);
+-
+-		fclose(fp);
+-		record[length] = '\0';
+-		if (launcherStatHasExited(record))
+-		{
+-			unlink(pidPath);
+-			return 0;
+-		}
+-	}
+-
+-	// Is it actually an init process?
+-	snprintf(procBuf, sizeof(procBuf), "/proc/%d/comm", pid);
+-	fp = fopen(procBuf, "r");
+-	if (fp == NULL)
+-	{
+-		unlink(pidPath);
+-		return 0;
+-	}
+-
+-	if (fscanf(fp, "%ms", &exeBuf) != 1)
+-	{
+-		fclose(fp);
+-		unlink(pidPath);
+-		return 0;
+-	}
+-	fclose(fp);
+-
+-	if (strcmp(exeBuf, "darlingserver") != 0)
+-	{
+-		unlink(pidPath);
+-		return 0;
+-	}
+-	free(exeBuf);
+-
+-	// Does that darlingserver serve this prefix? A prefix copied while its
+-	// container was running carries the original's .init.pid, so the pid names a
+-	// live darlingserver of this user, but one started for another directory.
+-	// Joining it would run this prefix's commands in that container, while the
+-	// sockets here belong to nothing: take such a pid file for stale.
+-	snprintf(procBuf, sizeof(procBuf), "/proc/%d/cmdline", pid);
+-	fp = fopen(procBuf, "r");
+-	if (fp != NULL)
+-	{
+-		char cmdline[4096];
+-		size_t length = fread(cmdline, 1, sizeof(cmdline), fp);
+-
+-		fclose(fp);
+-
+-		if (!launcherServerCommandLineMatchesPrefix(cmdline, length, prefix))
+-		{
+-			// The same directory under another spelling is still this prefix's
+-			// container, as when a prefix is reached through a different path.
+-			// Any other directory means the pid file came from elsewhere.
+-			char serverPrefix[PATH_MAX];
+-			size_t prefixLength = 0;
+-			const char* argument = launcherServerCommandLinePrefix(cmdline, length, &prefixLength);
+-			struct stat serverStat, prefixStat;
+-			bool sameDirectory = false;
+-
+-			if (argument != NULL && prefixLength < sizeof(serverPrefix))
+-			{
+-				memcpy(serverPrefix, argument, prefixLength);
+-				serverPrefix[prefixLength] = '\0';
+-				sameDirectory = stat(serverPrefix, &serverStat) == 0
+-					&& stat(prefix, &prefixStat) == 0
+-					&& serverStat.st_dev == prefixStat.st_dev
+-					&& serverStat.st_ino == prefixStat.st_ino;
+-			}
+-
+-			if (!sameDirectory)
+-			{
+-				unlink(pidPath);
+-				return 0;
+-			}
+-		}
+-	}
+-
+-	// Is it owned by the current user?
+-	if (g_originalUid != 0)
+-	{
+-		snprintf(procBuf, sizeof(procBuf), "/proc/%d/status", pid);
+-		fp = fopen(procBuf, "r");
+-		if (fp == NULL)
+-		{
+-			unlink(pidPath);
+-			return 0;
+-		}
+-
+-		while (1)
+-		{
+-			statusBuf = NULL;
+-			size_t len;
+-			if (getline(&statusBuf, &len, fp) == -1)
+-				break;
+-			int rid, eid, sid, fid;
+-			if (sscanf(statusBuf, "Uid: %d %d %d %d", &rid, &eid, &sid, &fid) == 4)
+-			{
+-				uidMatch = (rid == g_originalUid && eid == g_originalUid && (sid == g_originalUid || sid == 0));
+-			}
+-			if (sscanf(statusBuf, "Gid: %d %d %d %d", &rid, &eid, &sid, &fid) == 4)
+-			{
+-				gidMatch = (rid == g_originalGid && eid == g_originalGid && (sid == g_originalGid || sid == 0));
+-			}
+-			free(statusBuf);
+-		}
+-		fclose(fp);
+-
+-		if (!uidMatch || !gidMatch)
+-		{
+-			unlink(pidPath);
+-			return 0;
+-		}
+-	}
+-
+-	return pid;
++	return launcherPrefixServerPid(prefix, g_originalUid, g_originalGid, true);
+ }
+ 
+ pid_t getInitProcess()
+diff --git a/src/startup/launcher-server.c b/src/startup/launcher-server.c
+--- a/src/startup/launcher-server.c
++++ b/src/startup/launcher-server.c
+@@ -766,6 +766,165 @@
+ 	pid_t parent;
+ 
+ 	return parseStat(stat, &state, &parent) && (state == 'Z' || state == 'X');
++}
++
++// The pid file can survive a crash, a reboot or a copy of the prefix.
++// Never send a signal (even signal 0) to a process named by that file.
++// Pin one procfs directory so a recycled PID cannot mix two identities.
++static bool prefixServerMatches(int proc, int directory, const char* prefix, uid_t uid, gid_t gid)
++{
++	char *data = NULL;
++	size_t length;
++	bool match = false;
++
++	if (!readProcFile(proc, "comm", 64, &data, &length))
++		return false;
++	bool server = length == sizeof("darlingserver\n") - 1 && !memcmp(data, "darlingserver\n", length);
++	free(data);
++	if (!server || !readProcFile(proc, "stat", 1024, &data, &length))
++		return false;
++	char state;
++	pid_t parent;
++	bool live = parseStat(data, &state, &parent) && state != 'Z' && state != 'X';
++	free(data);
++	if (!live || !readProcFile(proc, "cmdline", PATH_MAX + 32, &data, &length))
++		return false;
++	match = launcherServerCommandLineMatchesPrefix(data, length, prefix);
++	if (!match)
++	{
++		// Accept the same directory reached through a different spelling.
++		size_t size;
++		const char* argument = launcherServerCommandLinePrefix(data, length, &size);
++		struct stat current, other;
++		char spelling[PATH_MAX];
++		if (argument && size > 0 && size < sizeof(spelling))
++		{
++			memcpy(spelling, argument, size);
++			spelling[size] = '\0';
++			match = fstat(directory, &current) == 0 && stat(spelling, &other) == 0 && sameFile(&current, &other);
++		}
++	}
++	free(data);
++	if (!match || uid == 0)
++		return match;
++
++	if (!readProcFile(proc, "status", 4096, &data, &length))
++		return false;
++	unsigned real, effective, saved;
++	bool owner = false, group = false;
++	for (char *line = data; line && *line; )
++	{
++		char *next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		if (sscanf(line, "Uid: %u %u %u", &real, &effective, &saved) == 3)
++			owner = real == uid && effective == uid && (saved == uid || saved == 0);
++		if (sscanf(line, "Gid: %u %u %u", &real, &effective, &saved) == 3)
++			group = real == gid && effective == gid && (saved == gid || saved == 0);
++		line = next;
++	}
++	free(data);
++	return owner && group;
++}
++
++static pid_t lookupServerPid(const char* prefix, uid_t uid, gid_t gid, bool clearStale, pid_t expected)
++{
++	const char* marker = ".init.pid";
++	struct stat original, current;
++	pid_t result = 0, pid;
++	char text[64], path[64];
++	bool cleanup = clearStale && !expected;
++	int directory = open(prefix, O_PATH | O_DIRECTORY | O_CLOEXEC);
++	if (directory < 0)
++		return 0;
++	int fd = openat(directory, marker, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		goto done;
++	if (fstat(fd, &original) == -1 || !S_ISREG(original.st_mode))
++		goto done;
++	ssize_t length;
++	do
++		length = read(fd, text, sizeof(text) - 1);
++	while (length < 0 && errno == EINTR);
++	if (length < 0)
++		goto done;
++	if (length > 0 && length == original.st_size && !memchr(text, '\0', length))
++	{
++		if (text[length-1] == '\n')
++			--length;
++		text[length] = '\0';
++		if (length && strspn(text, "0123456789") == (size_t)length && parsePid(text, &pid))
++		{
++			if (expected && pid != expected)
++				goto done;
++			cleanup = clearStale;
++			snprintf(path, sizeof(path), "/proc/%d", (int)pid);
++			int proc = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
++			if (proc >= 0)
++			{
++				if (prefixServerMatches(proc, directory, prefix, uid, gid))
++					result = pid;
++				close(proc);
++			}
++		}
++	}
++	// Status is read-only. Avoid removing a replacement published during lookup.
++	if (!result && cleanup && !fstatat(directory, marker, &current, AT_SYMLINK_NOFOLLOW)
++		&& sameFile(&current, &original) && current.st_size == original.st_size
++		&& current.st_ctim.tv_sec == original.st_ctim.tv_sec && current.st_ctim.tv_nsec == original.st_ctim.tv_nsec)
++		unlinkat(directory, marker, 0);
++done:
++	if (fd >= 0)
++		close(fd);
++	close(directory);
++	return result;
++}
++
++pid_t launcherPrefixServerPid(const char* prefix, uid_t uid, gid_t gid, bool clearStale)
++{
++	return lookupServerPid(prefix, uid, gid, clearStale, 0);
++}
++
++void launcherForgetServerPid(const char* prefix, uid_t uid, gid_t gid, pid_t expected)
++{
++	if (expected > 1)
++		lookupServerPid(prefix, uid, gid, true, expected);
++}
++
++// Publish the complete marker in one rename. Never open a file, FIFO or
++// symbolic link supplied at .init.pid for writing. Called as the invoker.
++bool launcherWriteServerPid(const char* prefix, pid_t pid)
++{
++	char temp[PATH_MAX], path[PATH_MAX], text[32];
++	if (pid <= 1)
++	{
++		errno = EINVAL;
++		return false;
++	}
++	if (snprintf(temp, sizeof(temp), "%s/.init.pid.XXXXXX", prefix) >= (int)sizeof(temp)
++		|| snprintf(path, sizeof(path), "%s/.init.pid", prefix) >= (int)sizeof(path))
++	{
++		errno = ENAMETOOLONG;
++		return false;
++	}
++	int fd = mkostemp(temp, O_CLOEXEC);
++	if (fd < 0)
++		return false;
++	int size = snprintf(text, sizeof(text), "%d", (int)pid);
++	ssize_t n;
++	do
++		n = write(fd, text, size);
++	while (n < 0 && errno == EINTR);
++	int error = n < 0 ? errno : (n != size ? EIO : 0);
++	if (close(fd) != 0 && !error)
++		error = errno;
++	if (!error && rename(temp, path) == 0)
++		return true;
++	if (!error)
++		error = errno;
++	unlink(temp);
++	errno = error;
++	return false;
+ }
+ 
+ bool launcherWaitForDescendants(const int* processFds, size_t count, unsigned timeoutMs)
+diff --git a/src/startup/launcher-server.h b/src/startup/launcher-server.h
+--- a/src/startup/launcher-server.h
++++ b/src/startup/launcher-server.h
+@@ -126,6 +126,12 @@
+ // its parent reaps it, or dead. False if the contents cannot be parsed.
+ bool launcherStatHasExited(const char* stat);
+ 
++// Validate the live server for this prefix with the invoking credentials.
++// A stale marker is only removed for the launcher, never by status queries.
++pid_t launcherPrefixServerPid(const char* prefix, uid_t uid, gid_t gid, bool clearStale);
++bool launcherWriteServerPid(const char* prefix, pid_t pid);
++void launcherForgetServerPid(const char* prefix, uid_t uid, gid_t gid, pid_t expected);
++
+ // Collects the pids of the processes below root in the process tree (children, their children and so
+ // on, not root itself) of procPath, as /proc is, into out, which holds up to max entries. Returns the
+ // number found, or -1 if the process list cannot be read. Used by the unprivileged non-root mode, where
+diff --git a/tests/launcher/stale-init-pid.py b/tests/launcher/stale-init-pid.py
+--- a/tests/launcher/stale-init-pid.py
++++ b/tests/launcher/stale-init-pid.py
+@@ -5,7 +5,8 @@
+ reaped (a zombie), and one that serves another directory (what a prefix copied while its container
+ ran carries) are not. The function is compiled from darling.c against a temporary prefix; the
+ servers are fake darlingservers, so their command line and comm name are the ones the launcher
+-examines."""
++examines. Reused PIDs, read-only status, invalid input, publication and shutdown are checked
++without probing other processes."""
+ import argparse
+ import pathlib
+ import subprocess
+@@ -21,6 +22,7 @@
+ 
+ header = r"""
+ #include <alloca.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <signal.h>
+ #include <stdbool.h>
+@@ -33,6 +35,20 @@
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #include "launcher-server.h"
++/* Count probes in both the extracted function and launcher-server.c. */
++static unsigned probes;
++int __real_kill(pid_t, int);
++int __wrap_kill(pid_t pid, int sig) {
++    if (!sig) {
++        ++probes;
++        if (pid == getpid()) {
++            errno = EPERM;
++            return -1;
++        }
++        return 0;
++    }
++    return __real_kill(pid, sig);
++}
+ static char prefix[4096];
+ static uid_t g_originalUid = 0, g_originalGid = 0;
+ """
+@@ -104,6 +120,26 @@
+     snprintf(linkedPrefix, sizeof(linkedPrefix), "%s", argv[4]);
+     snprintf(pidPath, sizeof(pidPath), "%s/.init.pid", prefix);
+ 
++    /* A stale PID can belong to an unrelated live process. Use only the
++       harness itself and let the linker intercept any signal-zero probes. */
++    writePid(getpid());
++    bool clean = findInitProcess() == 0 && access(pidPath, F_OK) != 0;
++    printf("%s unrelated process: signal-zero probes=%u\n", clean && !probes ? "PASS" : "FAIL", probes);
++    failed += !clean || probes;
++
++    bool valid = true;
++    static const char *bad[] = { "", "-1", "0", "1", "2\n3", "2x", " +2", "99999999999999999999" };
++    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
++        FILE *f = fopen(pidPath, "w");
++        fputs(bad[i], f);
++        fclose(f);
++        valid &= !launcherPrefixServerPid(prefix, getuid(), getgid(), false) && access(pidPath, F_OK) == 0;
++        valid &= !findInitProcess() && access(pidPath, F_OK) != 0;
++    }
++    valid &= !launcherWriteServerPid(prefix, 1) && access(pidPath, F_OK) != 0;
++    printf("%s invalid markers and read-only status\n", valid ? "PASS" : "FAIL");
++    failed += !valid;
++
+     pid_t server = spawnServer(prefix);
+     if (server < 0) {
+         printf("FAIL cannot start the fake server\n");
+@@ -115,6 +151,40 @@
+     printf("%s running server: found=%d pidfile=%d\n", found == server && kept ? "PASS" : "FAIL", (int)found, kept);
+     failed += !(found == server && kept);
+ 
++    bool strict = launcherPrefixServerPid(prefix, getuid(), getgid(), false) == server;
++    strict &= !launcherPrefixServerPid(prefix, getuid() + 1, getgid(), false);
++    strict &= access(pidPath, F_OK) == 0;
++    FILE *badFile = fopen(pidPath, "wb");
++    fprintf(badFile, "%d%cx", server, 0);
++    fclose(badFile);
++    strict &= !findInitProcess() && access(pidPath, F_OK) != 0;
++    badFile = fopen(pidPath, "wb");
++    fprintf(badFile, "%d%0600d", server, 0);
++    fclose(badFile);
++    strict &= !findInitProcess() && access(pidPath, F_OK) != 0;
++    printf("%s owner, embedded NUL and oversized file\n", strict ? "PASS" : "FAIL");
++    failed += !strict;
++
++    /* A link at the marker is neither read nor followed for writes. */
++    char target[4500];
++    snprintf(target, sizeof(target), "%s/reference", otherPrefix);
++    FILE *f = fopen(target, "w");
++    fprintf(f, "%d\n", server);
++    fclose(f);
++    struct stat original, current;
++    bool safe = stat(target, &original) == 0 && symlink(target, pidPath) == 0;
++    safe &= !findInitProcess() && lstat(pidPath, &current) == 0 && S_ISLNK(current.st_mode);
++    safe &= launcherWriteServerPid(prefix, server) && findInitProcess() == server;
++    safe &= lstat(pidPath, &current) == 0 && S_ISREG(current.st_mode) && !(current.st_mode & 077);
++    safe &= stat(target, &current) == 0 && current.st_size == original.st_size;
++    safe &= unlink(pidPath) == 0 && mkfifo(pidPath, 0600) == 0;
++    safe &= !findInitProcess() && lstat(pidPath, &current) == 0 && S_ISFIFO(current.st_mode);
++    safe &= launcherWriteServerPid(prefix, server) && findInitProcess() == server;
++    launcherForgetServerPid(prefix, getuid(), getgid(), server);
++    safe &= findInitProcess() == server;
++    printf("%s publishing over symlink and FIFO, running server retained\n", safe ? "PASS" : "FAIL");
++    failed += !safe;
++
+     if (kill(server, SIGKILL) != 0 || waitid(P_PID, server, &info, WEXITED | WNOWAIT) != 0) {
+         printf("FAIL cannot make the server a zombie\n");
+         return 1;
+@@ -137,7 +207,7 @@
+     kept = access(pidPath, F_OK) == 0;
+     printf("%s server of another prefix: found=%d pidfile=%d\n", found == 0 && !kept ? "PASS" : "FAIL", (int)found, kept);
+     failed += !(found == 0 && !kept);
+-    if (kill(other, 0) != 0) {
++    if (__real_kill(other, 0) != 0) {
+         printf("FAIL the other prefix's server was not left running\n");
+         failed++;
+     }
+@@ -157,6 +227,17 @@
+     failed += !(found == linked && kept);
+     kill(linked, SIGKILL);
+     waitpid(linked, NULL, 0);
++
++    /* PID of the reaped server is stale. A different shutdown must
++       not clear this marker, even if it is also stale. */
++    launcherForgetServerPid(prefix, getuid(), getgid(), getpid());
++    bool removed = access(pidPath, F_OK) == 0;
++    launcherForgetServerPid(prefix, getuid(), getgid(), linked);
++    removed &= access(pidPath, F_OK) != 0;
++    printf("%s shutdown cleanup and replacement protection\n", removed ? "PASS" : "FAIL");
++    failed += !removed;
++    printf("%s total signal-zero probes=%u\n", !probes ? "PASS" : "FAIL", probes);
++    failed += probes != 0;
+ 
+     return failed ? 1 : 0;
+ }
+@@ -177,5 +258,5 @@
+     generated.write_text(header + function + tail)
+     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-D_GNU_SOURCE", str(fake), "-o", str(server)], check=True)
+     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-D_GNU_SOURCE", "-I", str(args.startup), str(generated),
+-                    str(args.startup / "launcher-server.c"), "-o", str(binary)], check=True)
+-    raise SystemExit(subprocess.run([str(binary), str(prefix), str(server), str(other), str(linked)]).returncode)
++                    str(args.startup / "launcher-server.c"), "-Wl,--wrap=kill", "-o", str(binary)], check=True)
++    raise SystemExit(subprocess.run([str(binary), str(prefix), str(server), str(other), str(linked)], timeout=10).returncode)

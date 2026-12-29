@@ -1,0 +1,57 @@
+diff --git a/private-include/indium/attachment-stats.private.hpp b/private-include/indium/attachment-stats.private.hpp
+index 2fa7f15..8e5f56d 100644
+--- a/private-include/indium/attachment-stats.private.hpp
++++ b/private-include/indium/attachment-stats.private.hpp
+@@ -10,6 +10,7 @@ namespace Indium {
+ 	// Aggregate counts only. No per-frame log traffic or pointer values.
+ 	struct AttachmentStats {
+ 		std::atomic<unsigned long long> hits {}, misses {}, drops {}, peak {}, queued {}, waited {}, fallback {};
++		std::atomic<unsigned long long> ready {}, recovered {};
+ 
+ 		static AttachmentStats* get() {
+ 			static auto* stats = []() -> AttachmentStats* {
+@@ -18,9 +19,10 @@ namespace Indium {
+ 				auto* stats = new AttachmentStats;
+ 				std::atexit([] {
+ 					auto* s = get();
+-					std::fprintf(stderr, "INDIUM_ATTACHMENTS hit=%llu miss=%llu drop=%llu peak_bytes=%llu queued=%llu wait_calls=%llu fallback=%llu\n",
++					std::fprintf(stderr, "INDIUM_ATTACHMENTS hit=%llu miss=%llu drop=%llu peak_bytes=%llu queued=%llu wait_calls=%llu fallback=%llu ready=%llu recovered=%llu\n",
+ 						s->hits.load(), s->misses.load(), s->drops.load(), s->peak.load(),
+-						s->queued.load(), s->waited.load(), s->fallback.load());
++						s->queued.load(), s->waited.load(), s->fallback.load(),
++						s->ready.load(), s->recovered.load());
+ 				});
+ 				return stats;
+ 			}();
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 155a2b4..1b8b092 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -914,6 +914,16 @@ uint64_t Indium::PrivateDevice::submitAttachmentLayout(VkCommandBuffer command)
+ 
+ void Indium::PrivateDevice::waitAttachmentLayout(uint64_t ticket) {
+ 	if (_layoutsRetired.load(std::memory_order_acquire) >= ticket) return;
++	// The ring is reclaimed at the next allocation. An attachment often
++	// outlives its transition without another allocation to advance it.
++	// Observing completion here must not advance the command-pool cursor.
++	uint64_t complete = 0;
++	auto status = DynamicVK::vkGetSemaphoreCounterValue(_device, _layoutTimeline, &complete);
++	if (status == VK_ERROR_DEVICE_LOST) return;
++	if (status == VK_SUCCESS && complete >= ticket) {
++		if (auto* stats = AttachmentStats::get()) ++stats->ready;
++		return;
++	}
+ 	if (auto* stats = AttachmentStats::get()) ++stats->waited;
+ 	VkSemaphoreWaitInfo info {};
+ 	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+@@ -923,6 +933,10 @@ void Indium::PrivateDevice::waitAttachmentLayout(uint64_t ticket) {
+ 	auto result = DynamicVK::vkWaitSemaphores(_device, &info, UINT64_MAX);
+ 	// Never destroy an image still referenced by an in-flight transition.
+ 	if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++		// The driver may be unable to allocate its wait state under
++		// pressure. Drop only spare allocations before draining the queue.
++		_memoryPool.trimAttachments(_device, true);
++		if (auto* stats = AttachmentStats::get()) ++stats->recovered;
+ 		std::lock_guard lock(_graphicsQueueMutex);
+ 		result = DynamicVK::vkQueueWaitIdle(_graphicsQueue);
+ 		if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();

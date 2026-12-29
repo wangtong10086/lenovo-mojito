@@ -1,0 +1,129 @@
+diff --git a/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m b/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
+index 0f423ab..0f66421 100644
+--- a/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
++++ b/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
+@@ -19,7 +19,41 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+ #import <AppKit/NSAttributedString.h>
+ #import <AppKit/NSGlyphGenerator.h>
++#import "NSLayoutManager-Private.h"
+ #include <pthread.h>
++#include <string.h>
++
++void UIFMapGlyphSlice(NSString *string, NSFont *font, NSRange run, NSRange slice, NSGlyph *glyphs) {
++    if (!font) {
++        memset(glyphs, 0, slice.length * sizeof(*glyphs));
++        return;
++    }
++    // A typesetter cache refill or a dirty interval can begin or end in
++    // the middle of a glyph. Read its complete text but only return the
++    // requested UTF-16 slots. Never cross an attribute change or allocate
++    // stack space proportional to a document or unbounded combining run.
++    NSUInteger start = slice.location, end = NSMaxRange(slice);
++    if (start > run.location && [string characterAtIndex:start] >= 0x80) {
++        NSRange first = [string rangeOfComposedCharacterSequenceAtIndex:start];
++        if (first.location >= run.location && first.length <= UIFGlyphChunkSize)
++            start = first.location;
++    }
++    if (end < NSMaxRange(run) && [string characterAtIndex:end] >= 0x80) {
++        NSRange last = [string rangeOfComposedCharacterSequenceAtIndex:end];
++        if (last.location < end && NSMaxRange(last) <= NSMaxRange(run) && last.length <= UIFGlyphChunkSize)
++            end = NSMaxRange(last);
++    }
++    NSUInteger count = end - start;
++    unichar characters[count];
++    [string getCharacters:characters range:NSMakeRange(start, count)];
++    if (count == slice.length) {
++        [font getGlyphs:glyphs forCharacters:characters length:count];
++    } else {
++        NSGlyph mapped[count];
++        [font getGlyphs:mapped forCharacters:characters length:count];
++        memcpy(glyphs, mapped + (slice.location - start), slice.length * sizeof(*glyphs));
++    }
++}
+
+ @implementation NSGlyphGenerator
+
+@@ -51,8 +85,7 @@ static void makeSharedGenerator(void) {
+     NSInteger i;
+
+     for (i = 0; i < numberOfCharacters && characterIndex < length;) {
+-        NSUInteger chunkSize = MIN(1024, numberOfCharacters - i);
+-        unichar characterChunk[chunkSize];
++        NSUInteger chunkSize = MIN(UIFGlyphChunkSize, numberOfCharacters - i);
+         NSGlyph glyphChunk[chunkSize];
+
+         if (!NSLocationInRange(characterIndex, effectiveRange)) {
+@@ -63,16 +96,7 @@ static void makeSharedGenerator(void) {
+         if (chunkSize > (NSMaxRange(effectiveRange) - characterIndex))
+             chunkSize = NSMaxRange(effectiveRange) - characterIndex;
+
+-        [string getCharacters: characterChunk
+-                        range: NSMakeRange(characterIndex, chunkSize)];
+-        if (font != nil)
+-            [font getGlyphs: glyphChunk
+-                    forCharacters: characterChunk
+-                           length: chunkSize];
+-        else
+-            // No font (no font attribute, and no AppKit to supply the
+-            // fallback font): the characters get glyph 0, NSNullGlyph.
+-            memset(glyphChunk, 0, sizeof(glyphChunk));
++        UIFMapGlyphSlice(string, font, effectiveRange, NSMakeRange(characterIndex, chunkSize), glyphChunk);
+
+         [glyphStorage insertGlyphs: glyphChunk
+                                  length: chunkSize
+diff --git a/src/private-frameworks/UIFoundation/src/NSLayoutManager-Private.h b/src/private-frameworks/UIFoundation/src/NSLayoutManager-Private.h
+index 404b49d..e932c59 100644
+--- a/src/private-frameworks/UIFoundation/src/NSLayoutManager-Private.h
++++ b/src/private-frameworks/UIFoundation/src/NSLayoutManager-Private.h
+@@ -20,6 +20,11 @@
+ #import <AppKit/NSLayoutManager.h>
+ #import <AppKit/NSTypesetter.h>
+
++// Map a bounded slice of a single attribute run, with cluster context.
++enum { UIFGlyphChunkSize = 1024 };
++__attribute__((visibility("hidden")))
++void UIFMapGlyphSlice(NSString *string, NSFont *font, NSRange run, NSRange slice, NSGlyph *glyphs);
++
+ @interface NSLayoutManager (UIFoundationScreenFonts)
+ // The font that layout and drawing use in place of a font of the text: its screen variant when usesScreenFonts.
+ - (NSFont *) _layoutFontForFont: (NSFont *) font;
+diff --git a/src/private-frameworks/UIFoundation/src/NSLayoutManager.m b/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
+index 5ec9888..89e1ca2 100644
+--- a/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
++++ b/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
+@@ -728,13 +728,27 @@ enum {
+
+     NSRange characterRange = [self characterRangeForGlyphRange: glyphRange
+                                               actualGlyphRange: NULL];
+-    NSFont *font = [self _fontForGlyphRange: glyphRange];
+-    unichar buffer[characterRange.length];
+-
+-    [[_textStorage string] getCharacters: buffer range: characterRange];
+-    [font getGlyphs: glyphs
+-            forCharacters: buffer
+-                   length: characterRange.length];
++    NSString *string = [_textStorage string];
++    NSUInteger length = [string length];
++    if (characterRange.location > length || characterRange.length > length - characterRange.location)
++        [NSException raise:NSRangeException format:@"Glyph range outside text storage"];
++    if (!glyphs || !characterRange.length)
++        return glyphRange.length;
++    NSUInteger limit = NSMaxRange(characterRange);
++    for (NSUInteger pos = characterRange.location; pos < limit;) {
++        NSRange run;
++        NSDictionary *attributes = [_textStorage attributesAtIndex:pos effectiveRange:&run];
++        NSFont *font = [self _layoutFontForFont:NSFontAttributeInDictionary(attributes)];
++        NSUInteger runEnd = MIN(limit, NSMaxRange(run));
++        if (run.location > pos || runEnd <= pos)
++            [NSException raise:NSRangeException format:@"Missing text storage attribute run"];
++        while (pos < runEnd) {
++            NSUInteger size = MIN(UIFGlyphChunkSize, runEnd - pos);
++            UIFMapGlyphSlice(string, font, run, NSMakeRange(pos, size),
++                             glyphs + (pos - characterRange.location));
++            pos += size;
++        }
++    }
+
+ #if DEBUG_getGlyphs_range
+     NSLog(@"returning %u", glyphRange.length);

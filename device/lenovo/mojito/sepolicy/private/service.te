@@ -1,0 +1,7 @@
+#
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# System service publishing Lenovo Tab Pen Pro 2 writing haptics Binder interface
+# ("zui_pen_haptic") to note/drawing apps (GoodNotes, NoteIn, Touchnotes_HD, HSJPRO).
+type zui_pen_haptic_service, app_api_service, system_server_service, service_manager_type;

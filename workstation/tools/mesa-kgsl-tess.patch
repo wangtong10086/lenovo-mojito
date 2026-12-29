@@ -1,0 +1,71 @@
+Turnip: bound A8xx patch IDs to the space available in each bank
+
+Compute PC_TF_BUFFER_SIZE from the number of whole patches that fit in
+both buffers. Large TCS outputs otherwise allow the second bank to cross
+the parameter BO. See https://github.com/Nova-Deck/os-build/issues/164
+for the independent A8xx report and the relationship between the banks.
+
+On A830, concurrent multi-draw with zero instances can also trigger UCHE
+reads despite an empty result. Skip direct draws with no instances before
+emitting state. Leave GPU-sourced indirect counts alone.
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8167,8 +8167,18 @@
+        * patches before converting to vertices. Dividing a vertex count
+        * can split a patch when an odd number of patches fits.
+        */
+-      if (CHIP >= A8XX)
++      if (CHIP >= A8XX) {
+          subdraw_size /= 2;
++         /* The factor buffer size also selects the first patch ID of
++          * the second bank. When HS output limits the patch count, a
++          * fixed size can place that bank past the parameter storage.
++          */
++         unsigned factor_size = subdraw_size
++            ? 2 * subdraw_size *
++                 ir3_tess_factor_stride(tes->variant->key.tessellation)
++            : TU_TESS<CHIP>::FACTOR_SIZE;
++         tu_cs_emit_regs(cs, PC_TF_BUFFER_SIZE(CHIP, factor_size));
++      }
+
+       subdraw_size *= cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+
+@@ -8513,6 +8523,9 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
+
++   if (!instanceCount)
++      return;
++
+    tu6_emit_vs_params(cmd, 0, firstVertex, firstInstance);
+
+    tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
+@@ -8538,7 +8551,7 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
+
+-   if (!drawCount)
++   if (!drawCount || !instanceCount)
+       return;
+
+    bool has_tess = cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant;
+@@ -8586,6 +8599,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
++
++   if (!instanceCount)
++      return;
+
+    tu6_emit_vs_params(cmd, 0, vertexOffset, firstInstance);
+
+@@ -8616,7 +8632,7 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
+
+-   if (!drawCount)
++   if (!drawCount || !instanceCount)
+       return;
+
+    bool has_tess = cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant;

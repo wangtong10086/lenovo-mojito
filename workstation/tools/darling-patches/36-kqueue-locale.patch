@@ -1,0 +1,170 @@
+diff --git a/src/common/debug.h b/src/common/debug.h
+index bdcc427..7642d7b 100644
+--- a/src/common/debug.h
++++ b/src/common/debug.h
+@@ -61,6 +61,12 @@ static inline int kqueue_thread_id(void)
+
+ #ifdef DARLING
+ #include <darling/emulation/common/simple.h>
++// The event queue may be locked during a dump. libc's snprintf takes
++// the locale lock, and loading a locale closes files through kqueue.
++// Use the low-level formatter even when tracing is explicitly enabled.
++#define kq_dump_format __simple_snprintf
++#else
++#define kq_dump_format snprintf
+ #endif
+
+ FILE* debug_file();
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+index dcf80c3..d6d5708 100644
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -34,7 +34,7 @@ kevent_filter_dump(const struct kevent64_s *kev)
+ {
+     static __thread char buf[64];
+
+-    snprintf(&buf[0], sizeof(buf), "%d (%s)", 
++    kq_dump_format(&buf[0], sizeof(buf), "%d (%s)",
+             kev->filter, filter_name(kev->filter));
+     return ((const char *) &buf[0]);
+ }
+@@ -48,7 +48,7 @@ kevent_fflags_dump(const struct kevent64_s *kev)
+     if (kev->fflags & attrib) \
+     strncat((char *) &buf[0], #attrib" ", 64);
+
+-    snprintf(buf, sizeof(buf), "fflags=0x%04x (", kev->fflags);
++    kq_dump_format(buf, sizeof(buf), "fflags=0x%x (", kev->fflags);
+     if (kev->filter == EVFILT_VNODE) {
+         KEVFFL_DUMP(NOTE_DELETE);
+         KEVFFL_DUMP(NOTE_WRITE);
+@@ -81,7 +81,7 @@ kevent_flags_dump(const struct kevent64_s *kev)
+     if (kev->flags & attrib) \
+ 	strncat((char *) &buf[0], #attrib" ", 64);
+
+-    snprintf(buf, sizeof(buf), "flags=0x%04x (", kev->flags);
++    kq_dump_format(buf, sizeof(buf), "flags=0x%x (", kev->flags);
+     KEVFL_DUMP(EV_ADD);
+     KEVFL_DUMP(EV_ENABLE);
+     KEVFL_DUMP(EV_DISABLE);
+@@ -104,7 +104,7 @@ kevent_dump(const struct kevent64_s *kev)
+ {
+     static __thread char buf[1024];
+
+-    snprintf((char *) &buf[0], sizeof(buf), 
++    kq_dump_format((char *) &buf[0], sizeof(buf),
+             "{ ident=%d, filter=%s, %s, %s, data=%d, udata=%llx }",
+             (u_int) kev->ident,
+             kevent_filter_dump(kev),
+diff --git a/src/linux/fs.c b/src/linux/fs.c
+index 94fea59..42b42f7 100644
+--- a/src/linux/fs.c
++++ b/src/linux/fs.c
+@@ -34,9 +34,7 @@
+ int
+ evfilt_fs_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ {
+-    struct epoll_event * const ev = (struct epoll_event *) ptr;
+-
+-    epoll_event_dump(ev);
++    dbg_printf("epoll: %s", epoll_event_dump(ptr));
+     kevent_int_to_64(&src->kev, dst);
+
+ 	// TODO: filter out events
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+index cb8cf41..a585668 100644
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -460,10 +460,9 @@ int
+ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
+         struct kevent_qos_s *qos, struct kevent_data_area *data)
+ {
+-    struct epoll_event * const ev = (struct epoll_event *) ptr;
+     struct linux_machport_event *pending;
+
+-    epoll_event_dump(ev);
++    dbg_printf("epoll: %s", epoll_event_dump(ptr));
+     kevent_int_to_64(&kn->kev, dst);
+
+     if (!mp_has_work(kn) && kn->kdata.kn_dupfd >= 0) {
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+index 589fa27..3dad91b 100644
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -513,7 +513,7 @@ epoll_event_dump(struct epoll_event *evt)
+     if (evt->events & attrib) \
+        strcat(&buf[0], #attrib" ");
+
+-    snprintf(&buf[0], 128, " { data = %p, events = ", evt->data.ptr);
++    kq_dump_format(&buf[0], 128, " { data = %p, events = ", evt->data.ptr);
+     EPEVT_DUMP(EPOLLIN);
+     EPEVT_DUMP(EPOLLOUT);
+ #if defined(HAVE_EPOLLRDHUP)
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+index 0271e17..9562b65 100644
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -34,7 +34,6 @@
+ int
+ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ {
+-    struct epoll_event * const ev = (struct epoll_event *) ptr;
+ 	dserver_kqchan_call_notification_t notification;
+ 	dserver_kqchan_call_proc_read_t call;
+ 	dserver_kqchan_reply_proc_read_t reply;
+@@ -55,7 +54,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	};
+ 	struct cmsghdr* reply_cmsg;
+
+-	epoll_event_dump(ev);
++	dbg_printf("epoll: %s", epoll_event_dump(ptr));
+ 	kevent_int_to_64(&src->kev, dst);
+
+ 	// first, read the notification.
+diff --git a/src/linux/timer.c b/src/linux/timer.c
+index ca0d3b0..a69cd71 100644
+--- a/src/linux/timer.c
++++ b/src/linux/timer.c
+@@ -84,7 +84,7 @@ itimerspec_dump(struct itimerspec *ts)
+ {
+     static __thread char buf[1024];
+
+-    snprintf(buf, sizeof(buf),
++    kq_dump_format(buf, sizeof(buf),
+             "itimer: [ interval=%lu s %lu ns, next expire=%lu s %lu ns ]",
+             ts->it_interval.tv_sec,
+             ts->it_interval.tv_nsec,
+diff --git a/src/linux/vnode.c b/src/linux/vnode.c
+index 6fd2cf5..c98a28d 100644
+--- a/src/linux/vnode.c
++++ b/src/linux/vnode.c
+@@ -26,7 +26,7 @@ inotify_mask_dump(uint32_t mask)
+     if (mask & attrib) \
+        strcat(buf, #attrib" ");
+
+-    snprintf(buf, sizeof(buf), "mask = %d (", mask);
++    kq_dump_format(buf, sizeof(buf), "mask = %d (", mask);
+     INEVT_MASK_DUMP(IN_ACCESS);
+     INEVT_MASK_DUMP(IN_MODIFY);
+     INEVT_MASK_DUMP(IN_ATTRIB);
+@@ -49,7 +49,7 @@ inotify_event_dump(struct inotify_event *evt)
+ {
+     static __thread char buf[1024];
+
+-    snprintf(buf, sizeof(buf), "wd=%d mask=%s", 
++    kq_dump_format(buf, sizeof(buf), "wd=%d mask=%s",
+             evt->wd,
+             inotify_mask_dump(evt->mask));
+
+diff --git a/src/linux/write.c b/src/linux/write.c
+index 4e483bb..0fa31f7 100644
+--- a/src/linux/write.c
++++ b/src/linux/write.c
+@@ -88,7 +88,7 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ {
+     struct epoll_event * const ev = (struct epoll_event *) ptr;
+
+-    epoll_event_dump(ev);
++    dbg_printf("epoll: %s", epoll_event_dump(ev));
+     kevent_int_to_64(&src->kev, dst);
+ #if defined(HAVE_EPOLLRDHUP)
+     if (ev->events & EPOLLRDHUP || ev->events & EPOLLHUP)

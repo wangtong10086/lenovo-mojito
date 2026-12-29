@@ -1,0 +1,11 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+prebuilt_etc {
+    name: "init.mojito.workstation.rc",
+    src: "init.mojito.workstation.rc",
+    sub_dir: "init",
+    system_ext_specific: true,
+}

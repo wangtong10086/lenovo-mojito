@@ -1,0 +1,275 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Novatek /proc/pen_type stylus model profiles -->
+    <string-array name="stylus_pen_type_entries">
+        <item>@string/stylus_pen_type_pro_2</item>
+        <item>@string/stylus_pen_type_pro</item>
+        <item>@string/stylus_pen_type_plus</item>
+        <item>@string/stylus_pen_type_precision_3</item>
+    </string-array>
+
+    <string-array name="stylus_pen_type_values" translatable="false">
+        <item>6</item>
+        <item>5</item>
+        <item>2</item>
+        <item>1</item>
+    </string-array>
+
+    <!-- Stylus refresh rate adaptation (NT36536E TDDI requires <=120 Hz while writing) -->
+    <string-array name="stylus_refresh_rate_entries">
+        <item>Auto (120 Hz writing / 144 Hz docked)</item>
+        <item>Always ready (≤120 Hz, no Bluetooth needed)</item>
+        <item>Power saving (60 Hz)</item>
+        <item>Off (always 144 Hz, disables stylus)</item>
+    </string-array>
+
+    <string-array name="stylus_refresh_rate_values" translatable="false">
+        <item>auto</item>
+        <item>120</item>
+        <item>60</item>
+        <item>off</item>
+    </string-array>
+
+    <!-- Tab Pen Pro 2 realistic writing haptic waveforms (stock Settings.Global pen_haptic_brush) -->
+    <string-array name="stylus_haptic_brush_entries">
+        <item>@string/stylus_haptic_brush_pencil</item>
+        <item>@string/stylus_haptic_brush_ballpoint</item>
+        <item>@string/stylus_haptic_brush_marker</item>
+        <item>@string/stylus_haptic_brush_brush</item>
+        <item>@string/stylus_haptic_brush_art</item>
+        <item>@string/stylus_haptic_brush_fine_marker</item>
+        <item>@string/stylus_haptic_brush_calligraphy</item>
+        <item>@string/stylus_haptic_brush_paint</item>
+    </string-array>
+
+    <string-array name="stylus_haptic_brush_values" translatable="false">
+        <item>33</item>
+        <item>32</item>
+        <item>34</item>
+        <item>36</item>
+        <item>42</item>
+        <item>43</item>
+        <item>44</item>
+        <item>45</item>
+    </string-array>
+
+    <!-- Pogo keyboard RGB backlight modes (lenovo_keyboard.ko 0x39 mode 0..5) -->
+    <string-array name="keyboard_rgb_mode_entries">
+        <item>@string/keyboard_rgb_mode_off</item>
+        <item>@string/keyboard_rgb_mode_steady</item>
+        <item>@string/keyboard_rgb_mode_breathe</item>
+        <item>@string/keyboard_rgb_mode_rainbow</item>
+        <item>@string/keyboard_rgb_mode_flash</item>
+        <item>@string/keyboard_rgb_mode_blink</item>
+    </string-array>
+
+    <string-array name="keyboard_rgb_mode_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+    </string-array>
+
+    <!-- Pogo keyboard RGB color presets -->
+    <string-array name="keyboard_rgb_color_entries">
+        <item>@string/keyboard_rgb_color_white</item>
+        <item>@string/keyboard_rgb_color_ice_blue</item>
+        <item>@string/keyboard_rgb_color_legion_red</item>
+        <item>@string/keyboard_rgb_color_cyber_purple</item>
+        <item>@string/keyboard_rgb_color_emerald</item>
+        <item>@string/keyboard_rgb_color_amber</item>
+        <item>@string/keyboard_rgb_color_neon_pink</item>
+        <item>@string/keyboard_rgb_color_cyan</item>
+        <item>@string/keyboard_rgb_color_custom</item>
+    </string-array>
+
+    <string-array name="keyboard_rgb_color_values" translatable="false">
+        <item>FFFFFF</item>
+        <item>0080FF</item>
+        <item>FF0000</item>
+        <item>AA00FF</item>
+        <item>00FF00</item>
+        <item>FF9900</item>
+        <item>FF1493</item>
+        <item>00FFFF</item>
+        <item>custom</item>
+    </string-array>
+
+    <!-- Pogo keyboard RGB animation speed (period: Slow=10, Medium=7, Fast=4) -->
+    <string-array name="keyboard_rgb_speed_entries">
+        <item>@string/keyboard_rgb_speed_slow</item>
+        <item>@string/keyboard_rgb_speed_medium</item>
+        <item>@string/keyboard_rgb_speed_fast</item>
+    </string-array>
+
+    <string-array name="keyboard_rgb_speed_values" translatable="false">
+        <item>10</item>
+        <item>7</item>
+        <item>4</item>
+    </string-array>
+
+    <!-- Pogo keyboard backlight brightness levels (FWK_SET_BACKLIGHT 0..3) -->
+    <string-array name="keyboard_backlight_entries">
+        <item>@string/keyboard_backlight_off</item>
+        <item>@string/keyboard_backlight_low</item>
+        <item>@string/keyboard_backlight_medium</item>
+        <item>@string/keyboard_backlight_high</item>
+    </string-array>
+
+    <string-array name="keyboard_backlight_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </string-array>
+
+    <!-- Tab Pen Pro 2 (17EF:622E) button & gesture actions -->
+    <string-array name="pen_button_action_entries">
+        <item>@string/pen_button_action_none</item>
+        <item>@string/pen_button_action_screenshot</item>
+        <item>@string/pen_button_action_play_pause</item>
+        <item>@string/pen_button_action_next_track</item>
+        <item>@string/pen_button_action_previous_track</item>
+        <item>@string/pen_button_action_page_down</item>
+        <item>@string/pen_button_action_page_up</item>
+        <item>@string/pen_button_action_back</item>
+    </string-array>
+
+    <!-- Values match PenButtonActions.ACTION_* -->
+    <string-array name="pen_button_action_values" translatable="false">
+        <item>none</item>
+        <item>screenshot</item>
+        <item>play_pause</item>
+        <item>next_track</item>
+        <item>previous_track</item>
+        <item>page_down</item>
+        <item>page_up</item>
+        <item>back</item>
+    </string-array>
+
+    <!-- Smart charge limit thresholds (auto-engages battery_maintenance20) -->
+    <string-array name="charge_limit_entries">
+        <item>@string/charge_limit_off</item>
+        <item>80%</item>
+        <item>85%</item>
+        <item>90%</item>
+    </string-array>
+
+    <string-array name="charge_limit_values" translatable="false">
+        <item>0</item>
+        <item>80</item>
+        <item>85</item>
+        <item>90</item>
+    </string-array>
+
+    <!-- Dolby Atmos -->
+    <string-array name="dolby_profile_entries">
+        <item>Dynamic</item>
+        <item>Movie</item>
+        <item>Music</item>
+    </string-array>
+
+    <string-array name="dolby_profile_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </string-array>
+
+    <string-array name="dolby_effect_entries">
+        <item>@string/dolby_effect_none</item>
+        <item>@string/dolby_effect_detailed</item>
+        <item>@string/dolby_effect_balanced</item>
+        <item>@string/dolby_effect_warm</item>
+    </string-array>
+
+    <string-array name="dolby_effect_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </string-array>
+
+    <!-- Rear AW22xxx RGB Lightring -->
+    <string-array name="lightring_mode_entries">
+        <item>@string/lightring_mode_spiral</item>
+        <item>@string/lightring_mode_color_change</item>
+        <item>@string/lightring_mode_breathe</item>
+        <item>@string/lightring_mode_steady</item>
+    </string-array>
+
+    <string-array name="lightring_mode_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </string-array>
+
+    <string-array name="lightring_brightness_entries">
+        <item>20%</item>
+        <item>40%</item>
+        <item>60%</item>
+        <item>80%</item>
+        <item>100%</item>
+    </string-array>
+
+    <string-array name="lightring_brightness_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </string-array>
+
+    <string-array name="lightring_speed_entries">
+        <item>@string/lightring_speed_slow</item>
+        <item>@string/lightring_speed_medium</item>
+        <item>@string/lightring_speed_fast</item>
+    </string-array>
+
+    <string-array name="lightring_speed_values" translatable="false">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </string-array>
+
+    <string-array name="lightring_color_entries">
+        <item>@string/lightring_color_purple</item>
+        <item>@string/lightring_color_cyan</item>
+        <item>@string/lightring_color_blue</item>
+        <item>@string/lightring_color_red</item>
+        <item>@string/lightring_color_green</item>
+        <item>@string/lightring_color_amber</item>
+        <item>@string/lightring_color_white</item>
+    </string-array>
+
+    <string-array name="lightring_color_values" translatable="false">
+        <item>E56DF3</item>
+        <item>3DCEE0</item>
+        <item>31A2DC</item>
+        <item>E42D2D</item>
+        <item>3DD83D</item>
+        <item>F19D3B</item>
+        <item>FFFFFF</item>
+    </string-array>
+
+    <!-- Thermal / Performance profiles (verified in 2.5.10.076 thermal_user_case.conf) -->
+    <string-array name="thermal_profile_entries">
+        <item>@string/thermal_profile_balanced</item>
+        <item>@string/thermal_profile_sustained</item>
+        <item>@string/thermal_profile_performance</item>
+        <item>@string/thermal_profile_extreme</item>
+    </string-array>
+
+    <string-array name="thermal_profile_values" translatable="false">
+        <item>0</item>
+        <item>700</item>
+        <item>100</item>
+        <item>300</item>
+    </string-array>
+</resources>

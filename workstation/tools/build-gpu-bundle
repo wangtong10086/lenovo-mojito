@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# After build-chrome-mesa --desktop, build-rusticl, build-vidc and build-xwayland.
+set -euo pipefail
+cd "$(dirname "$0")/../prebuilt"
+sha256sum -c mojito-chrome-mesa.sha256 mojito-desktop-egl.sha256 mojito-vidc.sha256 mojito-rusticl.sha256
+echo "$(tail -1 mojito-xwayland-glx.sha256 | cut -d' ' -f1)  mojito-xwayland-glx" | sha256sum -c -
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+sha256sum libmojito_{desktop_egl,desktop_glx,gbm,chrome_gallium,chrome_turnip,va_drm,va_x11,va_wayland,iris3,rusticl}.so mojito-xwayland-glx{,.sha256} >"$tmp"
+(cd ../chroot_src/chrome_gpu && sha256sum check-egl.c check-opencl.c check-prime.c check-vidc.py) >>"$tmp"
+install -m644 "$tmp" mojito-gpu.sha256

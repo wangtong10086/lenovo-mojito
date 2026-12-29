@@ -1,0 +1,36 @@
+diff --git a/src/frameworks/OpenGL/CMakeLists.txt b/src/frameworks/OpenGL/CMakeLists.txt
+index b7e7dde6..6c41b8bf 100644
+--- a/src/frameworks/OpenGL/CMakeLists.txt
++++ b/src/frameworks/OpenGL/CMakeLists.txt
+@@ -26,4 +26,7 @@ add_framework(OpenGL
+     VERSION ${FRAMEWORK_VERSION}
+
++    RESOURCES
++        Info.plist Info.plist
++
+     SOURCES
+         OpenGL.c
+diff --git a/src/frameworks/OpenGL/Info.plist b/src/frameworks/OpenGL/Info.plist
+new file mode 100644
+index 00000000..e7a87e2d
+--- /dev/null
++++ b/src/frameworks/OpenGL/Info.plist
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>CFBundleExecutable</key>
++    <string>OpenGL</string>
++    <key>CFBundleIdentifier</key>
++    <string>com.apple.opengl</string>
++    <key>CFBundleInfoDictionaryVersion</key>
++    <string>6.0</string>
++    <key>CFBundleName</key>
++    <string>OpenGL</string>
++    <key>CFBundlePackageType</key>
++    <string>FMWK</string>
++    <key>CFBundleVersion</key>
++    <string>1.0.0</string>
++</dict>
++</plist>

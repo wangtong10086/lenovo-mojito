@@ -1,0 +1,2 @@
+# init.qti.display_boot.sh sets debug.sf.enable_vrr_config; system.prop already sets it.
+dontaudit qti_display_boot debug_prop:property_service set;

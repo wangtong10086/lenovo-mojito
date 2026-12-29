@@ -1,0 +1,159 @@
+diff --git a/AppKit/NSMutableAttributedString.m b/AppKit/NSMutableAttributedString.m
+index 3e8e2bc..3817c40 100644
+--- a/AppKit/NSMutableAttributedString.m
++++ b/AppKit/NSMutableAttributedString.m
+@@ -69,13 +69,19 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+             unichar *chars = malloc(sizeof(unichar) * testRange.length);
+             if (chars) {
+                 [string getCharacters: chars range: testRange];
+-                for (int i = 0; i < testRange.length; ++i) {
++                for (NSUInteger i = 0; i < testRange.length; ++i) {
+                     unichar charToTest = chars[i];
+                     NSUInteger units = 1;
+                     // A surrogate pair is one character.
+                     if (charToTest >= 0xD800 && charToTest <= 0xDBFF && i + 1 < testRange.length &&
+                         chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF)
+                         units = 2;
++                    // Ask CoreText about the base and its presentation together.
++                    // Keep the original UTF-16 indices and attribute boundaries.
++                    BOOL presentation = i + units < testRange.length &&
++                            (chars[i + units] == 0xFE0E || chars[i + units] == 0xFE0F);
++                    if (presentation)
++                        ++units;
+                     // No need to process blanks
+                     if ([blankChars characterIsMember: charToTest] == NO &&
+                         [controlChars characterIsMember: charToTest] == NO) {
+@@ -83,8 +89,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+                             fontCharSet = [font coveredCharacterSet];
+                         }
+                         CGGlyph glyphs[2];
+-                        BOOL covered = units == 1 ? [fontCharSet characterIsMember: charToTest]
+-                                : CTFontGetGlyphsForCharacters((CTFontRef) font, chars + i, glyphs, 2);
++                        BOOL covered = !presentation && (units == 1 ? [fontCharSet characterIsMember: charToTest]
++                                : CTFontGetGlyphsForCharacters((CTFontRef) font, chars + i, glyphs, 2));
+                         NSFont *substitute = nil;
+                         if (!covered) {
+                             NSString *character = [string substringWithRange:
+diff --git a/CoreText/CTFont.m b/CoreText/CTFont.m
+index 0210988..39f5e1f 100644
+--- a/CoreText/CTFont.m
++++ b/CoreText/CTFont.m
+@@ -35,6 +35,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #undef __linux__
+ #endif
+ #import <objc/runtime.h>
++#include <unicode/uchar.h>
+ #include <strings.h>
+ #import "KTFontDescriptor.h"
+
+@@ -1200,8 +1201,21 @@ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef currentFont, CFStringRef s
+     const char *languageName = NULL;
+     if (language != NULL && CFGetTypeID(language) == CFStringGetTypeID())
+         languageName = [(NSString *) language UTF8String];
+-    O2FontRef substitute = O2FontCreateWithCodePointCoverage(codePoints, count, baseFace,
+-                                                              substituteLanguage(codePoints, count, languageName));
++    // Preserve explicit faces and cascades above. The two presentation
++    // selectors affect ranking but have no glyph of their own in a cmap.
++    // Only interpret a single emoji scalar here, never discard an IVS
++    // from CJK text or change a mixed string into a single-symbol query.
++    BOOL preferColor = NO;
++    if (count == 1) {
++        preferColor = u_hasBinaryProperty(codePoints[0], UCHAR_EMOJI_PRESENTATION);
++    } else if (count == 2 && (codePoints[1] == 0xfe0e || codePoints[1] == 0xfe0f)
++               && u_hasBinaryProperty(codePoints[0], UCHAR_EMOJI)) {
++        preferColor = codePoints[1] == 0xfe0f;
++        count = 1;
++    }
++    O2FontRef substitute = O2FontCreateWithPresentation(
++            codePoints, count, baseFace, substituteLanguage(codePoints, count, languageName),
++            preferColor);
+     CGFontRelease(graphicsFont);
+     if (substitute != nil) {
+         result = createFont((CGFontRef) substitute, CTFontGetSize(currentFont));
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index b6d3f15..bdc4248 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -967,6 +967,12 @@ static unsigned char *O2FontScaleBGRAMemory(const FT_Bitmap *src,
+ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+                                            size_t count, FT_Face baseFace,
+                                            const char *language) {
++    return O2FontCreateWithPresentation(codePoints, count, baseFace, language, NO);
++}
++
++O2FontRef O2FontCreateWithPresentation(const uint32_t *codePoints, size_t count,
++                                       FT_Face baseFace, const char *language,
++                                       BOOL preferColor) {
+     if (codePoints == NULL || count == 0)
+         return nil;
+
+@@ -1024,11 +1030,12 @@ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+     // The answer to a query is kept: sorting every installed font, and opening
+     // faces until one covers the text, took milliseconds for each text with a
+     // character its font lacks, every time the text was laid out.
+-    NSMutableString *query = [NSMutableString stringWithFormat: @"%s|%d|%d|%d|%s|",
++    NSMutableString *query = [NSMutableString stringWithFormat: @"%s|%d|%d|%d|%d|%s|",
+             baseFace != NULL && baseFace->family_name != NULL ? baseFace->family_name : "",
+             baseFace != NULL && (baseFace->style_flags & FT_STYLE_FLAG_BOLD) != 0,
+             baseFace != NULL && (baseFace->style_flags & FT_STYLE_FLAG_ITALIC) != 0,
+             baseFace != NULL && FT_IS_FIXED_WIDTH(baseFace),
++            (int)preferColor,
+             hasLanguage ? fcLanguage : ""];
+     for (size_t index = 0; index < count; ++index)
+         [query appendFormat: @"%x,", codePoints[index]];
+@@ -1050,10 +1057,8 @@ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+         return nil;
+     }
+     FcDefaultSubstitute(pattern);
+-    // Prefer outline fonts first so standard symbols (e.g. U+2699) render as
+-    // crisp vector outlines. If no outline font covers the code points (e.g.
+-    // color emoji), fall back on a second pass to color bitmap fonts (CBDT/CBLC
+-    // such as NotoColorEmoji.ttf) which this renderer supports via FT_LOAD_COLOR.
++    // Text symbols prefer outlines. For emoji presentation try a color
++    // strike first. Keep the second pass for installations lacking either.
+     FcCharSet *required = NULL; // owned by the pattern
+     FcPatternGetCharSet(pattern, FC_CHARSET, 0, &required);
+     FcResult result;
+@@ -1067,14 +1072,13 @@ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+     NSString *sourcePath = nil;
+     int sourceFaceIndex = 0;
+     for (int pass = 0; pass < 2 && face == NULL; ++pass) {
++        BOOL wantColor = pass == 0 ? preferColor : !preferColor;
+         for (int candidate = 0; candidate < candidates->nfont && face == NULL; ++candidate) {
+             FcPattern *font = candidates->fonts[candidate];
+             FcBool outline = FcTrue, color = FcFalse;
+             FcPatternGetBool(font, FC_OUTLINE, 0, &outline);
+             FcPatternGetBool(font, FC_COLOR, 0, &color);
+-            if (pass == 0 && !outline)
+-                continue;
+-            if (pass == 1 && !color)
++            if (wantColor ? !color : !outline)
+                 continue;
+             // FcFontSort lists every installed font, and opening a face reads its
+             // file: skip the ones fontconfig knows lack a code point.
+@@ -1100,9 +1104,9 @@ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+             BOOL covers = FT_Select_Charmap(face, FT_ENCODING_UNICODE) == 0;
+             for (size_t index = 0; covers && index < count; ++index)
+                 covers = FT_Get_Char_Index(face, codePoints[index]) != 0;
+-            if (covers && pass == 0 && color)
++            if (covers && !wantColor && color)
+                 covers = O2FontFaceHasOutlines(face, codePoints, count);
+-            if (covers && pass == 1)
++            if (covers && wantColor)
+                 covers = FT_HAS_COLOR(face) != 0;
+             if (covers) {
+                 sourceFaceIndex = faceIndex;
+diff --git a/Onyx2D/include/Onyx2D/O2Font_freetype.h b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+index b0db8e4..bddd046 100644
+--- a/Onyx2D/include/Onyx2D/O2Font_freetype.h
++++ b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+@@ -136,6 +136,9 @@ NSArray *O2FontCopyStandardFamilyNamesWithStandIn(void);
+ O2FontRef O2FontCreateWithCodePointCoverage(const uint32_t *codePoints,
+                                            size_t count, FT_Face baseFace,
+                                            const char *language);
++O2FontRef O2FontCreateWithPresentation(const uint32_t *codePoints, size_t count,
++                                       FT_Face baseFace, const char *language,
++                                       BOOL preferColor);
+
+ /* How a glyph is rendered. The fractional part of the pen position is
+  * rendered into the bitmap as one of O2FreeTypeSubpixelSteps(quantized)

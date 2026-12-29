@@ -1,0 +1,83 @@
+diff --git a/src/prefix-setup.cpp b/src/prefix-setup.cpp
+index ca7ebc9..605d0d5 100644
+--- a/src/prefix-setup.cpp
++++ b/src/prefix-setup.cpp
+@@ -183,6 +183,9 @@ struct CopiedFile {
+ 		fd(fcntl(out, F_DUPFD_CLOEXEC, 0)), lowerChange(from.st_ctim) {}
+ };
+ struct CopiedLinks {
++	// Non-root setup copies tens of thousands of files in one traversal.
++	// Avoid allocating and clearing a new 64 KiB buffer for each of them.
++	std::vector<char> scratch;
+ 	std::map<std::pair<dev_t, ino_t>, CopiedFile> files;
+ 	size_t limit = 64;
+
+@@ -362,7 +365,32 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
+ 		return failed("create", path);
+ 	}
+
+-	std::vector<char> buffer(1 << 16);
++	// With regular files already open, let Linux transfer large runs
++	// without bouncing through user space. Both file offsets advance
++	// together, so a partial transfer can resume via read/write.
++	if (links && from.st_size >= (1 << 16)) {
++		for (off_t copied = 0; copied < from.st_size;) {
++			ssize_t n = copy_file_range(in.get(), nullptr, out.get(), nullptr, 1 << 20, 0);
++			if (n > 0) {
++				copied += n;
++				continue;
++			}
++			if (n < 0) {
++				if (errno == EINTR) continue;
++				if (errno == EOPNOTSUPP || errno == ENOSYS || errno == EXDEV ||
++				    errno == EINVAL || errno == EPERM)
++					break;
++				failed("copy", path);
++				if (staged < 0) unlinkat(upperFd, name, 0);
++				return false;
++			}
++			break;
++		}
++	}
++	std::vector<char> local;
++	auto& buffer = links ? links->scratch : local;
++	// Also check for an early zero return or data added after fstat.
++	if (buffer.empty()) buffer.resize(1 << 16);
+ 	for (;;) {
+ 		ssize_t got = read(in.get(), buffer.data(), buffer.size());
+ 		if (got < 0 && errno == EINTR) {
+diff --git a/tests/host/prefix_setup_test.cpp b/tests/host/prefix_setup_test.cpp
+index cb68e06..fe7713c 100644
+--- a/tests/host/prefix_setup_test.cpp
++++ b/tests/host/prefix_setup_test.cpp
+@@ -320,6 +320,22 @@ static void testCopy() {
+ 	outsideUntouched("c/outside", "copying does not follow links or hard links in the user's tree");
+ }
+
++static void testCopyExtents() {
++	mkdirs("files");
++	mkdirs("files/lower");
++	mkdirs("files/upper");
++	const std::string large = std::string((1 << 20) + 153, 'a') + "end";
++	writeFile("files/lower/large", large.c_str(), 0644, 2000);
++	writeFile("files/lower/tiny", "b", 0600, 2000);
++	writeFile("files/lower/empty", "", 0600, 2000);
++	int lower = openDir("files/lower"), upper = openDir("files/upper");
++	CHECK(copyTree(lower, upper, false), "copy mixed file sizes without owners");
++	CHECK(readFile("files/upper/large") == large && readFile("files/upper/tiny") == "b" &&
++		readFile("files/upper/empty").empty(), "preserve the final partial extent and file boundaries");
++	close(lower);
++	close(upper);
++}
++
+ static void testCopiedLinks() {
+ 	mkdirs("links");
+ 	mkdirs("links/lower");
+@@ -569,6 +585,7 @@ int main(int argc, char** argv) {
+ 	testMirrorUnwritableDirectory();
+ 	testCopy();
+ 	testCopyWithoutOwners();
++	testCopyExtents();
+ 	testCopiedLinks();
+ 	testLinkDescriptorLimit();
+ 	testInterruptedCopy();

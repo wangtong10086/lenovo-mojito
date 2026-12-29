@@ -1,0 +1,23 @@
+# Battery diagnostic property consumed by stock Lenovo battery HAL
+persist.debug.zui_battery_debug         u:object_r:vendor_battery_debug_prop:s0 exact string
+
+# Temporary high touch polling override for stylus compatibility (LenovoParts)
+persist.lenovo.pen.high_touch_polling   u:object_r:lenovo_pen_high_touch_polling_prop:s0 exact bool
+
+# Lenovo camera & AON properties shared across vendor_init and stock CamX HAL
+persist.lenovo.tblenovo.enableThirdAppFB     u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.tblenovo.enableThirdAppBokeh  u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.tblenovo.orientation          u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.blackMask              u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.beauty.level           u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.blur.level             u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.seg.index              u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.superportraitvideo.enable u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.superportraitvideo.level  u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.autoframing.switcher   u:object_r:lenovo_camera_prop:s0 exact string
+persist.lenovo.camera.mn.rearmain            u:object_r:lenovo_camera_prop:s0 exact string
+persist.aon.algo.status                      u:object_r:lenovo_camera_prop:s0 exact string
+
+# Lenovo LGSI/ZUI region properties read by stock LED and Bluetooth HALs (matches stock 2.5.10.076)
+ro.config.lgsi.region                        u:object_r:lenovo_lgsi_common_prop:s0 exact string
+ro.config.zui.region                         u:object_r:lenovo_lgsi_common_prop:s0 exact string

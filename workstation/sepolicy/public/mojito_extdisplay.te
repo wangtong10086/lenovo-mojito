@@ -1,0 +1,11 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public domain type declaration for mojito_extdisplay so vendor sepolicy can
+# grant scoped access to vendor_sysfs_usb_node (USB dock VID:PID & idle USB3
+# NIC autosuspend) and vendor_sysfs_graphics (/sys/class/drm/card0-DP-1/enabled).
+# Listed in sepolicy/private/compat/{202404,202504}/*.ignore.cil.
+#
+
+type mojito_extdisplay, domain;

@@ -1,0 +1,756 @@
+--- a/src/gallium/frontends/rusticl/api/context.rs
++++ b/src/gallium/frontends/rusticl/api/context.rs
+@@ -149,6 +149,7 @@
+             CL_CONTEXT_PLATFORM => {
+                 (val as cl_platform_id).get_ref()?;
+             }
++            CL_CONTEXT_VA_API_DISPLAY_INTEL => {}
+             CL_CONTEXT_INTEROP_USER_SYNC => {
+                 check_cl_bool(val).ok_or(CL_INVALID_PROPERTY)?;
+             }
+@@ -172,6 +173,19 @@
+     devs.dedup();
+     let devs: Result<_, _> = devs.into_iter().map(Device::ref_from_raw).collect();
+     let devs: Vec<&Device> = devs?;
++
++    if let Some(&dpy) = props.get(&(CL_CONTEXT_VA_API_DISPLAY_INTEL as cl_context_properties)) {
++        if dpy != 0 {
++            if !gl_context.is_null() || !glx_display.is_null() || !egl_display.is_null() {
++                return Err(CL_INVALID_OPERATION);
++            }
++            if devs.len() != 1 || !devs[0].is_gl_sharing_supported()
++                || !unsafe { mesa_rust_gen::rusticl_va_matches(dpy as *mut _) }
++            {
++                return Err(CL_INVALID_VA_API_MEDIA_ADAPTER_INTEL);
++            }
++        }
++    }
+
+     let gl_ctx_manager = GLCtxManager::new(gl_context, glx_display, egl_display)?;
+     if let Some(gl_ctx_manager) = &gl_ctx_manager {
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -363,6 +363,41 @@
+     }
+ }
+
++#[cl_entrypoint(clGetDeviceIDsFromVA_APIMediaAdapterINTEL)]
++fn get_va_device_ids(
++    platform: cl_platform_id,
++    source: cl_va_api_device_source_intel,
++    display: *mut std::ffi::c_void,
++    set: cl_va_api_device_set_intel,
++    num_entries: cl_uint,
++    devices: *mut cl_device_id,
++    num_devices: *mut cl_uint,
++) -> CLResult<()> {
++    platform.get_ref()?;
++    if source != CL_VA_API_DISPLAY_INTEL
++        || !matches!(
++            set,
++            CL_PREFERRED_DEVICES_FOR_VA_API_INTEL | CL_ALL_DEVICES_FOR_VA_API_INTEL
++        )
++        || (devices.is_null() && num_devices.is_null())
++        || (!devices.is_null() && num_entries == 0)
++        || !unsafe { rusticl_va_matches(display) }
++    {
++        return Err(CL_INVALID_VALUE);
++    }
++    let devs = get_devs_for_type(CL_DEVICE_TYPE_GPU.into());
++    let dev = devs
++        .into_iter()
++        .find(|dev| dev.is_gl_sharing_supported())
++        .ok_or(CL_DEVICE_NOT_FOUND)?;
++    // SAFETY: the output pointers are null or point to writable storage.
++    unsafe {
++        num_devices.write_checked(1);
++        devices.write_checked(cl_device_id::from_ptr(dev));
++    }
++    Ok(())
++}
++
+ #[cl_entrypoint(clGetDeviceIDs)]
+ fn get_device_ids(
+     platform: cl_platform_id,
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -314,6 +314,10 @@
+                     .map(|(_, address)| address.map(NonZeroU64::get).unwrap_or_default());
+
+                 v.write_iter::<cl_mem_device_address_ext>(addresses)
++            }
++            CL_MEM_VA_API_MEDIA_SURFACE_INTEL => {
++                let va = mem.va_plane.as_ref().ok_or(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL)?;
++                v.write::<usize>(va.original)
+             }
+             CL_MEM_FLAGS => v.write::<cl_mem_flags>(mem.flags),
+             // TODO debugging feature
+@@ -915,6 +919,10 @@
+     fn query(&self, q: cl_image_info, v: CLInfoValue) -> CLResult<CLInfoRes> {
+         let mem = Image::ref_from_raw(*self)?;
+         match *q {
++            CL_IMAGE_VA_API_PLANE_INTEL => {
++                let va = mem.va_plane.as_ref().ok_or(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL)?;
++                v.write::<cl_uint>(va.plane)
++            }
+             CL_IMAGE_ARRAY_SIZE => v.write::<usize>(mem.image_desc.image_array_size),
+             CL_IMAGE_BUFFER => v.write::<cl_mem>(unsafe { mem.image_desc.anon_1.buffer }),
+             CL_IMAGE_DEPTH => v.write::<usize>(mem.image_desc.image_depth),
+@@ -990,7 +998,7 @@
+         .find(|f| *f & filtered_flags == filtered_flags)
+         .ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
+
+-    let image = MemBase::new_image(c, parent, flags, format, desc, elem_size, host_ptr, props)?;
++    let image = MemBase::new_image(c, parent, flags, format, desc, elem_size, host_ptr, props, None)?;
+     finish_import(fd, image.into_cl())
+ }
+
+@@ -1920,6 +1928,7 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let i = Image::arc_from_raw(image)?;
++    i.check_va_acquired()?;
+     let block = check_cl_bool(blocking_read).ok_or(CL_INVALID_VALUE)?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+     let pixel_size = i.image_format.pixel_size().unwrap() as usize;
+@@ -2004,6 +2013,7 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let i = Image::arc_from_raw(image)?;
++    i.check_va_acquired()?;
+     let block = check_cl_bool(blocking_write).ok_or(CL_INVALID_VALUE)?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+     let pixel_size = i.image_format.pixel_size().unwrap() as usize;
+@@ -2091,7 +2101,9 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let src_image = Image::arc_from_raw(src_image)?;
++    src_image.check_va_acquired()?;
+     let dst_image = Image::arc_from_raw(dst_image)?;
++    dst_image.check_va_acquired()?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+     // CL_INVALID_CONTEXT if the context associated with command_queue, src_image and dst_image are not the same
+@@ -2165,6 +2177,7 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let i = Image::arc_from_raw(image)?;
++    i.check_va_acquired()?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+     // CL_INVALID_CONTEXT if the context associated with command_queue and image are not the same
+@@ -2238,6 +2251,7 @@
+     let q = Queue::arc_from_raw(command_queue)?;
+     let src = Buffer::arc_from_raw(src_buffer)?;
+     let dst = Image::arc_from_raw(dst_image)?;
++    dst.check_va_acquired()?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+     // CL_INVALID_CONTEXT if the context associated with command_queue, src_buffer and dst_image
+@@ -2302,6 +2316,7 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let src = Image::arc_from_raw(src_image)?;
++    src.check_va_acquired()?;
+     let dst = Buffer::arc_from_raw(dst_buffer)?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+@@ -2370,6 +2385,7 @@
+ ) -> CLResult<*mut ::std::os::raw::c_void> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let i = Image::arc_from_raw(image)?;
++    i.check_va_acquired()?;
+     let block = check_cl_bool(blocking_map).ok_or(CL_INVALID_VALUE)?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+@@ -2475,6 +2491,7 @@
+ ) -> CLResult<()> {
+     let q = Queue::arc_from_raw(command_queue)?;
+     let m = MemBase::arc_from_raw(memobj)?;
++    m.check_va_acquired()?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+
+     // CL_INVALID_CONTEXT if context associated with command_queue and memobj are not the same
+@@ -2520,6 +2537,9 @@
+     let q = Queue::arc_from_raw(command_queue)?;
+     let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+     let bufs = MemBase::refs_from_arr(mem_objects, num_mem_objects)?;
++    for b in &bufs {
++        b.check_va_acquired()?;
++    }
+
+     // CL_INVALID_VALUE if num_mem_objects is zero or if mem_objects is NULL.
+     if bufs.is_empty() {
+@@ -3458,6 +3478,220 @@
+     )
+ }
+
++#[cl_entrypoint(clCreateFromVA_APIMediaSurfaceINTEL)]
++fn create_from_va_surface(
++    context: cl_context,
++    flags: cl_mem_flags,
++    surface: *mut u32,
++    plane: cl_uint,
++) -> CLResult<cl_mem> {
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++
++    let c = Context::arc_from_raw(context)?;
++    let display = c.va_display;
++    if display == 0 || surface.is_null() {
++        return Err(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL);
++    }
++    let flags = u32::try_from(flags).map_err(|_| CL_INVALID_VALUE)?;
++    if plane > 1
++        || !matches!(
++            flags,
++            0 | CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY | CL_MEM_READ_WRITE
++        )
++    {
++        return Err(CL_INVALID_VALUE);
++    }
++    let flags = if flags == 0 { CL_MEM_READ_WRITE } else { flags };
++    // SAFETY: this argument points at a VASurfaceID during this call.
++    let id = unsafe { *surface };
++    let plane_info = VaPlane::new(display, id, plane, surface as usize)?;
++    let mut out = std::mem::MaybeUninit::<mesa_rust_gen::rusticl_va_plane>::uninit();
++    // SAFETY: the context validated the display and the caller owns the VA surface.
++    let result = unsafe {
++        mesa_rust_gen::rusticl_va_export(
++            display as *mut _,
++            id,
++            plane,
++            flags != CL_MEM_WRITE_ONLY,
++            flags != CL_MEM_READ_ONLY,
++            out.as_mut_ptr(),
++        )
++    };
++    match result {
++        -1 => return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR),
++        0 => {}
++        _ => return Err(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL),
++    }
++    // SAFETY: successful export transfers one fd to us. Zink takes its own
++    // reference on import, so close the exported copy even if creation fails.
++    let va = unsafe { out.assume_init() };
++    let fd = unsafe { OwnedFd::from_raw_fd(va.fd) };
++    let format = cl_image_format {
++        image_channel_order: if plane == 0 { CL_R } else { CL_RG },
++        image_channel_data_type: if va.ten {
++            CL_UNORM_INT16
++        } else {
++            CL_UNORM_INT8
++        },
++    };
++    let desc = cl_image_desc {
++        image_type: CL_MEM_OBJECT_IMAGE2D,
++        image_width: va.width as usize,
++        image_height: va.height as usize,
++        image_row_pitch: va.stride as usize,
++        ..Default::default()
++    };
++    let dev = c.devs[0];
++    if desc.image_width > dev.caps.image_2d_size as usize
++        || desc.image_height > dev.caps.image_2d_size as usize
++        || !dev
++            .formats
++            .get(&format)
++            .and_then(|f| f.get(&CL_MEM_OBJECT_IMAGE2D))
++            .is_some_and(|f| *f & flags as u64 == flags as u64)
++    {
++        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
++    }
++    let image = MemBase::new_image(
++        c,
++        None,
++        flags.into(),
++        &format,
++        desc,
++        (1 << (plane + va.ten as u32)) as u8,
++        ptr::null_mut(),
++        MultiValProperties::default(),
++        Some((plane_info, fd.as_raw_fd(), va.offset)),
++    )
++    .map_err(|e| {
++        if e == CL_INVALID_PROPERTY {
++            CL_INVALID_IMAGE_FORMAT_DESCRIPTOR
++        } else {
++            e
++        }
++    })?;
++    Ok(image.into_cl())
++}
++
++fn transfer_va(
++    command_queue: cl_command_queue,
++    num_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++    acquire: bool,
++) -> CLResult<()> {
++    let q = Queue::arc_from_raw(command_queue)?;
++    let display = q.context.va_display;
++    if display == 0 {
++        return Err(CL_INVALID_CONTEXT);
++    }
++    if (num_objects == 0) != mem_objects.is_null() {
++        return Err(CL_INVALID_VALUE);
++    }
++    let objects = Arc::new(MemBase::arcs_from_arr(mem_objects, num_objects)?);
++    for obj in objects.iter() {
++        if obj.context != q.context {
++            return Err(CL_INVALID_CONTEXT);
++        }
++        if obj.va_plane.is_none() {
++            return Err(CL_INVALID_MEM_OBJECT);
++        }
++    }
++    let deps = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
++    let auto = q
++        .context
++        .properties
++        .get(&(CL_CONTEXT_INTEROP_USER_SYNC as cl_context_properties))
++        .copied()
++        .unwrap_or(0)
++        == 0;
++    VaPlane::transfer(&objects, acquire)?;
++    let queued = Arc::clone(&objects);
++    let cmd = if acquire {
++        CL_COMMAND_ACQUIRE_VA_API_MEDIA_SURFACES_INTEL
++    } else {
++        CL_COMMAND_RELEASE_VA_API_MEDIA_SURFACES_INTEL
++    };
++    // Before returning ownership to VA, complete CL access unless the
++    // caller opted into explicit event synchronization.
++    let result = create_and_queue(
++        q,
++        cmd,
++        deps,
++        event,
++        auto && !acquire,
++        Box::new(move |_, ctx| {
++            if acquire && auto {
++                let mut last = None;
++                for obj in queued.iter() {
++                    let id = obj.va_plane.as_ref().unwrap().id;
++                    if last != Some(id) {
++                        // SAFETY: the VA display and surface must outlive all shares.
++                        if !unsafe { mesa_rust_gen::rusticl_va_sync(display as *mut _, id) } {
++                            return Err(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL);
++                        }
++                        last = Some(id);
++                    }
++                }
++            }
++            ctx.memory_barrier(mesa_rust_gen::PIPE_BARRIER_ALL);
++            if !acquire {
++                for obj in queued.iter() {
++                    let res = obj.get_res_for_access(ctx, mesa_rust::pipe::context::RWFlags::RD)?;
++                    ctx.flush_external(res);
++                }
++            }
++            Ok(())
++        }),
++    );
++    if result.is_err() {
++        let _ = VaPlane::transfer(&objects, !acquire);
++    }
++    result
++}
++
++#[cl_entrypoint(clEnqueueAcquireVA_APIMediaSurfacesINTEL)]
++fn enqueue_acquire_va_surfaces(
++    command_queue: cl_command_queue,
++    num_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++) -> CLResult<()> {
++    transfer_va(
++        command_queue,
++        num_objects,
++        mem_objects,
++        num_events_in_wait_list,
++        event_wait_list,
++        event,
++        true,
++    )
++}
++
++#[cl_entrypoint(clEnqueueReleaseVA_APIMediaSurfacesINTEL)]
++fn enqueue_release_va_surfaces(
++    command_queue: cl_command_queue,
++    num_objects: cl_uint,
++    mem_objects: *const cl_mem,
++    num_events_in_wait_list: cl_uint,
++    event_wait_list: *const cl_event,
++    event: *mut cl_event,
++) -> CLResult<()> {
++    transfer_va(
++        command_queue,
++        num_objects,
++        mem_objects,
++        num_events_in_wait_list,
++        event_wait_list,
++        event,
++        false,
++    )
++}
++
+ fn enqueue_external(
+     command_queue: cl_command_queue,
+     num_mem_objects: cl_uint,
+--- a/src/gallium/frontends/rusticl/api/icd.rs
++++ b/src/gallium/frontends/rusticl/api/icd.rs
+@@ -537,6 +537,12 @@
+         // cl_khr_create_command_queue
+         "clCreateCommandQueueWithPropertiesKHR" => cl_ext_func!(clCreateCommandQueueWithProperties: clCreateCommandQueueWithPropertiesKHR_fn),
+
++        // cl_intel_va_api_media_sharing
++        "clGetDeviceIDsFromVA_APIMediaAdapterINTEL" => cl_ext_func!(clGetDeviceIDsFromVA_APIMediaAdapterINTEL: clGetDeviceIDsFromVA_APIMediaAdapterINTEL_fn),
++        "clCreateFromVA_APIMediaSurfaceINTEL" => cl_ext_func!(clCreateFromVA_APIMediaSurfaceINTEL: clCreateFromVA_APIMediaSurfaceINTEL_fn),
++        "clEnqueueAcquireVA_APIMediaSurfacesINTEL" => cl_ext_func!(clEnqueueAcquireVA_APIMediaSurfacesINTEL: clEnqueueAcquireVA_APIMediaSurfacesINTEL_fn),
++        "clEnqueueReleaseVA_APIMediaSurfacesINTEL" => cl_ext_func!(clEnqueueReleaseVA_APIMediaSurfacesINTEL: clEnqueueReleaseVA_APIMediaSurfacesINTEL_fn),
++
+         // cl_khr_external_memory
+         "clEnqueueAcquireExternalMemObjectsKHR" => cl_ext_func!(clEnqueueAcquireExternalMemObjectsKHR: clEnqueueAcquireExternalMemObjectsKHR_fn),
+         "clEnqueueReleaseExternalMemObjectsKHR" => cl_ext_func!(clEnqueueReleaseExternalMemObjectsKHR: clEnqueueReleaseExternalMemObjectsKHR_fn),
+--- a/src/gallium/frontends/rusticl/api/kernel.rs
++++ b/src/gallium/frontends/rusticl/api/kernel.rs
+@@ -712,6 +712,13 @@
+     }
+
+     // CL_INVALID_KERNEL_ARGS if the kernel argument values have not been specified.
++    if q.context.va_display != 0 {
++        for arg in k.arg_values().iter().flatten() {
++            if let KernelArgValue::Image(image) = arg {
++                image.upgrade().ok_or(CL_INVALID_MEM_OBJECT)?.check_va_acquired()?;
++            }
++        }
++    }
+     if k.arg_values().iter().any(|v| v.is_none()) {
+         return Err(CL_INVALID_KERNEL_ARGS);
+     }
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -116,6 +116,7 @@
+         HashMap<&'static Device, TrackedPointers<cl_mem_device_address_ext, TrackedBDAAlloc>>,
+     >,
+     svm: Mutex<SVMContext>,
++    pub va_display: usize,
+     pub gl_ctx_manager: Option<GLCtxManager>,
+     pub worker_queue: util::queue::Queue,
+ }
+@@ -134,6 +135,10 @@
+         Arc::new(Self {
+             base: CLObjectBase::new(RusticlTypes::Context),
+             devs: devs,
++            va_display: properties
++                .get(&(CL_CONTEXT_VA_API_DISPLAY_INTEL as cl_context_properties))
++                .copied()
++                .unwrap_or(0) as usize,
+             properties: properties,
+             dtors: Mutex::new(Vec::new()),
+             bda_ptrs: Mutex::new(HashMap::new()),
+@@ -650,6 +655,7 @@
+                 .screen()
+                 .resource_import_dmabuf(
+                     handle,
++                    0,
+                     modifier,
+                     target,
+                     pipe_format,
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -672,6 +672,7 @@
+
+         if self.is_gl_sharing_supported() {
+             add_ext(1, 0, 0, "cl_khr_gl_sharing");
++            add_ext(0, 0, 0, "cl_intel_va_api_media_sharing");
+             add_ext(1, 0, 1, "cl_khr_external_memory");
+             add_ext(1, 0, 0, "cl_khr_external_memory_dma_buf");
+             add_ext(1, 0, 0, "cl_khr_external_memory_opaque_fd");
+--- a/src/gallium/frontends/rusticl/core/memory.rs
++++ b/src/gallium/frontends/rusticl/core/memory.rs
+@@ -594,6 +594,83 @@
+             Self::Buffer(b) => b.unmap(ptr),
+             Self::Image(i) => i.unmap(ptr),
+         }
++    }
++}
++
++// The VA API identifies allocations by display and surface ID. It is the
++// application's responsibility to keep both alive through clReleaseMemObject.
++// Return the original argument pointer for info queries, but never follow it
++// after creation (it need not stay valid).
++pub struct VaPlane {
++    pub display: usize,
++    pub id: u32,
++    pub plane: u32,
++    pub original: usize,
++}
++
++type VaKey = (usize, u32, u32);
++static VA_PLANES: Mutex<Vec<(VaKey, bool)>> = Mutex::new(Vec::new());
++
++impl VaPlane {
++    fn key(&self) -> VaKey {
++        (self.display, self.id, self.plane)
++    }
++
++    pub fn new(display: usize, id: u32, plane: u32, original: usize) -> CLResult<Self> {
++        let mut planes = VA_PLANES.lock().unwrap();
++        let key = (display, id, plane);
++        if planes.iter().any(|(k, _)| *k == key) {
++            return Err(CL_INVALID_VA_API_MEDIA_SURFACE_INTEL);
++        }
++        planes.push((key, false));
++        Ok(Self {
++            display,
++            id,
++            plane,
++            original,
++        })
++    }
++
++    pub fn transfer(objects: &[Mem], acquire: bool) -> CLResult<()> {
++        // A failed batch must leave the entire input list untouched.
++        let mut planes = VA_PLANES.lock().unwrap();
++        let mut indices = Vec::with_capacity(objects.len());
++        for obj in objects {
++            let va = obj.va_plane.as_ref().ok_or(CL_INVALID_MEM_OBJECT)?;
++            let index = planes
++                .iter()
++                .position(|(k, _)| *k == va.key())
++                .ok_or(CL_INVALID_MEM_OBJECT)?;
++            if planes[index].1 == acquire || indices.contains(&index) {
++                return Err(if acquire {
++                    CL_VA_API_MEDIA_SURFACE_ALREADY_ACQUIRED_INTEL
++                } else {
++                    CL_VA_API_MEDIA_SURFACE_NOT_ACQUIRED_INTEL
++                });
++            }
++            indices.push(index);
++        }
++        for i in indices {
++            planes[i].1 = acquire;
++        }
++        Ok(())
++    }
++}
++
++impl Drop for VaPlane {
++    fn drop(&mut self) {
++        VA_PLANES.lock().unwrap().retain(|(k, _)| *k != self.key());
++    }
++}
++
++impl MemBase {
++    pub fn check_va_acquired(&self) -> CLResult<()> {
++        if let Some(va) = &self.va_plane {
++            if !VA_PLANES.lock().unwrap().contains(&(va.key(), true)) {
++                return Err(CL_VA_API_MEDIA_SURFACE_NOT_ACQUIRED_INTEL);
++            }
++        }
++        Ok(())
+     }
+ }
+
+@@ -630,6 +707,7 @@
+     pub size: usize,
+     pub props: MultiValProperties<cl_mem_properties>,
+     pub cbs: Mutex<Vec<MemCB>>,
++    pub va_plane: Option<VaPlane>,
+     pub gl_obj: Option<GLObject>,
+     alloc: Allocation,
+ }
+@@ -848,6 +926,7 @@
+             let dev = context.devs[0];
+             let res = dev.screen().resource_import_dmabuf(
+                 fd as u32,
++                0,
+                 0, // DRM_FORMAT_MOD_LINEAR
+                 pipe_texture_target::PIPE_BUFFER,
+                 pipe_format::PIPE_FORMAT_NONE,
+@@ -919,6 +998,7 @@
+                 flags: flags,
+                 size: size,
+                 props: props,
++                va_plane: None,
+                 gl_obj: None,
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: alloc,
+@@ -956,6 +1036,7 @@
+                 flags: flags,
+                 size: size,
+                 props: MultiValProperties::default(),
++                va_plane: None,
+                 gl_obj: None,
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: Allocation::new_sub(Mem::Buffer(parent), offset),
+@@ -974,6 +1055,7 @@
+         image_elem_size: u8,
+         mut host_ptr: *mut c_void,
+         props: MultiValProperties<cl_mem_properties>,
++        va: Option<(VaPlane, i32, u32)>,
+     ) -> CLResult<Arc<Image>> {
+         // we have to sanitize the image_desc a little for internal use
+         let mut api_image_desc = image_desc;
+@@ -997,7 +1079,8 @@
+             ResourceType::Normal
+         };
+
+-        let alloc = if let Some(fd) = dma_buf(&props) {
++        let external = dma_buf(&props).or_else(|| va.as_ref().map(|v| v.1));
++        let alloc = if let Some(fd) = external {
+             let dev = context.devs[0];
+             let format = image_format.to_pipe_format().ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
+             let target = cl_mem_type_to_texture_target(image_desc.image_type);
+@@ -1005,6 +1088,7 @@
+                 & CL_MEM_WRITE_ONLY != 0;
+             let res = dev.screen().resource_import_dmabuf(
+                 fd as u32,
++                va.as_ref().map_or(0, |v| v.2),
+                 0, // DRM_FORMAT_MOD_LINEAR
+                 target,
+                 format,
+@@ -1073,6 +1157,7 @@
+                 flags: flags,
+                 size: image_desc.pixels() * image_format.pixel_size().unwrap() as usize,
+                 props: props,
++                va_plane: va.map(|v| v.0),
+                 gl_obj: None,
+                 cbs: Mutex::new(Vec::new()),
+                 alloc: alloc,
+@@ -1173,6 +1258,7 @@
+             flags: flags,
+             size: gl_mem_props.size(),
+             props: MultiValProperties::default(),
++            va_plane: None,
+             gl_obj: Some(GLObject {
+                 props: export_in,
+                 shadow_map: shadow_map,
+--- a/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
+@@ -356,6 +356,7 @@
+     pub fn resource_import_dmabuf(
+         &self,
+         handle: u32,
++        offset: u32,
+         modifier: u64,
+         target: pipe_texture_target,
+         format: pipe_format,
+@@ -370,6 +371,7 @@
+         let mut handle = winsys_handle {
+             type_: WINSYS_HANDLE_TYPE_FD,
+             handle: handle,
++            offset: offset,
+             modifier: modifier,
+             format: format as u64,
+             stride: stride,
+--- a/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
++++ b/src/gallium/frontends/rusticl/rusticl_mesa_bindings.h
+@@ -39,6 +39,91 @@
+
+ #include "rusticl_nir.h"
+
++// Optional VA connection. Resolve only an already loaded VA library, so
++// OpenCL-only programs do not load libva or any of its display frontends.
++#include <dlfcn.h>
++#include <va/va.h>
++#include <va/va_drmcommon.h>
++
++struct rusticl_va_plane {
++   int fd;
++   uint32_t width, height, stride, offset;
++   bool ten;
++};
++
++static inline bool
++rusticl_va_matches(void *display)
++{
++   if (!display || (uintptr_t)display < 4096)
++      return false;
++   void *va = dlopen("libva.so.2", RTLD_LOCAL | RTLD_LAZY | RTLD_NOLOAD);
++   if (!va)
++      return false;
++   __typeof__(&vaDisplayIsValid) valid = dlsym(va, "vaDisplayIsValid");
++   __typeof__(&vaQueryVendorString) vendor = dlsym(va, "vaQueryVendorString");
++   const char *name = valid && vendor && valid(display) ? vendor(display) : NULL;
++   bool ok = name && !strncmp(name, "Mojito VA-API ", sizeof("Mojito VA-API ") - 1);
++   dlclose(va);
++   return ok;
++}
++
++static inline bool
++rusticl_va_sync(void *display, uint32_t id)
++{
++   void *va = dlopen("libva.so.2", RTLD_LOCAL | RTLD_LAZY | RTLD_NOLOAD);
++   if (!va)
++      return false;
++   __typeof__(&vaSyncSurface) sync = dlsym(va, "vaSyncSurface");
++   bool ok = sync && sync(display, id) == VA_STATUS_SUCCESS;
++   dlclose(va);
++   return ok;
++}
++
++static inline int
++rusticl_va_export(void *display, uint32_t id, unsigned plane, bool read, bool write,
++                  struct rusticl_va_plane *out)
++{
++   if (plane > 1)
++      return VA_STATUS_ERROR_INVALID_PARAMETER;
++   void *va = dlopen("libva.so.2", RTLD_LOCAL | RTLD_LAZY | RTLD_NOLOAD);
++   if (!va)
++      return VA_STATUS_ERROR_INVALID_DISPLAY;
++   __typeof__(&vaExportSurfaceHandle) share = dlsym(va, "vaExportSurfaceHandle");
++   VADRMPRIMESurfaceDescriptor desc = {0};
++   uint32_t flags = VA_EXPORT_SURFACE_COMPOSED_LAYERS |
++                    (read ? VA_EXPORT_SURFACE_READ_ONLY : 0) |
++                    (write ? VA_EXPORT_SURFACE_WRITE_ONLY : 0);
++   VAStatus result = share ? share(display, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                    flags, &desc) : VA_STATUS_ERROR_UNIMPLEMENTED;
++   dlclose(va);
++   if (result != VA_STATUS_SUCCESS)
++      return result;
++
++   if (desc.num_objects != 1 || desc.num_layers != 1 ||
++       desc.objects[0].drm_format_modifier != 0 || desc.layers[0].num_planes != 2 ||
++       desc.layers[0].object_index[plane] != 0 ||
++       (desc.fourcc != VA_FOURCC_NV12 && desc.fourcc != VA_FOURCC_P010)) {
++      for (unsigned i = 0; i < MIN2(desc.num_objects, ARRAY_SIZE(desc.objects)); i++)
++         close(desc.objects[i].fd);
++      return -1;
++   }
++
++   out->fd = desc.objects[0].fd;
++   out->ten = desc.fourcc == VA_FOURCC_P010;
++   out->width = (desc.width + plane) >> plane;
++   out->height = (desc.height + plane) >> plane;
++   out->offset = desc.layers[0].offset[plane];
++   out->stride = desc.layers[0].pitch[plane];
++   uint64_t end = (uint64_t)out->offset + (uint64_t)out->height * out->stride;
++   if (!out->width || !out->height || end > desc.objects[0].size ||
++       out->stride < ((uint64_t)out->width << (out->ten + plane)) ||
++       out->stride >= (1u << 21)) {
++      close(out->fd);
++      return -1;
++   }
++   return VA_STATUS_SUCCESS;
++}
++
+ // On this kernel DMA-BUFs have anonymous inodes, a fixed size, and a
+ // "/dmabuf:" link. Do not issue arbitrary ioctls on the application's fd.
+ #include <sys/stat.h>
+--- a/src/gallium/frontends/rusticl/rusticl_opencl_bindings.h
++++ b/src/gallium/frontends/rusticl/rusticl_opencl_bindings.h
+@@ -13,6 +13,7 @@
+ #include "GL/mesa_glinterop.h"
+
+ /* We include custom vendor headers last */
++#include "CL/cl_va_api_media_sharing_intel.h"
+ #include "CL_intel/cl_ext_private.h"
+
+ #define DECL_CL_STRUCT(name) struct name { const cl_icd_dispatch *dispatch; }

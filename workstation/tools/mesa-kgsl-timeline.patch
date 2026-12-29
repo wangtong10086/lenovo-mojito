@@ -1,0 +1,397 @@
+Implement Linux KGSL OPAQUE_FD timeline sharing only on actual fd transfer.
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -66,6 +66,7 @@
+    mtx_t mutex;
+    struct u_cnd_monotonic cond;
+
++   struct kgsl_timeline_relay *relay;
+    uint64_t highest_past;
+    uint64_t highest_pending;
+
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -24,6 +24,13 @@
+ #include "vk_sync_timeline.h"
+
+ #include <inttypes.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+
+ #include "util/os_time.h"
+ #include "util/timespec.h"
+@@ -138,6 +145,127 @@
+ vk_sync_timeline_gc_locked(struct vk_device *device,
+                            struct vk_sync_timeline_state *state,
+                            bool drain);
++
++/* OPAQUE_FD transport for a Linux emulated timeline.  This is enabled only
++ * by the private KGSL sync type.  Creating an exportable semaphore does not
++ * allocate an fd, page or thread.  Only actual export/import gets a relay.
++ * The shared page contains no process-local objects or trusted sizes.  A
++ * value is published only after the real GPU point has completed, or after
++ * a host signal.  Local GPU waits still use the original KGSL fences.
++ */
++#define KGSL_TIMELINE_TAG 0x4b47544c00000001ull
++#define KGSL_TIMELINE_SEALS (F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
++struct kgsl_timeline_page {
++   uint64_t tag;
++   uint64_t completed;
++   uint32_t sequence;
++};
++
++struct kgsl_timeline_relay {
++   struct kgsl_timeline_page *page;
++   struct vk_device *device;
++   int fd;
++   thrd_t thread;
++   uint64_t flush_at;
++   bool stop, failed;
++};
++
++static uint64_t
++timeline_completed(const struct vk_sync_timeline_state *state)
++{
++   if (!state->relay)
++      return state->highest_past;
++   uint64_t remote = __atomic_load_n(&state->relay->page->completed, __ATOMIC_ACQUIRE);
++   return MAX2(state->highest_past, remote);
++}
++
++static void
++timeline_wake(struct kgsl_timeline_page *page)
++{
++   __atomic_add_fetch(&page->sequence, 1, __ATOMIC_RELEASE);
++   syscall(SYS_futex, &page->sequence, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
++}
++
++static void
++timeline_publish(struct vk_sync_timeline_state *state)
++{
++   if (!state->relay)
++      return;
++   struct kgsl_timeline_page *page = state->relay->page;
++   uint64_t old = __atomic_load_n(&page->completed, __ATOMIC_ACQUIRE);
++   while (old < state->highest_past) {
++      if (__atomic_compare_exchange_n(&page->completed, &old,
++                                      state->highest_past, false,
++                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++         timeline_wake(page);
++         return;
++      }
++   }
++}
++
++/* FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline. */
++static VkResult
++timeline_sleep(struct vk_sync_timeline_state *state, uint32_t expected,
++               uint64_t deadline)
++{
++   struct kgsl_timeline_page *page = state->relay->page;
++   struct timespec timeout;
++   if (deadline != UINT64_MAX)
++      timespec_from_nsec(&timeout, deadline);
++   mtx_unlock(&state->mutex);
++   int ret = syscall(SYS_futex, &page->sequence, FUTEX_WAIT_BITSET, expected,
++                     deadline == UINT64_MAX ? NULL : &timeout,
++                     NULL, FUTEX_BITSET_MATCH_ANY);
++   int err = errno;
++   mtx_lock(&state->mutex);
++   if (ret == 0 || err == EAGAIN || err == EINTR)
++      return VK_SUCCESS;
++   return err == ETIMEDOUT ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++}
++
++static VkResult
++timeline_shared_wait(struct vk_sync_timeline_state *state, uint64_t value,
++                     enum vk_sync_wait_flags flags, uint64_t deadline)
++{
++   struct kgsl_timeline_relay *relay = state->relay;
++   for (;;) {
++      uint32_t seq = __atomic_load_n(&relay->page->sequence, __ATOMIC_ACQUIRE);
++      if (relay->failed)
++         return VK_ERROR_DEVICE_LOST;
++      if (timeline_completed(state) >= value)
++         return VK_SUCCESS;
++      if (flags & VK_SYNC_WAIT_PENDING) {
++         if (state->highest_pending >= value)
++            return VK_SUCCESS;
++         /* A future signal from a peer process cannot call vk_device_flush
++          * in this process. Wake the deferred queues when it arrives. */
++         if (!relay->flush_at || value < relay->flush_at)
++            relay->flush_at = value;
++      }
++      if (deadline == 0)
++         return VK_TIMEOUT;
++      VkResult result = timeline_sleep(state, seq, deadline);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++}
++
++static void
++timeline_detach_locked(struct vk_sync_timeline_state *state)
++{
++   struct kgsl_timeline_relay *relay = state->relay;
++   if (!relay)
++      return;
++   relay->stop = true;
++   timeline_wake(relay->page);
++   mtx_unlock(&state->mutex);
++   thrd_join(relay->thread, NULL);
++   mtx_lock(&state->mutex);
++   state->relay = NULL;
++   munmap(relay->page, sizeof(*relay->page));
++   close(relay->fd);
++   free(relay);
++}
+
+ static void
+ vk_sync_timeline_finish(struct vk_device *device,
+@@ -154,6 +282,7 @@
+     */
+    mtx_lock(&state->mutex);
+    vk_sync_timeline_gc_locked(device, state, true);
++   timeline_detach_locked(state);
+    assert(list_is_empty(&state->pending_points));
+    mtx_unlock(&state->mutex);
+
+@@ -321,6 +450,7 @@
+
+    assert(state->highest_past < point->value);
+    state->highest_past = point->value;
++   timeline_publish(state);
+
+    point->pending = false;
+    list_del(&point->link);
+@@ -391,6 +521,8 @@
+     */
+    point->pending = true;
+    list_addtail(&point->link, &state->pending_points);
++   if (state->relay)
++      timeline_wake(state->relay->page);
+
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+
+@@ -408,7 +540,7 @@
+                                   uint64_t wait_value,
+                                   struct vk_sync_timeline_point **point_out)
+ {
+-   if (state->highest_past >= wait_value) {
++   if (timeline_completed(state) >= wait_value) {
+       /* Nothing to wait on */
+       *point_out = NULL;
+       return VK_SUCCESS;
+@@ -451,7 +583,7 @@
+    if (unlikely(result != VK_SUCCESS))
+       return result;
+
+-   if (unlikely(value <= state->highest_past)) {
++   if (unlikely(value <= timeline_completed(state))) {
+       return vk_device_set_lost(device, "Timeline values must only ever "
+                                         "strictly increase.");
+    }
+@@ -459,6 +591,7 @@
+    assert(list_is_empty(&state->pending_points));
+    assert(state->highest_pending == state->highest_past);
+    state->highest_pending = state->highest_past = value;
++   timeline_publish(state);
+
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+    if (ret == thrd_error)
+@@ -490,14 +623,10 @@
+
+    mtx_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_gc_locked(device, state, true);
+-   mtx_unlock(&state->mutex);
+-
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+-   *value = state->highest_past;
+-
+-   return VK_SUCCESS;
++   if (result == VK_SUCCESS)
++      *value = timeline_completed(state);
++   mtx_unlock(&state->mutex);
++   return result;
+ }
+
+ static VkResult
+@@ -514,6 +643,8 @@
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++      if (state->relay)
++         return timeline_shared_wait(state, wait_value, wait_flags, abs_timeout_ns);
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
+       if (ret == thrd_timedout)
+@@ -573,6 +704,151 @@
+    mtx_unlock(&state->mutex);
+
+    return result;
++}
++
++static int
++timeline_relay_main(void *arg)
++{
++   struct vk_sync_timeline_state *state = arg;
++   mtx_lock(&state->mutex);
++   struct kgsl_timeline_relay *relay = state->relay;
++   struct vk_device *device = relay->device;
++   while (!relay->stop) {
++      uint32_t seq = __atomic_load_n(&relay->page->sequence, __ATOMIC_ACQUIRE);
++      VkResult result;
++      if (relay->flush_at && (timeline_completed(state) >= relay->flush_at ||
++                              state->highest_pending >= relay->flush_at)) {
++         relay->flush_at = 0;
++         mtx_unlock(&state->mutex);
++         result = vk_device_flush(device);
++         mtx_lock(&state->mutex);
++      } else if (!list_is_empty(&state->pending_points)) {
++         struct vk_sync_timeline_point *point = vk_sync_timeline_first_point(state);
++         vk_sync_timeline_ref_point_locked(point);
++         mtx_unlock(&state->mutex);
++         result = vk_sync_wait(device, &point->sync, 0, VK_SYNC_WAIT_COMPLETE,
++                               os_time_get_absolute_timeout(100000000));
++         mtx_lock(&state->mutex);
++         if (result == VK_SUCCESS)
++            vk_sync_timeline_complete_point_locked(device, state, point);
++         vk_sync_timeline_unref_point_locked(device, state, point);
++      } else {
++         /* No polling and no timeout while idle. */
++         result = timeline_sleep(state, seq, UINT64_MAX);
++      }
++      if (result != VK_SUCCESS && result != VK_TIMEOUT) {
++         relay->failed = true;
++         timeline_wake(relay->page);
++         break;
++      }
++   }
++   mtx_unlock(&state->mutex);
++   return 0;
++}
++
++static VkResult
++timeline_attach_locked(struct vk_device *device, struct vk_sync_timeline_state *state,
++                       int fd, bool importing)
++{
++   struct stat st;
++   if (fcntl(fd, F_GET_SEALS) != KGSL_TIMELINE_SEALS ||
++       fstat(fd, &st) || !S_ISREG(st.st_mode) ||
++       st.st_size != sizeof(struct kgsl_timeline_page))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   struct kgsl_timeline_relay *relay = calloc(1, sizeof(*relay));
++   if (!relay)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   relay->device = device;
++   relay->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++   if (relay->fd < 0) {
++      free(relay);
++      return VK_ERROR_TOO_MANY_OBJECTS;
++   }
++   relay->page = mmap(NULL, sizeof(*relay->page), PROT_READ | PROT_WRITE,
++                      MAP_SHARED, relay->fd, 0);
++   if (relay->page == MAP_FAILED)
++      goto invalid;
++   if (importing) {
++      if (__atomic_load_n(&relay->page->tag, __ATOMIC_ACQUIRE) != KGSL_TIMELINE_TAG)
++         goto invalid;
++      state->highest_past = state->highest_pending =
++         __atomic_load_n(&relay->page->completed, __ATOMIC_ACQUIRE);
++   } else {
++      __atomic_store_n(&relay->page->completed, state->highest_past, __ATOMIC_RELEASE);
++      __atomic_store_n(&relay->page->tag, KGSL_TIMELINE_TAG, __ATOMIC_RELEASE);
++   }
++
++   state->relay = relay;
++   if (thrd_create(&relay->thread, timeline_relay_main, state) != thrd_success) {
++      state->relay = NULL;
++      munmap(relay->page, sizeof(*relay->page));
++      close(relay->fd);
++      free(relay);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   u_cnd_monotonic_broadcast(&state->cond);
++   return VK_SUCCESS;
++
++invalid:
++   if (relay->page != MAP_FAILED)
++      munmap(relay->page, sizeof(*relay->page));
++   close(relay->fd);
++   free(relay);
++   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++}
++
++static VkResult
++timeline_export_opaque(struct vk_device *device, struct vk_sync *sync, int *out)
++{
++   struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
++   VkResult result = VK_SUCCESS;
++   mtx_lock(&state->mutex);
++   if (state->relay) {
++      int dup = fcntl(state->relay->fd, F_DUPFD_CLOEXEC, 0);
++      if (dup < 0)
++         result = VK_ERROR_TOO_MANY_OBJECTS;
++      else
++         *out = dup;
++   } else {
++      int fd = memfd_create("mesa-kgsl-timeline", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++      if (fd < 0) {
++         result = VK_ERROR_TOO_MANY_OBJECTS;
++      } else {
++         if (ftruncate(fd, sizeof(struct kgsl_timeline_page)) ||
++             fcntl(fd, F_ADD_SEALS, KGSL_TIMELINE_SEALS))
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         else
++            result = timeline_attach_locked(device, state, fd, false);
++         if (result != VK_SUCCESS)
++            close(fd);
++         else
++            *out = fd;
++      }
++   }
++   mtx_unlock(&state->mutex);
++   return result;
++}
++
++static VkResult
++timeline_import_opaque(struct vk_device *device, struct vk_sync *sync, int fd)
++{
++   /* Construct the replacement before dropping the old permanent payload.
++    * vk_common_ImportSemaphoreFdKHR consumes the caller's fd on success. */
++   struct vk_sync_timeline replacement = { .sync = *sync };
++   VkResult result = vk_sync_timeline_init(device, &replacement.sync, 0);
++   if (result != VK_SUCCESS)
++      return result;
++   mtx_lock(&replacement.state->mutex);
++   result = timeline_attach_locked(device, replacement.state, fd, true);
++   mtx_unlock(&replacement.state->mutex);
++   if (result != VK_SUCCESS) {
++      vk_sync_timeline_finish(device, &replacement.sync);
++      return result;
++   }
++   vk_sync_timeline_finish(device, sync);
++   to_vk_sync_timeline(sync)->state = replacement.state;
++   return VK_SUCCESS;
+ }
+
+ struct vk_sync_timeline_type
+@@ -592,6 +868,10 @@
+          .signal = vk_sync_timeline_signal,
+          .get_value = vk_sync_timeline_get_value,
+          .wait = vk_sync_timeline_wait,
++         .import_opaque_fd = point_sync_type->opaque_fd_semaphore_only ?
++                             timeline_import_opaque : NULL,
++         .export_opaque_fd = point_sync_type->opaque_fd_semaphore_only ?
++                             timeline_export_opaque : NULL,
+       },
+       .point_sync_type = point_sync_type,
+    };

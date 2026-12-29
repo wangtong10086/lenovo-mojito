@@ -1,0 +1,3924 @@
+diff --git a/quickstep/res/layout/icon_app_chip_view.xml b/quickstep/res/layout/icon_app_chip_view.xml
+index 76f4cc9979734495bd8d976e1d201d8c013c448c..03a619370e334fe9bea7dfa654a68f7c8ac992c7 100644
+--- a/quickstep/res/layout/icon_app_chip_view.xml
++++ b/quickstep/res/layout/icon_app_chip_view.xml
+@@ -52,10 +52,12 @@
+         android:focusable="false"
+         android:importantForAccessibility="no" />
+ 
++    <!-- The chip already has this fixed height. Keep the baseline centered
++         when the recycled title switches between blank and fallback fonts. -->
+     <TextView
+         android:id="@+id/icon_title"
+         android:layout_width="wrap_content"
+-        android:layout_height="wrap_content"
++        android:layout_height="@dimen/task_thumbnail_icon_menu_expanded_height"
+         android:gravity="start|center_vertical"
+         android:maxLines="1"
+         android:singleLine="true"
+@@ -76,4 +78,4 @@
+         android:src="@drawable/ic_chevron_down"
+         android:importantForAccessibility="no" />
+ 
+-</com.android.quickstep.views.IconAppChipView>
+\ No newline at end of file
++</com.android.quickstep.views.IconAppChipView>
+diff --git a/quickstep/res/layout/task_header_view.xml b/quickstep/res/layout/task_header_view.xml
+index 13e84d1c5da3b42f02c3aa4b3db07229b5edd6a6..4bba7d9cf726f60d8c3848b6bd8de846180c4af7 100644
+--- a/quickstep/res/layout/task_header_view.xml
++++ b/quickstep/res/layout/task_header_view.xml
+@@ -23,7 +23,7 @@
+     android:paddingStart="@dimen/task_thumbnail_header_padding_start_end"
+     android:paddingEnd="@dimen/task_thumbnail_header_padding_start_end"
+     android:background="@drawable/task_thumbnail_header_bg">
+-    <ImageView
++    <com.android.quickstep.views.FixedSizeImageView
+         android:id="@+id/header_app_icon"
+         android:layout_width="@dimen/task_thumbnail_header_icon_size"
+         android:layout_height="@dimen/task_thumbnail_header_icon_size"
+@@ -33,7 +33,7 @@
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintTop_toTopOf="parent"
+         android:importantForAccessibility="no" />
+-    <TextView
++    <com.android.quickstep.views.TaskTitleView
+         android:id="@+id/header_app_title"
+         android:layout_width="0dp"
+         android:ellipsize="none"
+diff --git a/quickstep/src/com/android/launcher3/taskbar/BlurredBitmapDrawable.kt b/quickstep/src/com/android/launcher3/taskbar/BlurredBitmapDrawable.kt
+index 8aee1aada258b50633bade5241fabb94ede62837..a68734947603f7fd583a62e30cf6649f92c1f5f8 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/BlurredBitmapDrawable.kt
++++ b/quickstep/src/com/android/launcher3/taskbar/BlurredBitmapDrawable.kt
+@@ -23,34 +23,39 @@ import android.graphics.RenderNode
+ import android.graphics.Shader
+ import android.graphics.drawable.BitmapDrawable
+ import android.graphics.drawable.DrawableWrapper
++import com.android.systemui.shared.system.BlurUtils
+ 
+ /* BitmapDrawable that can blur the given bitmap. */
+ class BlurredBitmapDrawable(bitmap: Bitmap?, radiusX: Float, radiusY: Float) :
+     DrawableWrapper(BitmapDrawable(bitmap)) {
+-    private val mBlurRenderNode: RenderNode = RenderNode("BlurredConstraintLayoutBlurNode")
++    private val mBlurEnabled: Boolean =
++        BlurUtils.supportsBlursOnWindows() && radiusX > 0f && radiusY > 0f
++    private val mBlurRenderNode: RenderNode? =
++        if (mBlurEnabled) RenderNode("BlurredConstraintLayoutBlurNode") else null
+ 
+     constructor(bitmap: Bitmap?, radius: Float) : this(bitmap, radius, radius)
+ 
+     init {
+-        mBlurRenderNode.setRenderEffect(
++        mBlurRenderNode?.setRenderEffect(
+             RenderEffect.createBlurEffect(radiusX, radiusY, Shader.TileMode.CLAMP)
+         )
+     }
+ 
+     override fun draw(canvas: Canvas) {
+-        if (!canvas.isHardwareAccelerated) {
++        val blurNode = mBlurRenderNode
++        if (blurNode == null || !canvas.isHardwareAccelerated) {
+             super.draw(canvas)
+             return
+         }
+-        mBlurRenderNode.setPosition(bounds)
+-        if (!mBlurRenderNode.hasDisplayList()) {
++        blurNode.setPosition(bounds)
++        if (!blurNode.hasDisplayList()) {
+             // Record render node if its display list is not recorded or discarded
+             // (which happens when it's no longer drawn by anything).
+-            val recordingCanvas = mBlurRenderNode.beginRecording()
++            val recordingCanvas = blurNode.beginRecording()
+             super.draw(recordingCanvas)
+-            mBlurRenderNode.endRecording()
++            blurNode.endRecording()
+         }
+-        canvas.drawRenderNode(mBlurRenderNode)
++        canvas.drawRenderNode(blurNode)
+     }
+ 
+     override fun getOpacity(): Int {
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+index d5ddae90080686226cc33b5fc0bbe3a5d3220336..fa39982094c3ec345d788d80c783787eac163224 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+@@ -2418,6 +2418,13 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
+         mControllers.taskbarStashController.toggleTaskbarStash();
+     }
+ 
++    /** Launches the taskbar/dock app at the given index (0-based). */
++    public void launchTaskbarApp(int index) {
++        if (mControllers != null && mControllers.taskbarViewController != null) {
++            mControllers.taskbarViewController.launchTaskbarApp(index);
++        }
++    }
++
+     /**
+      * Plays the taskbar background alpha animation if one is not currently playing.
+      */
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt b/quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt
+index 23d4c706e13bff426d41697d87319143427ab368..9316e12134e4b4962fe4b90cc228123933fe7165 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt
+@@ -72,6 +72,8 @@ interface TaskbarManager {
+ 
+     fun toggleTaskbarStash()
+ 
++    fun launchTaskbarApp(index: Int) {}
++
+     fun getStashedHandleViewController(): StashedHandleViewControllerProxy?
+ 
+     fun getPrimaryDisplayUiControllerStream(): ListenableStream<TaskbarUIController>
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImplWrapper.kt b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImplWrapper.kt
+index f3f028edee4ad7b6a15390cf734831e43c8cc8c0..6ce012b07708431f33a48a5046fcb1f0d87a5984 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImplWrapper.kt
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImplWrapper.kt
+@@ -143,6 +143,10 @@ class TaskbarManagerImplWrapper @Inject constructor(implProvider: Provider<Taskb
+         getTaskbarUiThread().execute { impl.currentActivityContext?.toggleTaskbarStash() }
+     }
+ 
++    override fun launchTaskbarApp(index: Int) {
++        getTaskbarUiThread().execute { impl.currentActivityContext?.launchTaskbarApp(index) }
++    }
++
+     override fun getStashedHandleViewController(): StashedHandleViewControllerProxy? {
+         Preconditions.assertTaskbarUiThread()
+         return impl.currentActivityContext?.controllers?.stashedHandleViewController?.let {
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+index d2823bfe4cb487d5b8c412436fec990f4d5398a4..416cbea4ebd7cbbfa0736e36eb74e482600f2adc 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+@@ -52,6 +52,7 @@ import android.animation.ObjectAnimator;
+ import android.animation.ValueAnimator;
+ import android.annotation.NonNull;
+ import android.graphics.Rect;
++import android.os.Looper;
+ import android.util.Log;
+ import android.view.MotionEvent;
+ import android.view.View;
+@@ -78,15 +79,18 @@ import com.android.launcher3.anim.RoundedRectRevealOutlineProvider;
+ import com.android.launcher3.apppairs.AppPairIcon;
+ import com.android.launcher3.config.FeatureFlags;
+ import com.android.launcher3.deviceprofile.TaskbarProfile;
++import com.android.launcher3.folder.FolderIcon;
+ import com.android.launcher3.model.IModelWriter;
+ import com.android.launcher3.model.data.ItemInfo;
+ import com.android.launcher3.model.data.TaskItemInfo;
+ import com.android.launcher3.taskbar.bubbles.BubbleBarController;
+ import com.android.launcher3.taskbar.bubbles.BubbleBarViewController;
+ import com.android.launcher3.taskbar.bubbles.BubbleControllers;
++import com.android.launcher3.taskbar.customization.TaskbarContainer;
+ import com.android.launcher3.taskbar.customization.TaskbarIconSpecs;
+ import com.android.launcher3.taskbar.customization.containers.TaskbarPinnedAppIconContainer;
+ import com.android.launcher3.taskbar.handoff.HandoffSuggestion;
++import com.android.launcher3.util.Executors;
+ import com.android.launcher3.util.IntSparseArrayMap;
+ import com.android.launcher3.util.ItemInfoMatcher;
+ import com.android.launcher3.util.LauncherBindableItemsContainer;
+@@ -94,6 +98,7 @@ import com.android.launcher3.util.MultiPropertyFactory;
+ import com.android.launcher3.util.MultiTranslateDelegate;
+ import com.android.launcher3.util.MultiValueAlpha;
+ import com.android.launcher3.util.SandboxContext;
++import com.android.launcher3.views.IconButtonView;
+ import com.android.quickstep.util.GroupTask;
+ import com.android.quickstep.util.SingleTask;
+ import com.android.quickstep.util.SplitTask;
+@@ -101,9 +106,11 @@ import com.android.systemui.shared.recents.model.Task;
+ import com.android.wm.shell.shared.bubbles.BubbleBarLocation;
+ 
+ import java.io.PrintWriter;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.HashSet;
++import java.util.List;
+ import java.util.Optional;
+ import java.util.Set;
+ import java.util.function.Predicate;
+@@ -534,6 +541,56 @@ public class TaskbarViewController implements TaskbarControllers.LoggableTaskbar
+         return mTaskbarView.getAllAppsButtonContainer();
+     }
+ 
++    /**
++     * Launches the taskbar/dock application at the specified 0-based index.
++     * Invoked for physical keyboard shortcuts Win + 1..9.
++     *
++     * @param index 0-based dock index (0 for Win+1, ..., 8 for Win+9)
++     */
++    public void launchTaskbarApp(int index) {
++        if (index < 0) {
++            Log.w(TAG, "launchTaskbarApp: negative index " + index + " ignored");
++            return;
++        }
++
++        Runnable task = () -> {
++            View[] iconViews = getIconViews();
++            if (iconViews == null || iconViews.length == 0) {
++                Log.w(TAG, "launchTaskbarApp: taskbar icon views array is empty");
++                return;
++            }
++
++            List<View> launchableApps = new ArrayList<>();
++            for (View view : iconViews) {
++                if (view == null || view.getVisibility() != View.VISIBLE) continue;
++                // Exclude All Apps container, Divider container, and non-launchable taskbar buttons
++                if (view instanceof IconButtonView || view instanceof TaskbarContainer) {
++                    continue;
++                }
++                Object tag = view.getTag();
++                if ((view instanceof BubbleTextView || view instanceof FolderIcon
++                        || view instanceof AppPairIcon)
++                        && (tag instanceof ItemInfo || tag instanceof GroupTask)) {
++                    launchableApps.add(view);
++                }
++            }
++
++            if (index < launchableApps.size()) {
++                View targetAppView = launchableApps.get(index);
++                targetAppView.performClick();
++            } else {
++                Log.d(TAG, "launchTaskbarApp: index " + index + " exceeds dock apps count "
++                        + launchableApps.size() + "; ignoring gracefully");
++            }
++        };
++
++        if (Looper.myLooper() == Executors.getTaskbarUiThread().getLooper()) {
++            task.run();
++        } else {
++            Executors.getTaskbarUiThread().execute(task);
++        }
++    }
++
+     public AnimatedFloat getTaskbarIconScaleForStash() {
+         return mTaskbarIconScaleForStash;
+     }
+diff --git a/quickstep/src/com/android/launcher3/uioverrides/QuickstepLauncher.java b/quickstep/src/com/android/launcher3/uioverrides/QuickstepLauncher.java
+index ea1949b625fc7b6cced814447539392d6fe378dc..16a79fa8cec1519a84bdb96c9d75f383e09ff014 100644
+--- a/quickstep/src/com/android/launcher3/uioverrides/QuickstepLauncher.java
++++ b/quickstep/src/com/android/launcher3/uioverrides/QuickstepLauncher.java
+@@ -80,6 +80,7 @@ import static com.android.wm.shell.shared.split.SplitScreenConstants.SNAP_TO_2_5
+ import android.animation.Animator;
+ import android.animation.AnimatorListenerAdapter;
+ import android.animation.AnimatorSet;
++import android.animation.ValueAnimator;
+ import android.app.ActivityOptions;
+ import android.content.Context;
+ import android.content.Intent;
+@@ -99,6 +100,7 @@ import android.os.UserHandle;
+ import android.text.TextUtils;
+ import android.util.AttributeSet;
+ import android.util.SparseArray;
++import android.view.Choreographer;
+ import android.view.HapticFeedbackConstants;
+ import android.view.KeyEvent;
+ import android.view.MotionEvent;
+@@ -138,6 +140,7 @@ import com.android.launcher3.allapps.AllAppsRecyclerView;
+ import com.android.launcher3.anim.PendingAnimation;
+ import com.android.launcher3.apppairs.AppPairIcon;
+ import com.android.launcher3.appprediction.PredictionRowView;
++import com.android.launcher3.compat.AccessibilityManagerCompat;
+ import com.android.launcher3.config.FeatureFlags;
+ import com.android.launcher3.dagger.LauncherComponentProvider;
+ import com.android.launcher3.desktop.DesktopRecentsTransitionController;
+@@ -305,6 +308,20 @@ public class QuickstepLauncher extends Launcher implements RecentsViewContainer,
+ 
+     private boolean mIsOverlayVisible;
+ 
++    private @Nullable LauncherState mPendingOverviewTitle;
++    private final Runnable mCommitOverviewTitle = () -> {
++        LauncherState state = mPendingOverviewTitle;
++        mPendingOverviewTitle = null;
++        if (state != null && !isDestroyed()) {
++            Trace.beginSection("QuickstepLauncher.commitOverviewTitle");
++            try {
++                applyStateTitle(state);
++            } finally {
++                Trace.endSection();
++            }
++        }
++    };
++
+     private final OverviewChangeListener mOverviewChangeListener = this::onOverviewTargetChanged;
+ 
+     private BubbleFeatureConfig mBubbleFeatureConfig;
+@@ -645,6 +662,7 @@ public class QuickstepLauncher extends Launcher implements RecentsViewContainer,
+ 
+     @Override
+     public void onDestroy() {
++        cancelPendingOverviewTitle();
+         if (mAppTransitionManager != null) {
+             mAppTransitionManager.onActivityDestroyed();
+         }
+@@ -731,6 +749,33 @@ public class QuickstepLauncher extends Launcher implements RecentsViewContainer,
+ 
+     @Override
+     protected void setTitle(@NonNull LauncherState state) {
++        cancelPendingOverviewTitle();
++        // Updating the window title calls updateViewLayout on the decor. Let the
++        // final animated frame reach RenderThread before asking for that layout.
++        // Accessibility services need the title before the focus event in
++        // onStateSetEnd, so leave their synchronous ordering intact.
++        if (((state == OVERVIEW && mPrevLauncherState == NORMAL)
++                || (state == NORMAL && mPrevLauncherState == OVERVIEW))
++                && hasWindowFocus() && ValueAnimator.areAnimatorsEnabled()
++                && !AccessibilityManagerCompat.isAccessibilityEnabled(this)
++                && SystemProperties.getBoolean("debug.launcher.defer_overview_title", true)) {
++            mPendingOverviewTitle = state;
++            Choreographer.getInstance().postCallback(
++                    Choreographer.CALLBACK_COMMIT, mCommitOverviewTitle, null);
++            return;
++        }
++        applyStateTitle(state);
++    }
++
++    private void cancelPendingOverviewTitle() {
++        if (mPendingOverviewTitle != null) {
++            Choreographer.getInstance().removeCallbacks(
++                    Choreographer.CALLBACK_COMMIT, mCommitOverviewTitle, null);
++            mPendingOverviewTitle = null;
++        }
++    }
++
++    private void applyStateTitle(@NonNull LauncherState state) {
+         // Prevent accessibility title update announcement
+         getWindow().getAttributes().accessibilityTitle = state.hasFlag(FLAG_SKIP_STATE_ANNOUNCEMENT)
+                 ? getString(state.getTitle()) : null;
+diff --git a/quickstep/src/com/android/quickstep/LauncherBackAnimationController.java b/quickstep/src/com/android/quickstep/LauncherBackAnimationController.java
+index 61ad25abe2583d3619613c874dd856fd6c88a8d6..be724143fa3b3154495f4e3a302fe88ff90bab6c 100644
+--- a/quickstep/src/com/android/quickstep/LauncherBackAnimationController.java
++++ b/quickstep/src/com/android/quickstep/LauncherBackAnimationController.java
+@@ -638,11 +638,9 @@ public class LauncherBackAnimationController {
+         }
+ 
+         mOverridingStatusBarFlags = overridingStatusBarFlags;
+-        final boolean isBackgroundDark =
+-                (mLauncher.getWindow().getDecorView().getSystemUiVisibility()
+-                        & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) == 0;
++        final boolean lightStatusBar = mLauncher.getSystemUiController().isLightStatusBar();
+         final AppearanceRegion region = mOverridingStatusBarFlags
+-                ? new AppearanceRegion(!isBackgroundDark ? APPEARANCE_LIGHT_STATUS_BARS : 0,
++                ? new AppearanceRegion(lightStatusBar ? APPEARANCE_LIGHT_STATUS_BARS : 0,
+                         mBackTarget.windowConfiguration.getBounds())
+                 : null;
+         SystemUiProxy.INSTANCE.get(mLauncher).customizeStatusBarAppearance(region);
+diff --git a/quickstep/src/com/android/quickstep/OverviewCommandHelper.kt b/quickstep/src/com/android/quickstep/OverviewCommandHelper.kt
+index 779d413e30cb29ec79d6cbad3f51f54ea83003ab..31686a8cc9e2d4bd789c020e02399fd4a35d3521 100644
+--- a/quickstep/src/com/android/quickstep/OverviewCommandHelper.kt
++++ b/quickstep/src/com/android/quickstep/OverviewCommandHelper.kt
+@@ -69,11 +69,13 @@ import com.android.systemui.shared.recents.model.ThumbnailData
+ import com.android.systemui.shared.system.InteractionJankMonitorWrapper
+ import com.android.wm.shell.Flags.enableShellTopTaskTracking
+ import java.io.PrintWriter
+-import java.util.concurrent.ConcurrentLinkedDeque
++import java.util.ArrayDeque
+ import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
+ import javax.inject.Inject
+ import javax.inject.Provider
+ import kotlin.coroutines.resume
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.ensureActive
+@@ -99,7 +101,11 @@ constructor(
+     private val coroutineScope =
+         CoroutineScope(SupervisorJob() + dispatcherProvider.lightweightBackground)
+ 
+-    private val commandQueue = ConcurrentLinkedDeque<CommandInfo>()
++    // Binder threads enqueue concurrently. Protect the empty -> scheduled
++    // transition together with the queue, including during clear and timeout.
++    private val commandQueue = ArrayDeque<CommandInfo>()
++    private var consumerScheduled = false
++    private var activeCommand: CommandInfo? = null
+ 
+     /**
+      * Index of the TaskView that should be focused when launching Overview. Persisted so that we do
+@@ -131,11 +137,6 @@ constructor(
+         displayId: Int = DEFAULT_DISPLAY,
+         isLastOfBatch: Boolean = true,
+     ): CommandInfo? {
+-        if (commandQueue.size >= MAX_QUEUE_SIZE) {
+-            OverviewCommandHelperProtoLogProxy.logCommandQueueFull(type, commandQueue)
+-            return null
+-        }
+-
+         val command =
+             CommandInfo(
+                 type,
+@@ -144,14 +145,25 @@ constructor(
+                 isLastOfBatch = isLastOfBatch,
+                 statusChangedCallback = this::onCommandStatusChanged,
+             )
+-        commandQueue.add(command)
++        val schedule: Boolean
++        val size: Int
++        synchronized(commandQueue) {
++            if (commandQueue.size >= MAX_QUEUE_SIZE) {
++                OverviewCommandHelperProtoLogProxy.logCommandQueueFull(type, commandQueue)
++                return null
++            }
++            commandQueue.addLast(command)
++            size = commandQueue.size
++            schedule = !consumerScheduled
++            consumerScheduled = true
++        }
+         OverviewCommandHelperProtoLogProxy.logCommandAdded(command)
+ 
+-        if (commandQueue.size == 1) {
+-            OverviewCommandHelperProtoLogProxy.logCommandExecuted(command, commandQueue.size)
++        if (schedule) {
++            OverviewCommandHelperProtoLogProxy.logCommandExecuted(command, size)
+             coroutineScope.launch(dispatcherProvider.main) { processNextCommand() }
+         } else {
+-            OverviewCommandHelperProtoLogProxy.logCommandNotExecuted(command, commandQueue.size)
++            OverviewCommandHelperProtoLogProxy.logCommandNotExecuted(command, size)
+         }
+ 
+         return command
+@@ -181,14 +193,17 @@ constructor(
+         )
+ 
+     fun canStartHomeSafely(): Boolean =
+-        commandQueue.isEmpty() ||
+-            commandQueue.first().type == HOME ||
+-            commandQueue.first().type == TOGGLE_OVERVIEW_PREVIOUS
++        synchronized(commandQueue) {
++            val type = commandQueue.peekFirst()?.type
++            type == null || type == HOME || type == TOGGLE_OVERVIEW_PREVIOUS
++        }
+ 
+     /** Clear pending or completed commands from the queue */
+     fun clearPendingCommands() {
+-        OverviewCommandHelperProtoLogProxy.logClearPendingCommands(commandQueue)
+-        commandQueue.removeAll { it.status != CommandStatus.PROCESSING }
++        synchronized(commandQueue) {
++            OverviewCommandHelperProtoLogProxy.logClearPendingCommands(commandQueue)
++            commandQueue.removeAll { it !== activeCommand }
++        }
+     }
+ 
+     /**
+@@ -199,7 +214,12 @@ constructor(
+     @UiThread
+     private fun processNextCommand(): Unit =
+         traceSection("OverviewCommandHelper.processNextCommand") {
+-            val command: CommandInfo? = commandQueue.firstOrNull()
++            val command = synchronized(commandQueue) {
++                val next = commandQueue.peekFirst()
++                activeCommand = next
++                if (next == null) consumerScheduled = false
++                next
++            }
+             if (command == null) {
+                 OverviewCommandHelperProtoLogProxy.logNoPendingCommands()
+                 return@traceSection
+@@ -209,12 +229,25 @@ constructor(
+             OverviewCommandHelperProtoLogProxy.logExecutingCommand(command)
+ 
+             coroutineScope.launch(dispatcherProvider.main) {
+-                traceSection("OverviewCommandHelper.executeCommandWithTimeout") {
++                try {
+                     withTimeout(QUEUE_WAIT_DURATION_IN_MS) {
+                         executeCommandSuspended(command)
+                         ensureActive()
+-                        onCommandFinished(command)
+                     }
++                    command.status = CommandStatus.COMPLETED
++                    OverviewCommandHelperProtoLogProxy.logCommandFinishedSuccessfully(command)
++                } catch (e: CancellationException) {
++                    command.status = CommandStatus.CANCELED
++                    OverviewCommandHelperProtoLogProxy.logCommandCanceled(command, e)
++                    throw e
++                } finally {
++                    // Cancellation handlers can run on the timeout thread.
++                    // Only advance the queue back here on the main dispatcher.
++                    synchronized(commandQueue) {
++                        commandQueue.removeFirst()
++                        activeCommand = null
++                    }
++                    processNextCommand()
+                 }
+             }
+         }
+@@ -240,22 +273,24 @@ constructor(
+      */
+     private suspend fun executeCommandSuspended(command: CommandInfo) =
+         suspendCancellableCoroutine { continuation ->
++            val completed = AtomicBoolean()
+             fun processResult(isCompleted: Boolean) {
+                 OverviewCommandHelperProtoLogProxy.logExecutedCommandWithResult(
+                     command,
+                     isCompleted,
+                 )
+                 if (isCompleted) {
+-                    continuation.resume(Unit)
++                    if (completed.compareAndSet(false, true)) continuation.resume(Unit)
+                 } else {
+                     OverviewCommandHelperProtoLogProxy.logWaitingForCommandCallback(command)
+                 }
+             }
+ 
+-            val result = executeCommand(command, onCallbackResult = { processResult(true) })
++            // Synchronous trace sections cannot span animation suspension.
++            val result = traceSection("OverviewCommandHelper.executeCommand") {
++                executeCommand(command, onCallbackResult = { processResult(true) })
++            }
+             processResult(result)
+-
+-            continuation.invokeOnCancellation { cancelCommand(command, it) }
+         }
+ 
+     private fun executeWhenRecentsIsVisible(
+@@ -690,29 +725,6 @@ constructor(
+         onCommandResult()
+     }
+ 
+-    /** Called when the command finishes execution. */
+-    private fun onCommandFinished(command: CommandInfo) {
+-        command.status = CommandStatus.COMPLETED
+-        if (commandQueue.firstOrNull() !== command) {
+-            OverviewCommandHelperProtoLogProxy.logCommandFinishedButNotScheduled(
+-                commandQueue.firstOrNull(),
+-                command,
+-            )
+-            return
+-        }
+-
+-        OverviewCommandHelperProtoLogProxy.logCommandFinishedSuccessfully(command)
+-        commandQueue.remove(command)
+-        processNextCommand()
+-    }
+-
+-    private fun cancelCommand(command: CommandInfo, throwable: Throwable?) {
+-        command.status = CommandStatus.CANCELED
+-        OverviewCommandHelperProtoLogProxy.logCommandCanceled(command, throwable)
+-        commandQueue.remove(command)
+-        processNextCommand()
+-    }
+-
+     private fun onCommandStatusChanged(command: CommandInfo) {
+         when (command.type) {
+             TOGGLE,
+@@ -805,10 +817,11 @@ constructor(
+ 
+     fun dump(pw: PrintWriter) {
+         pw.println("OverviewCommandHelper:")
+-        pw.println("  pendingCommands=${commandQueue.size}")
+-        if (commandQueue.isNotEmpty()) {
+-            pw.println("    pendingCommandType=${commandQueue.first().type}")
++        val (size, first) = synchronized(commandQueue) {
++            commandQueue.size to commandQueue.peekFirst()?.type
+         }
++        pw.println("  pendingCommands=$size")
++        if (first != null) pw.println("    pendingCommandType=$first")
+         pw.println("  keyboardFocusTask=$keyboardFocusTask")
+     }
+ 
+@@ -822,6 +835,7 @@ constructor(
+         val statusChangedCallback: (CommandInfo) -> Unit,
+     ) {
+ 
++        @Volatile
+         var status: CommandStatus = CommandStatus.IDLE
+             set(value) {
+                 if (field == value) return
+diff --git a/quickstep/src/com/android/quickstep/RecentsModel.kt b/quickstep/src/com/android/quickstep/RecentsModel.kt
+index e18327481129a01b16fe9e580bc560e7d1431096..62d029e9fe5957eb3804a3b2904d19bd6116f5f3 100644
+--- a/quickstep/src/com/android/quickstep/RecentsModel.kt
++++ b/quickstep/src/com/android/quickstep/RecentsModel.kt
+@@ -245,6 +245,7 @@ constructor(
+ 
+     fun onTrimMemory(level: Int) {
+         if (level == TRIM_MEMORY_UI_HIDDEN) {
++            thumbnailCache.setOverviewVisible(false)
+             thumbnailCache.highResLoadingState.visible = false
+         }
+         if (level == TRIM_MEMORY_RUNNING_CRITICAL) {
+diff --git a/quickstep/src/com/android/quickstep/TaskIconCache.kt b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+index fa1bd8e667c2835e321d0a12120fd1e0a88ee733..8bc85f6bdcfa8901524dd59b1d9af004a5835627 100644
+--- a/quickstep/src/com/android/quickstep/TaskIconCache.kt
++++ b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+@@ -104,25 +104,15 @@ constructor(
+     }
+ 
+     override suspend fun getIcon(task: Task): TaskCacheEntry {
+-        task.icon?.let { icon ->
+-            // Nothing to load, the icon is already loaded
+-            return TaskCacheEntry(icon, task.titleDescription ?: "", task.title ?: "")
+-        }
+-
+-        // Return from cache if present
++        // An invalidation can leave the old icon visible while its replacement loads.
++        // Consult the cache, not the previous image still held by the view.
+         bitmapInfoCache.getAndInvalidateIfModified(task.key)?.let {
+             return it.toTaskCacheEntry(context)
+         }
+ 
+         return withContext(dispatcherProvider.ioBackground) {
+-            val entry =
+-                getBitmapInfoCacheEntry(task)
+-                    .apply {
+-                        task.icon = bitmapInfo.newIcon(context)
+-                        task.titleDescription = contentDescription
+-                        task.title = title
+-                    }
+-                    .toTaskCacheEntry(context)
++            // Only the repository can tell whether this request is still visible.
++            val entry = getBitmapInfoCacheEntry(task).toTaskCacheEntry(context)
+             dispatchIconUpdate(task.key.id)
+             return@withContext entry
+         }
+diff --git a/quickstep/src/com/android/quickstep/TaskThumbnailCache.kt b/quickstep/src/com/android/quickstep/TaskThumbnailCache.kt
+index a96e89b82b9d1edb85a20468b3feadf882dde505..68b3d815cdb4631243a49defe3f052a1aa0dda47 100644
+--- a/quickstep/src/com/android/quickstep/TaskThumbnailCache.kt
++++ b/quickstep/src/com/android/quickstep/TaskThumbnailCache.kt
+@@ -17,6 +17,7 @@ package com.android.quickstep
+ 
+ import android.content.Context
+ import android.content.res.Resources
++import android.os.SystemProperties
+ import androidx.annotation.VisibleForTesting
+ import androidx.annotation.WorkerThread
+ import com.android.launcher3.Flags.enableLowResThumbnailPreloading
+@@ -297,6 +298,7 @@ constructor(
+ 
+     /** Clears the cache. */
+     fun clear() {
++        setOverviewVisible(false)
+         cache.evictAll()
+     }
+ 
+@@ -308,6 +310,28 @@ constructor(
+     /** Returns The cache size. */
+     override fun getCacheSize() = cache.maxSize
+ 
++    override fun setOverviewVisible(visible: Boolean) {
++        if (cache !is TaskKeyByLastActiveTimeCache) return
++        // Tablet grids can move well beyond the first eight cards. Avoid repeatedly
++        // decoding the same reduced snapshots while moving back and forth. Android
++        // scales both axes equally. Unknown sizes and full resolution cost a full slot.
++        // The preload count stays fixed and onReset restores the ordinary count limit.
++        if (
++            visible &&
++                cache.maxSize >= 8 &&
++                SystemProperties.getBoolean("debug.launcher.preview_budget", true)
++        ) {
++            cache.setQuarterSizePredicate { data ->
++                data.reducedResolution &&
++                    data.scale > 0f &&
++                    data.scale <= 0.5f &&
++                    data.thumbnail?.isRecycled == false
++            }
++        } else {
++            cache.setQuarterSizePredicate(null)
++        }
++    }
++
+     /** Returns Whether to enable background preloading of task thumbnails. */
+     fun isPreloadingEnabled() = enableTaskSnapshotPreloading && highResLoadingState.visible
+ 
+diff --git a/quickstep/src/com/android/quickstep/recents/data/RecentTasksRepository.kt b/quickstep/src/com/android/quickstep/recents/data/RecentTasksRepository.kt
+index 8d38d41b3a8b7a042f79cb73086d2e250401285d..d8343e44e9f4c36571c54c60e8c12bd9597bab1f 100644
+--- a/quickstep/src/com/android/quickstep/recents/data/RecentTasksRepository.kt
++++ b/quickstep/src/com/android/quickstep/recents/data/RecentTasksRepository.kt
+@@ -48,6 +48,9 @@ interface RecentTasksRepository {
+      */
+     fun setVisibleTasks(displayId: Int, visibleTaskIdList: Set<Int>)
+ 
+-    /** Sets whether high resolution thumbnails are currently needed for this display. */
+-    fun setHighResThumbnailsRequired(highResThumbnailsRequired: Boolean)
++    /** On resuming high resolution, queue onscreen tasks ahead of the prefetch margin. */
++    fun setHighResThumbnailsRequired(
++        highResThumbnailsRequired: Boolean,
++        onscreenTaskIds: Set<Int> = emptySet(),
++    )
+ }
+diff --git a/quickstep/src/com/android/quickstep/recents/data/TasksRepository.kt b/quickstep/src/com/android/quickstep/recents/data/TasksRepository.kt
+index c1c7c4dd6dc6b90d04ca5ca2ffaa192cee7c3c36..61e220eb7b2d565e4a4e9db67d08420a536cad19 100644
+--- a/quickstep/src/com/android/quickstep/recents/data/TasksRepository.kt
++++ b/quickstep/src/com/android/quickstep/recents/data/TasksRepository.kt
+@@ -16,8 +16,6 @@
+ 
+ package com.android.quickstep.recents.data
+ 
+-import android.graphics.drawable.Drawable
+-import android.util.Log
+ import android.util.SparseArray
+ import androidx.core.util.valueIterator
+ import com.android.launcher3.Flags.enableLowResThumbnailPreloading
+@@ -27,26 +25,22 @@ import com.android.quickstep.recents.data.TaskVisualsChangedDelegate.TaskIconCha
+ import com.android.quickstep.recents.data.TaskVisualsChangedDelegate.TaskThumbnailChangedCallback
+ import com.android.quickstep.task.thumbnail.data.TaskIconDataSource
+ import com.android.quickstep.task.thumbnail.data.TaskThumbnailDataSource
+-import com.android.quickstep.task.thumbnail.data.TaskThumbnailDataSource.RequestResolution
+ import com.android.quickstep.task.thumbnail.data.TaskThumbnailDataSource.RequestResolution.ANY_RES
+ import com.android.quickstep.task.thumbnail.data.TaskThumbnailDataSource.RequestResolution.HIGH_RES
+ import com.android.systemui.shared.recents.model.Task
+ import com.android.systemui.shared.recents.model.Task.TaskKey
+ import com.android.systemui.shared.recents.model.ThumbnailData
+-import java.util.concurrent.ConcurrentHashMap
+ import javax.inject.Inject
+ import kotlinx.coroutines.CoroutineDispatcher
+ import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.CoroutineStart.LAZY
+ import kotlinx.coroutines.Job
+-import kotlinx.coroutines.async
+-import kotlinx.coroutines.awaitAll
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.MutableStateFlow
+-import kotlinx.coroutines.flow.distinctUntilChangedBy
++import kotlinx.coroutines.flow.distinctUntilChanged
+ import kotlinx.coroutines.flow.map
+-import kotlinx.coroutines.flow.update
++import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+-import kotlinx.coroutines.withContext
+ 
+ class TasksRepository
+ @Inject
+@@ -60,266 +54,249 @@ constructor(
+     @LightweightBackground(LightweightBackgroundPriority.UI)
+     private val lightweightBackgroundDispatcher: CoroutineDispatcher,
+ ) : RecentTasksRepository {
+-    private val tasks = MutableStateFlow(MapForStateFlow<Int, Task>(emptyMap()))
+-    private var visibleTaskIdsPerDisplay = SparseArray<Set<Int>>()
+-    private val taskRequests = HashMap<Int, Pair<TaskKey, Job>>()
+-    private var highResThumbnailsRequired: Boolean = true
+-    private val highResThumbnailListeners = ConcurrentHashMap<Int, () -> Unit>()
++    // Task is mutable and compares by key. Publish a fresh entry for exactly those tasks
++    // whose data changed. Never wrap the previous map in another delegating map.
++    private class Entry(val task: Task)
++
++    private val tasks = MutableStateFlow<Map<Int, Entry>>(emptyMap())
++    private val visibleTaskIdsPerDisplay = SparseArray<Set<Int>>()
++    private val taskRequests = HashMap<Int, VisualRequest>()
++    private var highResThumbnailsRequired = true
+ 
+     override fun getAllTaskData(displayId: Int, forceRefresh: Boolean): Flow<List<Task>> {
+-        if (!visibleTaskIdsPerDisplay.contains(displayId)) {
+-            visibleTaskIdsPerDisplay.put(displayId, emptySet())
+-        }
+         if (forceRefresh) {
+             recentsModel.getTasks { newTaskList ->
+                 userLockedStateRepository.invalidateCachedValues()
+-
+-                val recentTasks =
+-                    newTaskList.flatMap { groupTask -> groupTask.tasks }.associateBy { it.key.id }
+-                Log.d(
+-                    TAG,
+-                    "getAllTaskData: oldTasks ${tasks.value.keys}, newTasks: ${recentTasks.keys}",
+-                )
+-
+-                tasks.update { oldTaskList ->
+-                    // Copy retrieved visuals to new Task objects
+-                    recentTasks.forEach { (taskId, task) ->
+-                        task.thumbnail = oldTaskList[taskId]?.thumbnail
+-                        task.icon = oldTaskList[taskId]?.icon
+-                        task.title = oldTaskList[taskId]?.title
+-                        task.titleDescription = oldTaskList[taskId]?.titleDescription
+-                    }
+-                    MapForStateFlow(recentTasks)
++                val recentTasks = newTaskList.flatMap { it.tasks }.associateBy { it.key.id }
++                synchronized(this) {
++                    val old = tasks.value
++                    tasks.value =
++                        recentTasks.mapValues { (id, task) ->
++                            val previous = old[id]?.task
++                            if (
++                                previous != null &&
++                                    previous.key == task.key &&
++                                    // TaskKey equality ignores the revision of this task.
++                                    previous.key.lastActiveTime == task.key.lastActiveTime &&
++                                    previous.key.packageName == task.key.packageName
++                            ) {
++                                task.thumbnail = previous.thumbnail
++                                task.icon = previous.icon
++                                task.title = previous.title
++                                task.titleDescription = previous.titleDescription
++                            } else {
++                                taskRequests.remove(id)?.dispose()
++                            }
++                            Entry(task)
++                        }
++                    updateTaskRequests()
+                 }
+-
+-                updateTaskRequests()
+             }
+         }
+-        return tasks.map { it.values.filter { it.key.displayId == displayId }.toList() }
++        return tasks.map { all ->
++            all.values.mapNotNull { entry -> entry.task.takeIf { it.key.displayId == displayId } }
++        }
+     }
+ 
+-    override fun getTaskDataById(taskId: Int) = tasks.map { it[taskId] }
++    override fun getTaskDataById(taskId: Int) =
++        tasks.map { it[taskId] }.distinctUntilChanged().map { it?.task }
+ 
+     override fun getThumbnailById(taskId: Int) =
+-        getTaskDataById(taskId).map { it?.thumbnail }.distinctUntilChangedBy { it?.snapshotId }
++        // The low and full resolution variants have the same snapshot ID.
++        getTaskDataById(taskId).map { it?.thumbnail }.distinctUntilChanged()
+ 
+-    override fun getCurrentThumbnailById(taskId: Int) = tasks.value[taskId]?.thumbnail
++    override fun getCurrentThumbnailById(taskId: Int) = tasks.value[taskId]?.task?.thumbnail
+ 
++    @Synchronized
+     override fun setVisibleTasks(displayId: Int, visibleTaskIdList: Set<Int>) {
++        if (visibleTaskIdsPerDisplay[displayId] == visibleTaskIdList) return
++        val wasVisible = visibleTaskIdsPerDisplay.size() != 0
+         if (visibleTaskIdList.isEmpty()) {
+             visibleTaskIdsPerDisplay.remove(displayId)
+         } else {
+             visibleTaskIdsPerDisplay.put(displayId, visibleTaskIdList)
+         }
++        val visible = visibleTaskIdsPerDisplay.size() != 0
++        if (visible != wasVisible) taskThumbnailDataSource.setOverviewVisible(visible)
+         updateTaskRequests()
+     }
+ 
+-    override fun setHighResThumbnailsRequired(highResThumbnailsRequired: Boolean) {
+-        val prevHighResThumbnailsRequired = this.highResThumbnailsRequired
++    @Synchronized
++    override fun setHighResThumbnailsRequired(
++        highResThumbnailsRequired: Boolean,
++        onscreenTaskIds: Set<Int>,
++    ) {
++        if (this.highResThumbnailsRequired == highResThumbnailsRequired) return
+         this.highResThumbnailsRequired = highResThumbnailsRequired
+-        if (!prevHighResThumbnailsRequired && highResThumbnailsRequired) {
+-            highResThumbnailListeners.values.forEach { it.invoke() }
++        if (highResThumbnailsRequired && enableLowResThumbnailPreloading()) {
++            // A single disk decode can take tens of milliseconds. Avoid blocking a visible
++            // card behind a whole offscreen column, while still warming both neighbours.
++            onscreenTaskIds.forEach { id -> taskRequests[id]?.requestUpgrade() }
++            taskRequests.forEach { (id, request) ->
++                if (id !in onscreenTaskIds) request.requestUpgrade()
++            }
+         }
+     }
+ 
+-    @Synchronized
++    // Request membership, callbacks and publication are serialized here. All image and
++    // icon loading runs on the background dispatcher outside the critical section.
+     private fun updateTaskRequests() {
+-        val allVisibleTaskIds =
+-            visibleTaskIdsPerDisplay.valueIterator().asSequence().flatMap { it }.toSet()
+-        val requestsNeeded = allVisibleTaskIds.intersect(tasks.value.keys)
+-
+-        val taskRequestIds = taskRequests.keys
+-        val requestsNoLongerNeeded = taskRequestIds.subtract(requestsNeeded)
+-        val newlyRequestedTasks = requestsNeeded.subtract(taskRequestIds)
+-        if (requestsNoLongerNeeded.isNotEmpty() || newlyRequestedTasks.isNotEmpty()) {
+-            Log.d(
+-                TAG,
+-                "updateTaskRequests to: $requestsNeeded, " +
+-                    "removed: $requestsNoLongerNeeded, added: $newlyRequestedTasks",
+-            )
++        val needed =
++            visibleTaskIdsPerDisplay
++                .valueIterator()
++                .asSequence()
++                .flatMap { it }
++                .filter { it in tasks.value }
++                .toSet()
++        val removed = taskRequests.keys - needed
++        if (removed.isNotEmpty()) {
++            val next = tasks.value.toMutableMap()
++            removed.forEach { id ->
++                taskRequests.remove(id)?.dispose()
++                val task = next[id]?.task ?: return@forEach
++                task.thumbnail = null
++                task.icon = null
++                task.title = null
++                task.titleDescription = null
++                next[id] = Entry(task)
++            }
++            tasks.value = next
+         }
+-
+-        // Remove tasks are no longer visible
+-        removeTasks(requestsNoLongerNeeded)
+-        // Add new tasks to be requested
+-        newlyRequestedTasks.forEach { taskId -> requestTaskData(taskId) }
+-    }
+-
+-    private fun requestTaskData(taskId: Int) {
+-        val task = tasks.value[taskId] ?: return
+-        Log.i(TAG, "requestTaskData: $taskId")
+-        taskRequests[taskId] =
+-            Pair(
+-                task.key,
+-                recentsCoroutineScope.launch(lightweightBackgroundDispatcher) {
+-                    val thumbnailFetchDeferred = async { fetchThumbnail(task) }
+-                    val iconFetchDeferred = async { fetchIcon(task) }
+-                    awaitAll(thumbnailFetchDeferred, iconFetchDeferred)
+-                },
+-            )
+-    }
+-
+-    private fun removeTasks(tasksToRemove: Set<Int>) {
+-        if (tasksToRemove.isEmpty()) return
+-
+-        Log.i(TAG, "removeTasks: $tasksToRemove")
+-        tasks.update { currentTasks ->
+-            tasksToRemove.forEach { taskId ->
+-                val request = taskRequests.remove(taskId) ?: return@forEach
+-                val (taskKey, job) = request
+-                job.cancel()
+-
+-                // un-registering callbacks
+-                taskVisualsChangedDelegate.unregisterTaskIconChangedCallback(taskKey)
+-                taskVisualsChangedDelegate.unregisterTaskThumbnailChangedCallback(taskKey)
+-                if (enableLowResThumbnailPreloading()) {
+-                    highResThumbnailListeners.remove(taskKey.id)
+-                }
+-
+-                // Clearing Task to reduce memory footprint
+-                currentTasks[taskId]?.apply {
+-                    thumbnail = null
+-                    icon = null
+-                    title = null
+-                    titleDescription = null
+-                }
++        needed.forEach { id ->
++            if (id !in taskRequests) {
++                val request = VisualRequest(tasks.value.getValue(id).task.key)
++                taskRequests[id] = request
++                request.start()
+             }
+-            MapForStateFlow(currentTasks)
+         }
+     }
+ 
+-    private suspend fun fetchIcon(task: Task) {
+-        updateIcon(task.key.id, getIconFromDataSource(task))
+-        taskVisualsChangedDelegate.registerTaskIconChangedCallback(
+-            task.key,
+-            object : TaskIconChangedCallback {
+-                override fun onTaskIconChanged() {
+-                    recentsCoroutineScope.launch(lightweightBackgroundDispatcher) {
+-                        updateIcon(task.key.id, getIconFromDataSource(task))
+-                    }
+-                }
+-            },
+-        )
+-    }
+-
+-    private suspend fun fetchThumbnail(task: Task) {
+-        if (enableLowResThumbnailPreloading()) {
+-            if (highResThumbnailsRequired) {
+-                val thumbnailFromDataSource =
+-                    getThumbnailFromDataSource(task, ANY_RES, shouldMakeRequestIfNeeded = false)
+-                        ?.also { updateThumbnail(task.key.id, it) }
+-
+-                val thumbnailIsHighRes = thumbnailFromDataSource?.reducedResolution == false
+-                if (!thumbnailIsHighRes) {
+-                    updateThumbnail(task.key.id, getThumbnailFromDataSource(task, HIGH_RES))
+-                }
+-            } else {
+-                updateThumbnail(task.key.id, getThumbnailFromDataSource(task, ANY_RES))
+-                highResThumbnailListeners[task.key.id] =
+-                    fun() {
+-                        val isTaskVisible = taskRequests.containsKey(task.key.id)
+-                        if (!isTaskVisible) return
+-
+-                        val alreadyHighRes =
+-                            tasks.value[task.key.id]?.thumbnail?.reducedResolution == false
+-                        if (alreadyHighRes) return
+-
+-                        recentsCoroutineScope.launch(lightweightBackgroundDispatcher) {
+-                            val thumbnailData = getThumbnailFromDataSource(task, HIGH_RES)
+-                            if (thumbnailData?.thumbnail == null) return@launch
+-                            updateThumbnail(task.key.id, thumbnailData)
+-                        }
+-                    }
+-            }
+-        } else {
+-            updateThumbnail(task.key.id, getThumbnailFromDataSource(task))
++    private inner class VisualRequest(val key: TaskKey) :
++        TaskIconChangedCallback, TaskThumbnailChangedCallback {
++        private val id = key.id
++        private var iconJob: Job? = null
++        private var thumbnailJob: Job? = null
++
++        fun start() {
++            // Register before the first suspending fetch. A new snapshot can arrive while
++            // the initial cache miss is still waiting on the system.
++            taskVisualsChangedDelegate.registerTaskIconChangedCallback(key, this)
++            taskVisualsChangedDelegate.registerTaskThumbnailChangedCallback(key, this)
++            loadIcon()
++            loadThumbnail(initial = true)
+         }
+ 
+-        taskVisualsChangedDelegate.registerTaskThumbnailChangedCallback(
+-            task.key,
+-            object : TaskThumbnailChangedCallback {
+-                override fun onTaskThumbnailChanged(thumbnailData: ThumbnailData?) {
+-                    updateThumbnail(task.key.id, thumbnailData)
+-                }
+-
+-                override fun onHighResLoadingStateChanged(highResEnabled: Boolean) {
+-                    if (enableLowResThumbnailPreloading()) return
++        fun dispose() {
++            iconJob?.cancel()
++            thumbnailJob?.cancel()
++            taskVisualsChangedDelegate.unregisterTaskIconChangedCallback(key)
++            taskVisualsChangedDelegate.unregisterTaskThumbnailChangedCallback(key)
++        }
+ 
+-                    val isTaskVisible = taskRequests.containsKey(task.key.id)
+-                    if (!isTaskVisible) return
++        private inline fun publish(update: Task.() -> Unit) {
++            val task = tasks.value[id]?.task ?: return
++            task.update()
++            tasks.value = tasks.value + (id to Entry(task))
++        }
+ 
+-                    val isCurrentThumbnailLowRes =
+-                        tasks.value[task.key.id]?.thumbnail?.reducedResolution
+-                    val isRequestedResHigherThanCurrent =
+-                        isCurrentThumbnailLowRes == null ||
+-                            (isCurrentThumbnailLowRes && highResEnabled)
+-                    if (!isRequestedResHigherThanCurrent) return
++        override fun onTaskIconChanged() {
++            synchronized(this@TasksRepository) { if (taskRequests[id] === this) loadIcon() }
++        }
+ 
+-                    recentsCoroutineScope.launch(lightweightBackgroundDispatcher) {
+-                        updateThumbnail(task.key.id, getThumbnailFromDataSource(task))
++        private fun loadIcon() {
++            // An icon cache miss notifies all listeners, including this request,
++            // immediately before returning the new entry.
++            if (iconJob?.isActive == true) return
++            val task = tasks.value.getValue(id).task
++            val job =
++                recentsCoroutineScope.launch(lightweightBackgroundDispatcher, start = LAZY) {
++                    val entry = taskIconDataSource.getIcon(task)
++                    synchronized(this@TasksRepository) {
++                        if (!isActive || taskRequests[id] !== this@VisualRequest) return@launch
++                        iconJob = null
++                        publish {
++                            icon = entry.icon
++                            titleDescription = entry.contentDescription
++                            title = entry.title
++                        }
+                     }
+                 }
+-            },
+-        )
+-    }
++            iconJob = job
++            job.start()
++        }
+ 
+-    private fun updateIcon(taskId: Int, iconData: IconData) {
+-        tasks.update { currentTasks ->
+-            currentTasks[taskId]?.apply {
+-                icon = iconData.icon
+-                titleDescription = iconData.contentDescription
+-                title = iconData.title
++        override fun onTaskThumbnailChanged(thumbnailData: ThumbnailData?) {
++            synchronized(this@TasksRepository) {
++                if (taskRequests[id] !== this) return
++                thumbnailJob?.cancel()
++                thumbnailJob = null
++                publish { thumbnail = thumbnailData }
+             }
+-            MapForStateFlow(currentTasks)
+         }
+-    }
+ 
+-    private fun updateThumbnail(taskId: Int, thumbnail: ThumbnailData?) {
+-        tasks.update { currentTasks ->
+-            Log.d(
+-                "b/417220811",
+-                "Current thumbnail: ${currentTasks[taskId]?.thumbnail?.thumbnail}, replacing with ${thumbnail?.thumbnail}",
+-            )
+-            currentTasks[taskId]?.thumbnail = thumbnail
+-            MapForStateFlow(currentTasks)
++        override fun onHighResLoadingStateChanged(highResEnabled: Boolean) {
++            if (enableLowResThumbnailPreloading()) return
++            synchronized(this@TasksRepository) {
++                if (taskRequests[id] !== this) return
++                val current = getCurrentThumbnailById(id)
++                if (current == null || (highResEnabled && !current.hasFullResolutionImage())) {
++                    loadThumbnail()
++                }
++            }
+         }
+-    }
+ 
+-    @Deprecated(
+-        "Should be removed with flag: enable_low_res_thumbnail_preloading." +
+-            " Specify request resolution as 2nd param."
+-    )
+-    private suspend fun getThumbnailFromDataSource(task: Task) =
+-        withContext(lightweightBackgroundDispatcher) { taskThumbnailDataSource.getThumbnail(task) }
++        // A system cache miss can be a non-null ThumbnailData with default resolution flags.
++        private fun ThumbnailData.hasFullResolutionImage() = thumbnail != null && !reducedResolution
+ 
+-    private suspend fun getThumbnailFromDataSource(
+-        task: Task,
+-        requestResolution: RequestResolution,
+-        shouldMakeRequestIfNeeded: Boolean = true,
+-    ) =
+-        withContext(lightweightBackgroundDispatcher) {
+-            taskThumbnailDataSource.getThumbnail(task, requestResolution, shouldMakeRequestIfNeeded)
++        fun requestUpgrade() {
++            if (
++                thumbnailJob != null ||
++                    getCurrentThumbnailById(id)?.hasFullResolutionImage() == true
++            ) {
++                return
++            }
++            loadThumbnail()
+         }
+ 
+-    private suspend fun getIconFromDataSource(task: Task) =
+-        withContext(lightweightBackgroundDispatcher) {
+-            val iconCacheEntry = taskIconDataSource.getIcon(task)
+-            IconData(iconCacheEntry.icon, iconCacheEntry.contentDescription, iconCacheEntry.title)
++        @Suppress("DEPRECATION")
++        private fun loadThumbnail(initial: Boolean = false) {
++            thumbnailJob?.cancel()
++            val task = tasks.value.getValue(id).task
++            val preload = enableLowResThumbnailPreloading()
++            val high = highResThumbnailsRequired
++            // Store the job before starting it, including on an immediate dispatcher.
++            val job =
++                recentsCoroutineScope.launch(lightweightBackgroundDispatcher, start = LAZY) {
++                    val image =
++                        when {
++                            !preload -> taskThumbnailDataSource.getThumbnail(task)
++                            !initial -> taskThumbnailDataSource.getThumbnail(task, HIGH_RES)
++                            else ->
++                                taskThumbnailDataSource.getThumbnail(
++                                    task,
++                                    ANY_RES,
++                                    shouldMakeRequestIfNeeded = !high,
++                                )
++                        }
++                    synchronized(this@TasksRepository) {
++                        if (!isActive || taskRequests[id] !== this@VisualRequest) return@launch
++                        thumbnailJob = null
++                        // A failed upgrade must not blank a usable low resolution preview.
++                        if (
++                            image?.thumbnail != null ||
++                                getCurrentThumbnailById(id)?.thumbnail == null
++                        ) {
++                            publish { thumbnail = image }
++                        }
++                        // The overview can stop flinging while the low resolution request is
++                        // blocked. Check the current requirement before giving up this request.
++                        if (preload && initial && (high || highResThumbnailsRequired)) {
++                            requestUpgrade()
++                        }
++                    }
++                }
++            thumbnailJob = job
++            job.start()
+         }
+-
+-    companion object {
+-        private const val TAG = "TasksRepository"
+     }
+-
+-    /** Helper class to support StateFlow emissions when using a Map with a MutableStateFlow. */
+-    private data class MapForStateFlow<K, T>(
+-        private val backingMap: Map<K, T>,
+-        private val updated: Long = System.nanoTime(),
+-    ) : Map<K, T> by backingMap
+-
+-    private data class IconData(
+-        val icon: Drawable,
+-        val contentDescription: String,
+-        val title: String,
+-    )
+ }
+diff --git a/quickstep/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapper.kt b/quickstep/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapper.kt
+index 90e60bb32b3c2940c6940c60740b8f2df91707c8..35c193eef588f2a1c5919f197165abfa20c96aa8 100644
+--- a/quickstep/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapper.kt
++++ b/quickstep/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapper.kt
+@@ -17,7 +17,6 @@
+ package com.android.quickstep.recents.ui.mapper
+ 
+ import android.security.Flags.appLockCore
+-import android.util.Log
+ import android.view.View.OnClickListener
+ import com.android.launcher3.R
+ import com.android.launcher3.util.SplitConfigurationOptions.STAGE_POSITION_BOTTOM_OR_RIGHT
+@@ -27,6 +26,7 @@ import com.android.quickstep.task.apptimer.TaskAppTimerUiState
+ import com.android.quickstep.task.thumbnail.TaskHeaderUiState
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.AppLocked
++import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.AppPlaceholder
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.BackgroundOnly
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.LiveTile
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.Snapshot
+@@ -75,10 +75,6 @@ object TaskUiStateMapper {
+             taskData !is TaskData.Data -> Uninitialized
+             taskData.isLiveTile -> LiveTile
+             taskData.isLocked -> {
+-                Log.d(
+-                    "b/417220811",
+-                    "Task id: ${taskData.taskId}, thumbnailData: ${taskData.thumbnailData}, isLocked: true",
+-                )
+                 if (appLockCore()) {
+                     AppLocked(taskData.backgroundColor)
+                 } else {
+@@ -86,13 +82,11 @@ object TaskUiStateMapper {
+                 }
+             }
+             taskData.isAppLocked -> AppLocked(taskData.backgroundColor)
+-            taskData.thumbnailData?.thumbnail == null ->
+-                BackgroundOnly(taskData.backgroundColor).also {
+-                    Log.d(
+-                        "b/417220811",
+-                        "Task id: ${taskData.taskId}, thumbnailData: ${taskData.thumbnailData}, isLocked: false",
+-                    )
+-                }
++            // A null request is still loading. Do not flash an icon over a real snapshot.
++            taskData.thumbnailData == null -> BackgroundOnly(taskData.backgroundColor)
++            taskData.thumbnailData.thumbnail == null ->
++                taskData.icon?.let { AppPlaceholder(taskData.backgroundColor, it) }
++                    ?: BackgroundOnly(taskData.backgroundColor)
+             else ->
+                 SnapshotSplash(
+                     Snapshot(
+diff --git a/quickstep/src/com/android/quickstep/recents/ui/viewmodel/TaskViewModel.kt b/quickstep/src/com/android/quickstep/recents/ui/viewmodel/TaskViewModel.kt
+index 6d3ff73e53a6b6a1e9dde4730a4cfb3e4a01a840..6ddb9572a9a729bb81c4eaa2fc051c0d4211ea49 100644
+--- a/quickstep/src/com/android/quickstep/recents/ui/viewmodel/TaskViewModel.kt
++++ b/quickstep/src/com/android/quickstep/recents/ui/viewmodel/TaskViewModel.kt
+@@ -17,7 +17,6 @@
+ package com.android.quickstep.recents.ui.viewmodel
+ 
+ import android.annotation.ColorInt
+-import android.util.Log
+ import androidx.annotation.VisibleForTesting
+ import androidx.core.graphics.ColorUtils
+ import com.android.launcher3.concurrent.annotations.LightweightBackground
+@@ -128,13 +127,11 @@ constructor(
+ 
+     fun bind(taskViewType: TaskViewType, vararg taskId: TaskId) {
+         this.taskViewType = taskViewType
+-        taskIds.value =
+-            taskId.toSet().also { Log.d(TAG, "bind $this as $taskViewType to taskIds: $it") }
++        taskIds.value = taskId.toSet()
+     }
+ 
+     fun unbind() {
+         taskIds.value = emptySet()
+-        Log.d(TAG, "unbind $this")
+     }
+ 
+     fun isThumbnailValid(
+@@ -241,7 +238,6 @@ constructor(
+     @ColorInt private fun Int.removeAlpha(): Int = ColorUtils.setAlphaComponent(this, 0xff)
+ 
+     private companion object {
+-        const val TAG = "TaskViewModel"
+         const val DEBOUNCE_DELAY_MS = 16L
+     }
+ }
+diff --git a/quickstep/src/com/android/quickstep/recents/viewmodel/RecentsViewModel.kt b/quickstep/src/com/android/quickstep/recents/viewmodel/RecentsViewModel.kt
+index aa7c4826b7e5c57c17c33174f253907eace7ccbd..8e6c50073885bd884721ed7439ba623e1a6408fc 100644
+--- a/quickstep/src/com/android/quickstep/recents/viewmodel/RecentsViewModel.kt
++++ b/quickstep/src/com/android/quickstep/recents/viewmodel/RecentsViewModel.kt
+@@ -58,8 +58,14 @@ constructor(
+         recentsViewData.overlayEnabled.value = isOverlayEnabled
+     }
+ 
+-    fun setHighResThumbnailsRequired(highResThumbnailsRequired: Boolean) {
+-        recentsTasksRepository.setHighResThumbnailsRequired(highResThumbnailsRequired)
++    fun setHighResThumbnailsRequired(
++        highResThumbnailsRequired: Boolean,
++        onscreenTaskIds: Set<Int> = emptySet(),
++    ) {
++        recentsTasksRepository.setHighResThumbnailsRequired(
++            highResThumbnailsRequired,
++            onscreenTaskIds,
++        )
+     }
+ 
+     suspend fun waitForThumbnailsToUpdate(updatedThumbnails: Map<Int, ThumbnailData>?) {
+diff --git a/quickstep/src/com/android/quickstep/sysuiconnection/TISBinder.kt b/quickstep/src/com/android/quickstep/sysuiconnection/TISBinder.kt
+index e7be1c571b284367308de2d091f0685c1c97495f..a9bd40cb09ddb1b9139e3fb882a4e2e3bf787ce2 100644
+--- a/quickstep/src/com/android/quickstep/sysuiconnection/TISBinder.kt
++++ b/quickstep/src/com/android/quickstep/sysuiconnection/TISBinder.kt
+@@ -97,6 +97,9 @@ internal constructor(
+     @BinderThread
+     override fun onTaskbarToggled() = withState { taskbarManager.toggleTaskbarStash() }
+ 
++    @BinderThread
++    override fun launchTaskbarApp(index: Int) = withState { taskbarManager.launchTaskbarApp(index) }
++
+     @BinderThread
+     override fun onOverviewToggle() = withState {
+         TestLogging.recordEvent(TestProtocol.SEQUENCE_MAIN, "onOverviewToggle")
+diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt b/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
+index a3dfaa98a8fbad30a3071a6eccb28488dabe2729..20e5b248be5474264a7679c52e1f3efbb0c8766c 100644
+--- a/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
++++ b/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
+@@ -288,10 +288,15 @@ class TaskContentView @JvmOverloads constructor(context: Context, attrs: Attribu
+ 
+     private fun createTaskThumbnailView() {
+         if (taskThumbnailView == null) {
+-            taskThumbnailView =
++            val thumbnail =
+                 findViewById<ViewStub>(R.id.snapshot)
+                     .apply { layoutResource = R.layout.task_thumbnail }
+                     .inflate() as TaskThumbnailView
++            thumbnail.parentScaleX = scaleX
++            thumbnail.parentScaleY = scaleY
++            thumbnail.cornerRadius = cornerRadius
++            thumbnail.outlineBounds = outlineBounds
++            taskThumbnailView = thumbnail
+         }
+     }
+ 
+diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailUiState.kt b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailUiState.kt
+index c32dfdeb153a93bdd6d39fd36dfcf1405fbac0a4..1e7f8dd485ffe7b352292226912a437cca198552 100644
+--- a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailUiState.kt
++++ b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailUiState.kt
+@@ -26,6 +26,10 @@ sealed class TaskThumbnailUiState {
+ 
+     data class BackgroundOnly(@ColorInt val backgroundColor: Int) : TaskThumbnailUiState()
+ 
++    /** The snapshot request completed with no image, e.g. a restored task after reboot. */
++    data class AppPlaceholder(@ColorInt val backgroundColor: Int, val icon: Drawable) :
++        TaskThumbnailUiState()
++
+     data class AppLocked(@ColorInt val backgroundColor: Int) : TaskThumbnailUiState()
+ 
+     data object LiveTile : TaskThumbnailUiState()
+diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
+index c6efe09b861e9e82e3c725d030b1c447e394e093..3b87a95eeee787f727be6c9de4764e2181063186 100644
+--- a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
++++ b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
+@@ -22,7 +22,6 @@ import android.graphics.Matrix
+ import android.graphics.Outline
+ import android.graphics.Path
+ import android.graphics.Rect
+-import android.graphics.drawable.ShapeDrawable
+ import android.util.AttributeSet
+ import android.util.Log
+ import android.view.View
+@@ -35,6 +34,7 @@ import com.android.launcher3.R
+ import com.android.launcher3.util.MultiPropertyFactory
+ import com.android.launcher3.util.ViewPool
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.AppLocked
++import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.AppPlaceholder
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.BackgroundOnly
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.LiveTile
+ import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.Snapshot
+@@ -52,10 +52,11 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+     private val dimAlpha: MultiPropertyFactory<View> by lazy {
+         MultiPropertyFactory(scrimView, VIEW_ALPHA, ScrimViewAlpha.entries.size, ::maxOf)
+     }
+-    private val outlinePath = Path()
++    private val outlinePath by lazy(LazyThreadSafetyMode.NONE) { Path() }
+     private var onSizeChanged: ((width: Int, height: Int) -> Unit)? = null
+ 
+     private var uiState: TaskThumbnailUiState = Uninitialized
++    private var splashAlpha = 0f
+ 
+     /**
+      * Sets the outline bounds of the view. Default to use view's bound as outline when set to null.
+@@ -70,23 +71,26 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+ 
+     var cornerRadius: Float = 0f
+         set(value) {
++            if (field == value) return
+             field = value
+             invalidateOutline()
+         }
+ 
+     var parentScaleX = 1f
+         set(value) {
++            if (field == value) return
+             field = value
+             // Splash icon should ignore scale on TTV
+-            splashIcon.scaleX = 1 / value
++            splashIcon.scaleX = inverseScale(value)
+             invalidateOutline()
+         }
+ 
+     var parentScaleY = 1f
+         set(value) {
++            if (field == value) return
+             field = value
+             // Splash icon should ignore scale on TTV
+-            splashIcon.scaleY = 1 / value
++            splashIcon.scaleY = inverseScale(value)
+             invalidateOutline()
+         }
+ 
+@@ -100,6 +104,18 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+         defStyleAttr: Int,
+     ) : super(context, attrs, defStyleAttr)
+ 
++    override fun setScaleX(scaleX: Float) {
++        if (this.scaleX == scaleX) return
++        super.setScaleX(scaleX)
++        invalidateOutline()
++    }
++
++    override fun setScaleY(scaleY: Float) {
++        if (this.scaleY == scaleY) return
++        super.setScaleY(scaleY)
++        invalidateOutline()
++    }
++
+     override fun onAttachedToWindow() {
+         super.onAttachedToWindow()
+         clipToOutline = true
+@@ -107,6 +123,18 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+             object : ViewOutlineProvider() {
+                 override fun getOutline(view: View, outline: Outline) {
+                     val outlineRect = outlineBounds ?: bounds
++                    val rx = cornerRadius / scaleX / parentScaleX
++                    val ry = cornerRadius / scaleY / parentScaleY
++                    if (!rx.isFinite() || !ry.isFinite() || rx <= 0f || ry <= 0f) {
++                        outline.setRect(outlineRect)
++                        return
++                    }
++                    // Keep HWUI's round-rect clip for the normal grid. Only asymmetric
++                    // launch and resize transforms require an elliptical path.
++                    if (rx == ry) {
++                        outline.setRoundRect(outlineRect, rx)
++                        return
++                    }
+                     outlinePath.apply {
+                         rewind()
+                         addRoundRect(
+@@ -114,8 +142,8 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+                             outlineRect.top.toFloat(),
+                             outlineRect.right.toFloat(),
+                             outlineRect.bottom.toFloat(),
+-                            cornerRadius / scaleX / parentScaleX,
+-                            cornerRadius / scaleY / parentScaleY,
++                            rx,
++                            ry,
+                             Path.Direction.CW,
+                         )
+                     }
+@@ -132,13 +160,29 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+ 
+     fun setState(state: TaskThumbnailUiState, taskId: Int? = null) {
+         if (uiState == state) return
+-        logDebug("taskId: $taskId - uiState changed from: $uiState to: $state")
++        if (Log.isLoggable(TAG, Log.VERBOSE)) {
++            Log.v(
++                TAG,
++                "Task $taskId: ${uiState.javaClass.simpleName} to ${state.javaClass.simpleName}",
++            )
++        }
++        // A low-to-high resolution swap replaces all snapshot fields in place.
++        // Leave the image visible and keep the current scrim and splash animation.
++        val updatingSnapshot = uiState is SnapshotSplash && state is SnapshotSplash
+         uiState = state
+-        resetViews()
++        if (!updatingSnapshot) resetViews()
+         when (state) {
+             is Uninitialized -> {}
+             is LiveTile -> drawLiveWindow()
+             is SnapshotSplash -> drawSnapshotSplash(state)
++            is AppPlaceholder -> {
++                drawBackground(state.backgroundColor)
++                // Never take the drawable callback away from the header icon.
++                splashIcon.setImageDrawable(
++                    state.icon.constantState?.newDrawable(resources)?.mutate()
++                )
++                splashIcon.alpha = 1f
++            }
+             is BackgroundOnly -> drawBackground(state.backgroundColor)
+             is AppLocked -> drawAppLocked(state.backgroundColor)
+         }
+@@ -159,6 +203,8 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+     }
+ 
+     fun updateSplashAlpha(value: Float) {
++        splashAlpha = value
++        if (uiState !is SnapshotSplash) return
+         splashBackground.alpha = value
+         splashIcon.alpha = value
+     }
+@@ -179,8 +225,14 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+         splashIcon.alpha = 0f
+         splashIcon.setImageDrawable(null)
+         appLockIcon.isInvisible = true
+-        scrimView.alpha = 0f
+-        alpha = 1.0f
++        // A low-to-high resolution replacement can arrive during a launch or a menu
++        // animation. Clear animation state only when the tile itself is released.
++        if (uiState == Uninitialized) {
++            splashAlpha = 0f
++            updateTintAmount(0f)
++            updateMenuOpenProgress(0f)
++            alpha = 1f
++        }
+         setBackgroundColor(Color.TRANSPARENT)
+     }
+ 
+@@ -201,8 +253,10 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+         drawSnapshot(snapshotSplash.snapshot)
+ 
+         splashBackground.setBackgroundColor(snapshotSplash.snapshot.backgroundColor)
+-        val icon = snapshotSplash.splash?.constantState?.newDrawable()?.mutate() ?: ShapeDrawable()
+-        splashIcon.setImageDrawable(icon)
++        splashIcon.setImageDrawable(
++            snapshotSplash.splash?.constantState?.newDrawable(resources)?.mutate()
++        )
++        updateSplashAlpha(splashAlpha)
+     }
+ 
+     private fun drawSnapshot(snapshot: Snapshot) {
+@@ -219,14 +273,15 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+         }
+     }
+ 
+-    private fun logDebug(message: String) {
+-        Log.d(TAG, "[TaskThumbnailView@${Integer.toHexString(hashCode())}] $message")
+-    }
+-
+     private companion object {
+         const val TAG = "TaskThumbnailView"
+         private const val MAX_SCRIM_ALPHA = 0.4f
+ 
++        private fun inverseScale(scale: Float): Float {
++            val inverse = 1f / scale
++            return if (inverse.isFinite()) inverse else 1f
++        }
++
+         enum class ScrimViewAlpha {
+             MenuProgress,
+             TintAmount,
+diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/data/TaskThumbnailDataSource.kt b/quickstep/src/com/android/quickstep/task/thumbnail/data/TaskThumbnailDataSource.kt
+index 48eac4b535ac8c37075b93699bdcfe218af159e3..2ec86854b78da23f36f44a25b53df809c86d70d9 100644
+--- a/quickstep/src/com/android/quickstep/task/thumbnail/data/TaskThumbnailDataSource.kt
++++ b/quickstep/src/com/android/quickstep/task/thumbnail/data/TaskThumbnailDataSource.kt
+@@ -34,6 +34,9 @@ interface TaskThumbnailDataSource {
+ 
+     fun getCacheSize(): Int
+ 
++    /** The first visible task on any display opens the working set. The last one closes it. */
++    fun setOverviewVisible(visible: Boolean) {}
++
+     fun updateCacheSizeAndRemoveExcess(): Boolean
+ 
+     enum class RequestResolution {
+diff --git a/quickstep/src/com/android/quickstep/util/BaseDepthControllerImpl.java b/quickstep/src/com/android/quickstep/util/BaseDepthControllerImpl.java
+index a4a4279219ecc1451a81b8a86019a029497bc20e..05b79a97a8051725b586c5c488f5e075fedbb555 100644
+--- a/quickstep/src/com/android/quickstep/util/BaseDepthControllerImpl.java
++++ b/quickstep/src/com/android/quickstep/util/BaseDepthControllerImpl.java
+@@ -226,6 +226,10 @@ public class BaseDepthControllerImpl<
+     private void applyDepthAndBlur(@Nullable SurfaceTransaction surfaceTransaction,
+             boolean applyImmediately, boolean skipSimilarBlur) {
+ 
++        if (!BlurUtils.supportsBlursOnWindows()) {
++            return;
++        }
++
+         IBinder windowToken = mContainer.getRootView().getWindowToken();
+         float wallpaperZoom = mDepth;
+         if (Flags.enableExpressiveFolderExpansion()) {
+@@ -235,10 +239,6 @@ public class BaseDepthControllerImpl<
+         if (windowToken != null) {
+             mWallpaperManager.setWallpaperZoomOut(windowToken, wallpaperZoom);
+         }
+-
+-        if (!BlurUtils.supportsBlursOnWindows()) {
+-            return;
+-        }
+         if (mBaseSurface == null) {
+             Log.d(TAG, "mSurface is null and mCurrentBlur is: " + mCurrentBlur);
+             return;
+diff --git a/quickstep/src/com/android/quickstep/util/BorderAnimator.kt b/quickstep/src/com/android/quickstep/util/BorderAnimator.kt
+index 8336d076c01db6111a4ed7d3ce6c3c2a4cc2948b..dc7cd62fd48dff67b2471efaaf80ea6e978d41bd 100644
+--- a/quickstep/src/com/android/quickstep/util/BorderAnimator.kt
++++ b/quickstep/src/com/android/quickstep/util/BorderAnimator.kt
+@@ -186,6 +186,9 @@ private constructor(
+      * Call this method in the target view's [View.draw] method after calling super.
+      */
+     fun drawBorder(canvas: Canvas) {
++        // Paint.setColor() can reset the alpha while hidden. A zero-width stroke
++        // would then draw a one-pixel hairline.
++        if (borderAnimationParams.animationProgress == 0f || borderPaint.alpha == 0) return
+         with(borderAnimationParams) {
+             val radius = borderRadiusPx + radiusAdjustment
+             canvas.drawRoundRect(
+@@ -225,6 +228,15 @@ private constructor(
+     /** Shows/hides the border, optionally with an animation. */
+     fun setBorderVisibility(visible: Boolean, animated: Boolean) {
+         if (animated) {
++            // Enabling task hover/focus hides both outlines on every unfocused card.
++            // Don't run a zero-to-zero fade or scale the view for an invisible border.
++            // A cancelled appearance can still have a layout listener at progress zero.
++            if (
++                !visible &&
++                    borderAnimationProgress.isSettledOnValue(0f) &&
++                    !borderAnimationParams.trackingLayout &&
++                    runningColorAnimation == null
++            ) return
+             buildAnimator(visible).start()
+             return
+         }
+@@ -278,6 +290,8 @@ private constructor(
+         val borderBounds = Rect()
+         var animationProgress = 0f
+         private var layoutChangeListener: OnLayoutChangeListener? = null
++        val trackingLayout: Boolean
++            get() = layoutChangeListener != null
+ 
+         abstract val alignmentAdjustmentInset: Int
+         abstract val radiusAdjustment: Float
+diff --git a/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt b/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
+index bf60b87b899838415c259577576c5cb90443d213..b80e2d6d24720de05f2dbb3a9857fcba87ee37ee 100644
+--- a/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
++++ b/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
+@@ -22,7 +22,7 @@ import kotlin.math.max
+ /** Helper class for navigating RecentsView grid tasks via arrow keys and tab. */
+ class TaskGridNavHelper(
+     private val topIds: IntArray,
+-    bottomIds: IntArray,
++    private val bottomIds: IntArray,
+     largeTileIds: List<Int>,
+     hasAddDesktopButton: Boolean,
+ ) {
+@@ -58,57 +58,43 @@ class TaskGridNavHelper(
+         direction: TaskNavDirection,
+         cycle: Boolean,
+     ): Int {
+-        val inTop = topRowIds.contains(currentPageTaskViewId)
+-        val inBottom = bottomRowIds.contains(currentPageTaskViewId)
+-        if (!inTop && !inBottom) {
+-            return currentPageTaskViewId
+-        }
+-        val index =
+-            if (inTop) topRowIds.indexOf(currentPageTaskViewId)
+-            else bottomRowIds.indexOf(currentPageTaskViewId)
+-        val maxSize = max(topRowIds.size, bottomRowIds.size)
++        val topIndex = topRowIds.indexOf(currentPageTaskViewId)
++        val inTop = topIndex >= 0
++        val index = if (inTop) topIndex else bottomRowIds.indexOf(currentPageTaskViewId)
++        if (index < 0) return currentPageTaskViewId
++
++        // Both rows are padded to the same size, including the shared buttons at the ends.
++        val shared = topRowIds[index] == bottomRowIds[index]
+         val nextIndex = index + delta
++        val next =
++            if (cycle) Math.floorMod(nextIndex, topRowIds.size)
++            else nextIndex.coerceIn(0, topRowIds.lastIndex)
+ 
+         return when (direction) {
+-            TaskNavDirection.UP,
+-            TaskNavDirection.DOWN -> {
+-                if (inTop) bottomRowIds[index] else topRowIds[index]
+-            }
+-            TaskNavDirection.LEFT -> {
+-                val boundedIndex =
+-                    if (cycle) nextIndex % maxSize else nextIndex.coerceAtMost(maxSize - 1)
+-                if (inTop) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
+-            }
+-            TaskNavDirection.RIGHT -> {
+-                val boundedIndex =
+-                    if (cycle) (if (nextIndex < 0) maxSize - 1 else nextIndex)
+-                    else nextIndex.coerceAtLeast(0)
+-                val inOriginalTop = topIds.contains(currentPageTaskViewId)
+-                if (inOriginalTop) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
+-            }
+-            TaskNavDirection.TAB -> {
+-                val boundedIndex =
+-                    if (cycle) (if (nextIndex < 0) maxSize - 1 else nextIndex % maxSize)
+-                    else nextIndex.coerceAtMost(maxSize - 1)
+-                if (delta >= 0) {
+-                    if (inTop && topRowIds[index] != bottomRowIds[index]) bottomRowIds[index]
+-                    else topRowIds[boundedIndex]
+-                } else {
+-                    if (topRowIds.contains(currentPageTaskViewId)) {
+-                        if (boundedIndex < 0) {
+-                            // If no cycling, always return the first task.
+-                            topRowIds[0]
+-                        } else {
+-                            bottomRowIds[boundedIndex]
+-                        }
+-                    } else {
+-                        // Go up to top if there is task above
+-                        if (topRowIds[index] != bottomRowIds[index]) topRowIds[index]
+-                        else bottomRowIds[boundedIndex]
++            TaskNavDirection.UP ->
++                if (cycle && inTop) bottomRowIds[index] else topRowIds[index]
++            TaskNavDirection.DOWN ->
++                if (cycle && !inTop) topRowIds[index] else bottomRowIds[index]
++            TaskNavDirection.LEFT, TaskNavDirection.RIGHT -> {
++                // A task duplicated to fill an uneven column retains its own row. Leave
++                // a full-height tile via the first or last row in traversal order, even in RTL.
++                val useTop =
++                    when {
++                        !shared -> inTop
++                        topIds.contains(currentPageTaskViewId) -> true
++                        bottomIds.contains(currentPageTaskViewId) -> false
++                        else -> delta >= 0
+                     }
+-                }
++                if (useTop) topRowIds[next] else bottomRowIds[next]
+             }
+-            else -> currentPageTaskViewId
++            TaskNavDirection.TAB ->
++                when {
++                    delta >= 0 && inTop && !shared -> bottomRowIds[index]
++                    delta >= 0 -> topRowIds[next]
++                    !inTop -> topRowIds[index]
++                    !cycle && nextIndex < 0 -> topRowIds.first()
++                    else -> bottomRowIds[next]
++                }
+         }
+     }
+ 
+diff --git a/quickstep/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCache.java b/quickstep/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCache.java
+index 086415dce6a3391c9b58d87143c7be8040e7cd79..97d597a6e0500e10911b51ca55f1b56676b3471b 100644
+--- a/quickstep/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCache.java
++++ b/quickstep/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCache.java
+@@ -33,8 +33,8 @@ import java.util.function.Predicate;
+ /**
+  * A class to cache task id and its corresponding object (e.g. thumbnail)
+  *
+- * <p>Maximum size of the cache should be provided when creating this class. When the number of
+- * entries is larger than its max size, it would remove the entry with the smallest last active time
++ * <p>The budget is measured in full-size entries. Evict the oldest tasks by last active time.
++ * Callers can temporarily share one slot between four quarter-size entries.
+  * @param <V> Type of object stored in the cache
+  */
+ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+@@ -43,9 +43,10 @@ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+     private final Map<Integer, Entry<V>> mMap;
+     // To sort task id by last active time
+     private final PriorityQueue<Task.TaskKey> mQueue;
++    @Nullable private Predicate<V> mQuarterSizePredicate;
+ 
+     public TaskKeyByLastActiveTimeCache(int maxSize) {
+-        mMap = new HashMap(0);
++        mMap = new HashMap<>();
+         mQueue = new PriorityQueue<>(Comparator.comparingLong(t -> t.lastActiveTime));
+         mMaxSize = new AtomicInteger(maxSize);
+     }
+@@ -98,7 +99,8 @@ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+     @Nullable
+     public synchronized V getAndInvalidateIfModified(Task.TaskKey key) {
+         Entry<V> entry = mMap.get(key.id);
+-        if (entry != null && entry.mKey.windowingMode == key.windowingMode
++        if (entry != null && entry.mKey.userId == key.userId
++                && entry.mKey.windowingMode == key.windowingMode
+                 && entry.mKey.lastActiveTime >= key.lastActiveTime) {
+             return entry.mValue;
+         } else {
+@@ -114,13 +116,14 @@ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+     @Override
+     public final synchronized void put(Task.TaskKey key, V value) {
+         if (key != null && value != null) {
+-            Entry<V> entry = mMap.get(key.id);
+-            // If the same key already exist, remove item for existing key
++            if (mMaxSize.get() <= 0) return;
++            Entry<V> entry = mMap.remove(key.id);
++            // The new entry may have a different revision or resolution.
+             if (entry != null) {
+                 mQueue.remove(entry.mKey);
+             }
+ 
+-            removeExcessIfNeeded(mMaxSize.get() - 1);
++            trimToBudget(value);
+             mMap.put(key.id, new Entry<>(key, value));
+             mQueue.add(key);
+         } else {
+@@ -132,27 +135,72 @@ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+      * Updates the cache entry if it is already present in the cache
+      */
+     @Override
+-    public synchronized void updateIfAlreadyInCache(int taskId, V data) {
++    public synchronized void updateIfAlreadyInCache(int taskId, @Nullable V data) {
+         Entry<V> entry = mMap.get(taskId);
+         if (entry != null) {
+-            entry.mValue = data;
++            if (data == null) {
++                remove(entry.mKey);
++                return;
++            }
++            if (quarters(data) == quarters(entry.mValue)) {
++                entry.mValue = data;
++            } else {
++                // Keep an in-flight upgrade in the cache, even for an older task.
++                put(entry.mKey, data);
++            }
+         }
+     }
+ 
++    /** Passing null restores the normal count limit immediately. */
++    public synchronized void setQuarterSizePredicate(@Nullable Predicate<V> predicate) {
++        mQuarterSizePredicate = predicate;
++        trimToBudget(null);
++    }
++
+     /**
+      * Updates cache size and remove excess if the number of existing entries is larger than new
+      * cache size
+      */
+     @Override
+     public synchronized void updateCacheSizeAndRemoveExcess(int cacheSize) {
+-        mMaxSize.compareAndSet(mMaxSize.get(), cacheSize);
+-        removeExcessIfNeeded(mMaxSize.get());
++        mMaxSize.set(Math.max(0, cacheSize));
++        trimToBudget(null);
+     }
+ 
+-    private synchronized void removeExcessIfNeeded(int maxSize) {
+-        while (mQueue.size() > maxSize && !mQueue.isEmpty()) {
+-            Task.TaskKey key = mQueue.poll();
+-            mMap.remove(key.id);
++    private int quarters(V value) {
++        return mQuarterSizePredicate != null && mQuarterSizePredicate.test(value) ? 1 : 4;
++    }
++
++    // Caller holds the cache lock. Recount a small set only when the ordinary count limit
++    // is exceeded. This keeps in-place promotions, task removals and resizes consistent.
++    private void trimToBudget(@Nullable V incoming) {
++        int count = mMap.size() + (incoming == null ? 0 : 1);
++        int maxSize = mMaxSize.get();
++        if (count <= maxSize) return;
++        int small = incoming != null && quarters(incoming) == 1 ? 1 : 0;
++        for (Entry<V> entry : mMap.values()) {
++            if (quarters(entry.mValue) == 1) small++;
++        }
++        while (4L * count - 3L * small > 4L * maxSize && !mQueue.isEmpty()) {
++            Task.TaskKey key = mQueue.element();
++            // WM can return a resident full-size image for a low-res request. With
++            // the newest cards all full-size, pure task age evicts every older
++            // disk-backed preview at each reversal. Reserve at most one slot for
++            // these small images while the tablet grid is visible.
++            if (maxSize >= 8 && small > 0 && small <= 4
++                    && quarters(mMap.get(key.id).mValue) == 1) {
++                Task.TaskKey oldestFull = null;
++                for (Entry<V> entry : mMap.values()) {
++                    if (quarters(entry.mValue) == 4 && (oldestFull == null
++                            || entry.mKey.lastActiveTime < oldestFull.lastActiveTime)) {
++                        oldestFull = entry.mKey;
++                    }
++                }
++                if (oldestFull != null) key = oldestFull;
++            }
++            if (quarters(mMap.get(key.id).mValue) == 1) small--;
++            remove(key);
++            count--;
+         }
+     }
+ 
+@@ -168,7 +216,7 @@ public class TaskKeyByLastActiveTimeCache<V> implements TaskKeyCache<V> {
+      * Get current size of the cache
+      */
+     @Override
+-    public int getSize() {
++    public synchronized int getSize() {
+         return mMap.size();
+     }
+ 
+diff --git a/quickstep/src/com/android/quickstep/views/GridScrollPressure.java b/quickstep/src/com/android/quickstep/views/GridScrollPressure.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc0ced0435136f4f7ef081d6b185704f24d2a29b
+--- /dev/null
++++ b/quickstep/src/com/android/quickstep/views/GridScrollPressure.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++/** Per-scroll GPU feedback. All times are monotonic nanoseconds. */
++final class GridScrollPressure {
++    private long mLastFrame;
++    private long mPeriod;
++    private long mLastHint;
++    private boolean mBusy;
++
++    boolean needsHint(long frame, long gpu, long total, long period, long now) {
++        if (period <= 0 || period > 8_500_000 || frame <= 0 || frame > now
++                || now - frame > 4 * period || frame <= mLastFrame || gpu <= 0 || total < gpu) {
++            mBusy = false;
++            return false;
++        }
++        // Unrelated layout spikes and a single slow fence shouldn't raise the GPU vote.
++        boolean consecutive = period == mPeriod && frame - mLastFrame <= period * 3 / 2;
++        boolean increase = consecutive && mBusy && gpu >= period * 7 / 10
++                && total >= period * 9 / 10 && (mLastHint == 0 || frame - mLastHint >= 5 * period);
++        mLastFrame = frame;
++        mPeriod = period;
++        mBusy = gpu >= period / 2;
++        if (increase) mLastHint = frame;
++        return increase;
++    }
++}
+diff --git a/quickstep/src/com/android/quickstep/views/IconAppChipView.kt b/quickstep/src/com/android/quickstep/views/IconAppChipView.kt
+index af7efb48b9d6b7538a9ab784c10226c8dfb6b60e..c61e1194ed5805dfcff0cbd958cb822e091baed1 100644
+--- a/quickstep/src/com/android/quickstep/views/IconAppChipView.kt
++++ b/quickstep/src/com/android/quickstep/views/IconAppChipView.kt
+@@ -69,7 +69,6 @@ constructor(
+     private var iconArrowView: ImageView? = null
+     private var menuAnchorView: View? = null
+ 
+-    // Two textview so we can ellipsize the collapsed view and crossfade on expand to the full name.
+     private var appTitle: TextView? = null
+     private var isLayoutNaturalToLauncher = true
+ 
+@@ -247,8 +246,8 @@ constructor(
+     }
+ 
+     fun setText(text: CharSequence?) {
+-        if (text == appTitle?.text) return
+-        appTitle?.text = text
++        val label = text ?: ""
++        if (label != appTitle?.text) appTitle?.text = label
+     }
+ 
+     fun getDrawable(): Drawable? = iconView?.drawable
+diff --git a/quickstep/src/com/android/quickstep/views/LauncherRecentsView.java b/quickstep/src/com/android/quickstep/views/LauncherRecentsView.java
+index 1b0786164dfd3192ee677e4850c480b2a0c6fc17..a5bb3b223aa95d7159ca1f4eb787852844337b7f 100644
+--- a/quickstep/src/com/android/quickstep/views/LauncherRecentsView.java
++++ b/quickstep/src/com/android/quickstep/views/LauncherRecentsView.java
+@@ -23,12 +23,19 @@ import static com.android.launcher3.LauncherState.OVERVIEW_MODAL_TASK;
+ import static com.android.launcher3.LauncherState.OVERVIEW_SPLIT_SELECT;
+ import static com.android.launcher3.util.Executors.MAIN_EXECUTOR;
+ 
++import android.animation.ValueAnimator;
+ import android.annotation.TargetApi;
+ import android.content.Context;
+ import android.os.Build;
++import android.os.PowerManager;
++import android.os.SystemProperties;
+ import android.util.AttributeSet;
++import android.view.Display;
++import android.view.FrameMetrics;
+ import android.view.MotionEvent;
+ import android.view.ViewGroup;
++import android.view.ViewRootImpl;
++import android.view.Window;
+ 
+ import androidx.annotation.Nullable;
+ 
+@@ -60,6 +67,8 @@ import kotlin.Unit;
+ public class LauncherRecentsView extends RecentsView<QuickstepLauncher, LauncherState>
+         implements StateListener<LauncherState> {
+ 
++    @Nullable private OverviewMetrics mOverviewMetrics;
++
+     public LauncherRecentsView(Context context) {
+         this(context, null);
+     }
+@@ -141,6 +150,7 @@ public class LauncherRecentsView extends RecentsView<QuickstepLauncher, Launcher
+ 
+     @Override
+     public void onStateTransitionStart(LauncherState toState) {
++        stopOverviewMetrics();
+         setOverviewStateEnabled(toState.isRecentsViewVisible);
+ 
+         if (toState.displayOverviewTasksAsGrid(mContainer.getDeviceProfile())) {
+@@ -162,10 +172,80 @@ public class LauncherRecentsView extends RecentsView<QuickstepLauncher, Launcher
+         }
+ 
+         setFreezeViewVisibility(true);
++        if (toState == OVERVIEW && !getStateManager().getCurrentStableState().isRecentsViewVisible
++                && toState.displayOverviewTasksAsGrid(mContainer.getDeviceProfile())) {
++            watchOverviewEntry();
++        }
++    }
++
++    private void watchOverviewEntry() {
++        Display display = getDisplay();
++        if (!isHardwareAccelerated() || getWindowVisibility() != VISIBLE
++                || display == null || display.getDisplayId() != Display.DEFAULT_DISPLAY
++                || display.getRefreshRate() < 140f || (long) getWidth() * getHeight() < 8_000_000
++                || !ValueAnimator.areAnimatorsEnabled()
++                || !SystemProperties.getBoolean("debug.launcher.overview_spike", true)
++                || getContext().getSystemService(PowerManager.class).isPowerSaveMode()) {
++            return;
++        }
++        // Sample just the initial rise. A cancelled state change can stop drawing
++        // without sending a final frame or a transition-complete callback.
++        mOverviewMetrics = new OverviewMetrics();
++        addFrameMetricsListener(mContainer.getWindow(), mOverviewMetrics, getHandler());
++        postDelayed(mOverviewMetrics, 120);
++    }
++
++    private void stopOverviewMetrics() {
++        if (mOverviewMetrics == null) return;
++        removeCallbacks(mOverviewMetrics);
++        removeFrameMetricsListener(mOverviewMetrics);
++        mOverviewMetrics = null;
++    }
++
++    private final class OverviewMetrics implements Window.OnFrameMetricsAvailableListener, Runnable {
++        private final OverviewGpuPressure mPressure = new OverviewGpuPressure();
++
++        @Override
++        public void onFrameMetricsAvailable(Window window, FrameMetrics metrics, int dropped) {
++            if (mOverviewMetrics != this) return;
++            Display display = getDisplay();
++            ViewRootImpl root = getViewRootImpl();
++            if (root == null || display == null || display.getDisplayId() != Display.DEFAULT_DISPLAY
++                    || display.getRefreshRate() < 140f || getStateManager().getState() != OVERVIEW) {
++                stopOverviewMetrics();
++                return;
++            }
++            if (getTaskViewCount() > 1 && mPressure.needsSpike(
++                    metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP),
++                    metrics.getMetric(FrameMetrics.GPU_DURATION),
++                    metrics.getMetric(FrameMetrics.TOTAL_DURATION),
++                    Math.round(1_000_000_000d / display.getRefreshRate()), System.nanoTime())) {
++                root.notifyRendererForGpuLoadSpike("overviewGrid");
++                stopOverviewMetrics();
++            }
++        }
++
++        @Override
++        public void run() {
++            if (mOverviewMetrics == this) stopOverviewMetrics();
++        }
++    }
++
++    @Override
++    protected void onWindowVisibilityChanged(int visibility) {
++        if (visibility != VISIBLE) stopOverviewMetrics();
++        super.onWindowVisibilityChanged(visibility);
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        stopOverviewMetrics();
++        super.onDetachedFromWindow();
+     }
+ 
+     @Override
+     public void onStateTransitionComplete(LauncherState finalState) {
++        stopOverviewMetrics();
+         mUtils.onStateTransitionComplete(finalState);
+         DesktopVisibilityController.INSTANCE.get(mContainer).onLauncherStateChanged(
+                 mContainer.getDisplayId(), finalState);
+diff --git a/quickstep/src/com/android/quickstep/views/OverviewGpuPressure.java b/quickstep/src/com/android/quickstep/views/OverviewGpuPressure.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd472276350905cb4110dcd3a456afd4862b942e
+--- /dev/null
++++ b/quickstep/src/com/android/quickstep/views/OverviewGpuPressure.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++/** Recognizes a rising GPU load early in the transition to a large overview grid. */
++final class OverviewGpuPressure {
++    private long mLastFrame;
++    private long mLastGpu;
++    private long mLastPeriod;
++    private boolean mSent;
++
++    boolean needsSpike(long frame, long gpu, long total, long period, long now) {
++        // The 120 Hz and slower schedules already leave more room for the transition.
++        if (mSent || period <= 0 || period > 7_200_000L || frame <= mLastFrame || frame > now
++                || now - frame > 4 * period || gpu <= 0 || total < gpu) {
++            mLastGpu = 0;
++            return false;
++        }
++        // Require two consecutive GPU-heavy frames. A single slow layout or a late
++        // fence from the previous scene should not raise the GPU floor.
++        mSent = period == mLastPeriod && frame - mLastFrame <= period * 3 / 2
++                && mLastGpu >= period * 2 / 5 && gpu >= mLastGpu && total >= period * 2 / 3;
++        mLastFrame = frame;
++        mLastGpu = gpu;
++        mLastPeriod = period;
++        return mSent;
++    }
++}
+diff --git a/quickstep/src/com/android/quickstep/views/RecentsView.java b/quickstep/src/com/android/quickstep/views/RecentsView.java
+index 4ca0a119f5eaade708989b74d4c0ed6b55594959..17144d932d4740c4df5a97e691bda1201cc8befa 100644
+--- a/quickstep/src/com/android/quickstep/views/RecentsView.java
++++ b/quickstep/src/com/android/quickstep/views/RecentsView.java
+@@ -78,6 +78,7 @@ import android.animation.ObjectAnimator;
+ import android.animation.PropertyValuesHolder;
+ import android.animation.ValueAnimator;
+ import android.annotation.SuppressLint;
++import android.app.Activity;
+ import android.app.ActivityManager;
+ import android.content.Context;
+ import android.content.Intent;
+@@ -95,6 +96,7 @@ import android.graphics.RectF;
+ import android.graphics.drawable.Drawable;
+ import android.os.Bundle;
+ import android.os.SystemClock;
++import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.os.UserHandle;
+ import android.os.VibrationEffect;
+@@ -106,6 +108,8 @@ import android.util.AttributeSet;
+ import android.util.FloatProperty;
+ import android.util.Log;
+ import android.util.Pair;
++import android.view.Display;
++import android.view.FrameMetrics;
+ import android.view.HapticFeedbackConstants;
+ import android.view.InputDevice;
+ import android.view.KeyEvent;
+@@ -115,7 +119,9 @@ import android.view.RemoteAnimationTarget;
+ import android.view.View;
+ import android.view.ViewDebug;
+ import android.view.ViewGroup;
++import android.view.ViewRootImpl;
+ import android.view.ViewTreeObserver.OnScrollChangedListener;
++import android.view.Window;
+ import android.view.accessibility.AccessibilityEvent;
+ import android.view.accessibility.AccessibilityNodeInfo;
+ import android.view.animation.Interpolator;
+@@ -490,6 +496,8 @@ public abstract class RecentsView<
+     // OverScroll constants
+     private static final int OVERSCROLL_PAGE_SNAP_ANIMATION_DURATION = 270;
+ 
++    private Window.OnFrameMetricsAvailableListener mGridMetrics;
++
+     private static final float SIGNIFICANT_MOVE_SCREEN_WIDTH_PERCENTAGE = 0.15f;
+ 
+     private static final float FOREGROUND_SCRIM_TINT = 0.32f;
+@@ -531,6 +539,7 @@ public abstract class RecentsView<
+ 
+     protected final CONTAINER_TYPE mContainer;
+     private final float mFastFlingVelocity;
++    private boolean mWasFlingingFast;
+     private final int mScrollHapticMinGapMillis;
+     private final int mSplitPlaceholderSize;
+     private final int mSplitPlaceholderInset;
+@@ -1031,6 +1040,7 @@ public abstract class RecentsView<
+     @Override
+     protected void onWindowVisibilityChanged(int visibility) {
+         super.onWindowVisibilityChanged(visibility);
++        if (visibility != VISIBLE) stopGridMetrics();
+         updateTaskStackListenerState();
+     }
+ 
+@@ -1120,6 +1130,7 @@ public abstract class RecentsView<
+ 
+     @Override
+     protected void onDetachedFromWindow() {
++        stopGridMetrics();
+         super.onDetachedFromWindow();
+ 
+         updateTaskStackListenerState();
+@@ -1570,6 +1581,7 @@ public abstract class RecentsView<
+ 
+     @Override
+     protected void onPageEndTransition() {
++        stopGridMetrics();
+         super.onPageEndTransition();
+         ActiveGestureProtoLogProxy.logOnPageEndTransition(getNextPage());
+         if (!mContainer.getDeviceProfile().getDeviceProperties().isLargeScreen()) {
+@@ -1813,9 +1825,9 @@ public abstract class RecentsView<
+         if (taskGroups == null) {
+             Log.d(TAG,
+                     "applyLoadPlan - taskGroups is null - taskListChangeId: " + taskListChangeId);
+-        } else {
+-            Log.d(TAG, "applyLoadPlan - taskGroups: " + taskGroups.stream().map(
+-                    GroupTask::toString).toList() + ", taskListChangeId: " + taskListChangeId);
++        } else if (Log.isLoggable(TAG, Log.DEBUG)) {
++            Log.d(TAG, "applyLoadPlan - groups: " + taskGroups.size()
++                    + ", taskListChangeId: " + taskListChangeId);
+         }
+         if (!mLoadPlanEverApplied) {
+             mLoadPlanEverApplied = true;
+@@ -2343,7 +2355,20 @@ public abstract class RecentsView<
+ 
+         // Update the high res thumbnail loader state
+         if (enableLowResThumbnailPreloading()) {
+-            mRecentsViewModel.setHighResThumbnailsRequired(!isFlingingFast);
++            Set<Integer> onscreen = Collections.emptySet();
++            // getVisibleTaskIds() includes a column beyond either edge for preloading.
++            // Only collect the actual viewport when upgrades resume, never on every frame.
++            if (mWasFlingingFast && !isFlingingFast && showAsGrid()
++                    && SystemProperties.getBoolean("debug.launcher.viewport_first", true)) {
++                onscreen = new HashSet<>();
++                for (TaskView taskView : getTaskViews()) {
++                    if (isTaskViewVisible(taskView)) {
++                        onscreen.addAll(taskView.getTaskIdSet());
++                    }
++                }
++            }
++            mWasFlingingFast = isFlingingFast;
++            mRecentsViewModel.setHighResThumbnailsRequired(!isFlingingFast, onscreen);
+         } else {
+             mRecentsModel.getThumbnailCache().getHighResLoadingState().setFlingingFast(
+                     isFlingingFast);
+@@ -3446,23 +3471,82 @@ public abstract class RecentsView<
+                 DISMISS_ANIMATION_ENDS_MESSAGE);
+     }
+ 
++    private void startGridMetrics() {
++        if (mGridMetrics != null || !isHardwareAccelerated()
++                || !(mContainer instanceof Activity activity)
++                || !SystemProperties.getBoolean("debug.launcher.grid_feedback", true)) {
++            return;
++        }
++        // The window's ordinary HWUI report is CPU-only. Observe completed GPU
++        // work just while the user is moving through columns with the keyboard.
++        mGridMetrics = new Window.OnFrameMetricsAvailableListener() {
++            private final GridScrollPressure mPressure = new GridScrollPressure();
++
++            @Override
++            public void onFrameMetricsAvailable(Window window, FrameMetrics metrics, int dropped) {
++                if (mGridMetrics != this) return;
++                Display display = getDisplay();
++                ViewRootImpl root = getViewRootImpl();
++                if (mScroller.isFinished() || !showAsGrid() || root == null || display == null
++                        || display.getDisplayId() != Display.DEFAULT_DISPLAY
++                        || display.getRefreshRate() < 119f) {
++                    stopGridMetrics();
++                    return;
++                }
++                long period = Math.round(1_000_000_000d / display.getRefreshRate());
++                if (mPressure.needsHint(metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP),
++                        metrics.getMetric(FrameMetrics.GPU_DURATION),
++                        metrics.getMetric(FrameMetrics.TOTAL_DURATION), period, System.nanoTime())) {
++                    root.notifyRendererForGpuLoadUp("recentsGridPressure");
++                }
++            }
++        };
++        addFrameMetricsListener(activity.getWindow(), mGridMetrics, getHandler());
++    }
++
++    private void stopGridMetrics() {
++        if (mGridMetrics == null) return;
++        removeFrameMetricsListener(mGridMetrics);
++        mGridMetrics = null;
++    }
++
+     protected boolean snapToPageRelative(int delta, boolean cycle,
+             TaskGridNavHelper.TaskNavDirection direction) {
+-        // Set next page if scroll animation is still running, otherwise cannot snap to the
+-        // next page on successive key presses. Setting the current page aborts the scroll.
+-        if (!mScroller.isFinished()) {
+-            setCurrentPage(getNextPage());
+-        }
+         int pageCount = getPageCount();
+         if (pageCount == 0) {
+             return false;
+         }
+         final int newPageUnbound = getNextPageInternal(delta, direction, cycle);
+-        if (!cycle && (newPageUnbound < 0 || newPageUnbound > pageCount)) {
++        // Grid navigation already handles wrapping. A missing grid item must not wrap to
++        // the last child (Clear All) while the task list is being rebound.
++        if ((!cycle || showAsGrid()) && (newPageUnbound < 0 || newPageUnbound >= pageCount)) {
+             return false;
+         }
+         final int newPage = (newPageUnbound + pageCount) % pageCount;
+-        snapToPage(newPage);
++        // PagedView retargets the scroller from its current pixel position. Committing
++        // the previous destination first jumps by the entire unscrolled distance on
++        // each repeated key and reports a page switch that never finished.
++        if (mScroller.isFinished() || getNextPage() != newPage) {
++            int previousDirection = mScroller.isFinished() ? 0
++                    : Integer.compare(mScroller.getFinalX(), mScroller.getStartX());
++            if (snapToPage(newPage) && showAsGrid()
++                    && previousDirection != Integer.compare(
++                            mScroller.getFinalX(), mScroller.getStartX())) {
++                // Keyboard navigation gets no touch hint. Only the start of a scroll or
++                // a reversal exposes a new set of columns. Same-column focus changes,
++                // held keys in one direction and the remainder of the fling need none.
++                Display display = getDisplay();
++                ViewRootImpl root = getViewRootImpl();
++                if (root != null && display != null
++                        && display.getDisplayId() == Display.DEFAULT_DISPLAY
++                        && display.getRefreshRate() >= 119f) {
++                    startGridMetrics();
++                    if (SystemProperties.getBoolean("debug.launcher.recents_hint", true)) {
++                        root.notifyRendererForGpuLoadUp("recentsGridScroll");
++                    }
++                }
++            }
++        }
+         View child = getChildAt(newPage);
+         if (child != null) {
+             // TAB focuses first focusable (or last if direction reversed), including task itself.
+@@ -3499,16 +3583,20 @@ public abstract class RecentsView<
+                 mUtils.getBottomRowIdArray(), mUtils.getLargeTaskViewIds(),
+                 mAddDesktopButton != null);
+ 
+-        // Get current page's task view ID.
+-        TaskView currentPageTaskView = getCurrentPageTaskView();
++        // Focus follows each key immediately. Before the first focus request, navigate
++        // from the pending page even if the previous scroll has not settled yet.
++        View page = getFocusedChild();
++        if (page == null) {
++            page = getPageAt(getNextPage());
++        }
+         int currentPageTaskViewId;
+         final int clearAllButtonIndex = indexOfChild(mClearAllButton);
+         final int addDesktopButtonIndex = indexOfChild(mAddDesktopButton);
+-        if (currentPageTaskView != null) {
+-            currentPageTaskViewId = currentPageTaskView.getTaskViewId();
+-        } else if (mCurrentPage == clearAllButtonIndex) {
++        if (page instanceof TaskView taskView) {
++            currentPageTaskViewId = taskView.getTaskViewId();
++        } else if (page != null && page == mClearAllButton) {
+             currentPageTaskViewId = TaskGridNavHelper.CLEAR_ALL_PLACEHOLDER_ID;
+-        } else if (mCurrentPage == addDesktopButtonIndex) {
++        } else if (page != null && page == mAddDesktopButton) {
+             currentPageTaskViewId = TaskGridNavHelper.ADD_DESK_PLACEHOLDER_ID;
+         } else {
+             return INVALID_PAGE;
+diff --git a/quickstep/src/com/android/quickstep/views/TaskHeaderView.kt b/quickstep/src/com/android/quickstep/views/TaskHeaderView.kt
+index 63978ddf6417340149dbdb91f61e2db0e8a0ec95..0deffa7db08cd3faaa77cb01738f4e0b497f8b09 100644
+--- a/quickstep/src/com/android/quickstep/views/TaskHeaderView.kt
++++ b/quickstep/src/com/android/quickstep/views/TaskHeaderView.kt
+@@ -23,7 +23,6 @@ import android.view.TouchDelegate
+ import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+ import android.widget.ImageButton
+ import android.widget.ImageView
+-import android.widget.TextView
+ import androidx.constraintlayout.widget.ConstraintLayout
+ import androidx.core.view.isGone
+ import com.android.launcher3.R
+@@ -32,7 +31,7 @@ import com.android.quickstep.task.thumbnail.TaskHeaderUiState
+ class TaskHeaderView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
+     ConstraintLayout(context, attrs) {
+ 
+-    private val headerTitleView: TextView by lazy { findViewById(R.id.header_app_title) }
++    private val headerTitleView: TaskTitleView by lazy { findViewById(R.id.header_app_title) }
+     private val headerIconView: ImageView by lazy { findViewById(R.id.header_app_icon) }
+     private val headerCloseButton: ImageButton by lazy { findViewById(R.id.header_close_button) }
+ 
+@@ -89,7 +88,7 @@ class TaskHeaderView @JvmOverloads constructor(context: Context, attrs: Attribut
+     }
+ 
+     private fun setHeader(header: TaskHeaderUiState.ThumbnailHeader) {
+-        headerTitleView.text = header.title
++        headerTitleView.bindTitle(header.title)
+         headerIconView.setImageDrawable(header.icon)
+         headerCloseButton.setOnClickListener(header.clickCloseListener)
+     }
+diff --git a/quickstep/src/com/android/quickstep/views/TaskTitleView.java b/quickstep/src/com/android/quickstep/views/TaskTitleView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecf6a03f034ce4de41befb39326cd302b03d06a1
+--- /dev/null
++++ b/quickstep/src/com/android/quickstep/views/TaskTitleView.java
+@@ -0,0 +1,94 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
++
++import android.annotation.SuppressLint;
++import android.content.Context;
++import android.text.TextUtils;
++import android.util.AttributeSet;
++import android.view.ViewGroup;
++import android.widget.TextView;
++
++/** A single-line, dynamically sized task header. */
++@SuppressLint("AppCompatCustomView")
++public final class TaskTitleView extends TextView {
++    private int mMeasuredLineHeight;
++    private int mLastWidthSpec;
++    private int mLastHeightSpec;
++    private int mRowHeight;
++    private boolean mBindingTitle;
++
++    public TaskTitleView(Context context, AttributeSet attrs) {
++        super(context, attrs);
++    }
++
++    @Override
++    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++        // A sibling may request layout while this task is offscreen. Replacing
++        // the measured row with the blank font metrics would make the next
++        // bind resize the entire grid. Keep only the size, never the title.
++        if (length() == 0 && mRowHeight != 0 && widthMeasureSpec == mLastWidthSpec
++                && heightMeasureSpec == mLastHeightSpec && getMaxLines() == 1
++                && mRowHeight == mMeasuredLineHeight + getCompoundPaddingTop()
++                        + getCompoundPaddingBottom() && getSuggestedMinimumHeight() <= mRowHeight) {
++            setMeasuredDimension(getMeasuredWidthAndState(), mRowHeight);
++            return;
++        }
++        mLastWidthSpec = widthMeasureSpec;
++        mLastHeightSpec = heightMeasureSpec;
++        mRowHeight = length() == 0 ? 0 : getMeasuredHeight();
++        mMeasuredLineHeight = getLayout().getHeight();
++    }
++
++    /**
++     * Offscreen tasks drop their label. An empty line can have different metrics from
++     * the app name, particularly for CJK fonts. Clear the actual text immediately but
++     * keep the measured row until there is a new visible title to size it against.
++     */
++    public void bindTitle(CharSequence title) {
++        final CharSequence value = title == null ? "" : title;
++        if (value.equals(getText())) return;
++        final ViewGroup.LayoutParams params = getLayoutParams();
++        if (!isLaidOut() || isLayoutRequested() || params == null
++                || params.width == WRAP_CONTENT || params.height != WRAP_CONTENT
++                || getWidth() <= getCompoundPaddingLeft() + getCompoundPaddingRight()
++                || getLayout() == null || getMaxLines() != 1
++                || getEllipsize() == TextUtils.TruncateAt.MARQUEE) {
++            setText(value);
++            return;
++        }
++        // TextView synchronously rebuilds the single line at the current fixed width.
++        // Compare with the measured line, not the intermediate empty layout.
++        mBindingTitle = true;
++        try {
++            setText(value);
++        } finally {
++            mBindingTitle = false;
++        }
++        if (getLayout() == null
++                || (length() != 0 && getLayout().getHeight() != mMeasuredLineHeight)) {
++            requestLayout();
++        }
++    }
++
++    @Override
++    public void requestLayout() {
++        if (!mBindingTitle) super.requestLayout();
++    }
++}
+diff --git a/quickstep/src/com/android/quickstep/views/TaskView.kt b/quickstep/src/com/android/quickstep/views/TaskView.kt
+index f530ac84edafaa3e4bcf252b6f849ab82e1ffab3..fb069c1f8d74c4b5f9009ed2a1d573318a8958be 100644
+--- a/quickstep/src/com/android/quickstep/views/TaskView.kt
++++ b/quickstep/src/com/android/quickstep/views/TaskView.kt
+@@ -116,7 +116,7 @@ import kotlinx.coroutines.CoroutineDispatcher
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.cancel
+-import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.conflate
+ import kotlinx.coroutines.launch
+ 
+ /** A task in the Recents view. */
+@@ -572,7 +572,8 @@ constructor(
+     lateinit var lightweightBackgroundDispatcher: CoroutineDispatcher
+     @Inject @Ui lateinit var mainDispatcher: CoroutineDispatcher
+     @Inject lateinit var coroutineScope: CoroutineScope
+-    private val coroutineJobs = mutableListOf<Job>()
++    private var taskStateJob: Job? = null
++    private var attachmentGeneration = 0L
+     private var taskDismissButton: FrameLayout? = null
+     private var taskDismissButtonAnimator: ObjectAnimator? = null
+     private var taskDismissButtonEnabled: Boolean = false
+@@ -875,9 +876,15 @@ constructor(
+             // TaskView binds the ViewModel during onBind, and unbinds it in onRecycle. So it
+             // should start listening here.
+             // TV Lifecycle: onBind -> onAttachedToWindow -> onDetachFromWindow -> onRecycle
+-            coroutineJobs +=
++            if (taskStateJob != null) return@traceSection
++            val generation = attachmentGeneration
++            taskStateJob =
+                 coroutineScope.launch(mainDispatcher) {
+-                    viewModel.state.collectLatest(::updateTaskViewState)
++                    // The renderer is synchronous. Only keep the newest state while Main
++                    // is busy and ignore emissions queued by a previous attachment.
++                    viewModel.state.conflate().collect { state ->
++                        if (generation == attachmentGeneration) updateTaskViewState(state)
++                    }
+                 }
+         }
+ 
+@@ -885,11 +892,13 @@ constructor(
+         traceSection("TaskView.updateTaskViewState") {
+             sysUiStatusNavFlags = state.sysUiStatusNavFlags
+ 
+-            // Updating containers
+-            val mapOfTasks = state.tasks.associateBy { it.taskId }
++            // Single tasks and split pairs need at most two comparisons per tile.
++            val mapOfTasks = if (state.tasks.size > 2) state.tasks.associateBy { it.taskId } else null
+             taskContainers.forEach { container ->
+                 val taskId = container.task.key.id
+-                val containerState = mapOfTasks[taskId]
++                val containerState =
++                    if (mapOfTasks != null) mapOfTasks[taskId]
++                    else state.tasks.firstOrNull { it.taskId == taskId }
+                 val shouldHaveHeader = (type == TaskViewType.DESKTOP)
+                 val shouldShowAppTimer =
+                     (type == TaskViewType.SINGLE || type == TaskViewType.GROUPED)
+@@ -1021,12 +1030,11 @@ constructor(
+         }
+ 
+     fun cancelJobs() {
+-        // The jobs are being cancelled in the background thread. So we make a copy of the
+-        // list to prevent cleaning a new job that might be added to this list during
+-        // onAttach or another moment in the lifecycle.
+-        val coroutineJobsToCancel = coroutineJobs.toList()
+-        coroutineJobs.clear()
+-        if (coroutineJobsToCancel.isEmpty()) return
++        // Invalidate on Main before clearing the tile. Background cancellation can
++        // finish after the view has been recycled and attached to another task.
++        val job = taskStateJob ?: return
++        taskStateJob = null
++        attachmentGeneration++
+ 
+         // TODO(b/391842220): This should ideally be handled in the completion block of the
+         //  jobs above to be cancelled.
+@@ -1047,7 +1055,7 @@ constructor(
+ 
+         coroutineScope.launch(lightweightBackgroundDispatcher) {
+             traceSection("TaskView.onDetachedFromWindow.cancellingJobs") {
+-                coroutineJobsToCancel.forEach { it.cancel("TaskView detaching from window") }
++                job.cancel("TaskView detaching from window")
+             }
+         }
+     }
+@@ -1083,7 +1091,6 @@ constructor(
+             this.taskOverlayFactory = taskOverlayFactory
+ 
+             traceSection("TaskView.onBind.bindViewModel") {
+-                Log.d(TAG, "onBind $context ${orientedState.containerInterface}")
+                 viewModel.bind(type, *taskIds)
+             }
+ 
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/OverviewCommandHelperTest.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/OverviewCommandHelperTest.kt
+index 860117a792e50644ed8b5269b736252488a30d18..fc687ad23d067d159a712377cd720c7964666f4b 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/OverviewCommandHelperTest.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/OverviewCommandHelperTest.kt
+@@ -50,6 +50,8 @@ import com.android.quickstep.views.RecentsView
+ import com.android.quickstep.views.RecentsViewUtils
+ import com.android.quickstep.views.TaskView
+ import com.google.common.truth.Truth.assertThat
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.FutureTask
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -178,6 +180,65 @@ class OverviewCommandHelperTest {
+             .executeCommand(any<CommandInfo>(), any())
+     }
+ 
++    @Test
++    fun concurrentBinderCommands_areBoundedAndConsumedOnce() =
++        testScope.runTest {
++            mockExecuteCommand()
++            val start = CountDownLatch(1)
++            val calls = (0 until 8).map { displayId ->
++                FutureTask {
++                    start.await()
++                    sut.addCommand(CommandType.HOME, displayId)
++                }.also { Thread(it).start() }
++            }
++            start.countDown()
++            val accepted = calls.mapNotNull { it.get() }
++            assertThat(accepted).hasSize(3)
++            runCurrent()
++            assertThat(executeCommandDisplayIds).containsExactlyElementsIn(
++                accepted.map { it.displayId }
++            )
++            assertThat(accepted.all { it.status == CommandStatus.COMPLETED }).isTrue()
++        }
++
++    @Test
++    fun clearingCommands_doesNotDiscardActiveOrScheduleTwice() =
++        testScope.runTest {
++            mockExecuteCommand()
++            sut.addCommand(CommandType.HOME, 0)
++            sut.clearPendingCommands()
++            addCallbackDelay(100)
++            val active = sut.addCommand(CommandType.HOME, 1)!!
++            runCurrent()
++            sut.addCommand(CommandType.HOME, 2)
++            sut.clearPendingCommands()
++            val next = sut.addCommand(CommandType.HOME, 3)!!
++            runCurrent()
++            assertThat(active.status).isEqualTo(CommandStatus.PROCESSING)
++            assertThat(next.status).isEqualTo(CommandStatus.IDLE)
++            advanceTimeBy(101)
++            assertThat(executeCommandDisplayIds).containsExactly(1, 3).inOrder()
++        }
++
++    @Test
++    fun duplicateCompletionCallback_onlyAdvancesQueueOnce() =
++        testScope.runTest {
++            doAnswer { invocation ->
++                    val callback = invocation.getArgument<() -> Unit>(1)
++                    callback()
++                    callback()
++                    true
++                }
++                .`when`(sut)
++                .executeCommand(any<CommandInfo>(), any())
++            val first = sut.addCommand(CommandType.HOME)!!
++            val next = sut.addCommand(CommandType.HOME)!!
++            runCurrent()
++            assertThat(first.status).isEqualTo(CommandStatus.COMPLETED)
++            assertThat(next.status).isEqualTo(CommandStatus.COMPLETED)
++            verify(sut, times(2)).executeCommand(any<CommandInfo>(), any())
++        }
++
+     @Test
+     fun whenFirstCommandIsAdded_executeCommandImmediately() =
+         testScope.runTest {
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTaskThumbnailDataSource.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTaskThumbnailDataSource.kt
+index 1a77bc05270fa4bfe35f349d1028cb0d02e8c407..bb261c0704bbb4227e61ffd8816e08909d9a9e0a 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTaskThumbnailDataSource.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTaskThumbnailDataSource.kt
+@@ -32,6 +32,7 @@ class FakeTaskThumbnailDataSource : TaskThumbnailDataSource {
+         (0..10).associateWith { mock<Bitmap>() }.toMutableMap()
+     private val completionPrevented: MutableSet<Int> = mutableSetOf()
+     private val getThumbnailCalls = mutableMapOf<Int, List<GetThumbnailRequest>>()
++    val highResOrder = mutableListOf<Int>()
+ 
+     var highResEnabled = true
+     private var cacheSize = taskIdToBitmap.size
+@@ -45,6 +46,7 @@ class FakeTaskThumbnailDataSource : TaskThumbnailDataSource {
+         requestResolution: RequestResolution,
+         shouldMakeRequestIfNeeded: Boolean,
+     ): ThumbnailData? {
++        if (requestResolution == HIGH_RES) highResOrder.add(task.key.id)
+         getThumbnailCalls[task.key.id] =
+             (getThumbnailCalls[task.key.id] ?: emptyList()) +
+                 GetThumbnailRequest(requestResolution, shouldMakeRequestIfNeeded)
+@@ -53,11 +55,10 @@ class FakeTaskThumbnailDataSource : TaskThumbnailDataSource {
+             // yield doesn't work here with an UnconfinedTestDispatcher
+             delay(1L)
+         }
++        // ActivityManagerWrapper returns an empty ThumbnailData on a cache miss.
++        val bitmap = taskIdToBitmap[task.key.id] ?: return ThumbnailData()
+         val isHighRes = requestResolution == HIGH_RES
+-        return ThumbnailData(
+-            thumbnail = taskIdToBitmap[task.key.id],
+-            reducedResolution = !isHighRes,
+-        )
++        return ThumbnailData(thumbnail = bitmap, reducedResolution = !isHighRes)
+     }
+ 
+     override fun getCacheSize(): Int = cacheSize
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTasksRepository.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTasksRepository.kt
+index 3ea80fc3c882d426bc62b38c42c05b8c979afae2..da4cd9d17905439c4513a9af597920946f7e1ca7 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTasksRepository.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/FakeTasksRepository.kt
+@@ -35,7 +35,10 @@ class FakeTasksRepository : RecentTasksRepository {
+ 
+     fun getHighResThumbnailsRequired() = highResThumbnailsRequired
+ 
+-    override fun setHighResThumbnailsRequired(highResThumbnailsRequired: Boolean) {
++    override fun setHighResThumbnailsRequired(
++        highResThumbnailsRequired: Boolean,
++        onscreenTaskIds: Set<Int>,
++    ) {
+         this.highResThumbnailsRequired = highResThumbnailsRequired
+     }
+ 
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/TasksRepositoryTest.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/TasksRepositoryTest.kt
+index a9a6400b2fb75b9d2aaaa928bd575d262f9a5e08..2fbd0e326984fc5fd79a8076aa38b2d5af1e8ef6 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/TasksRepositoryTest.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/data/TasksRepositoryTest.kt
+@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.toList
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.test.TestScope
+ import kotlinx.coroutines.test.UnconfinedTestDispatcher
++import kotlinx.coroutines.test.advanceTimeBy
+ import kotlinx.coroutines.test.advanceUntilIdle
+ import kotlinx.coroutines.test.runTest
+ import org.junit.Before
+@@ -226,6 +227,29 @@ class TasksRepositoryTest {
+             }
+         }
+ 
++    @Test
++    fun getAllTaskData_refreshesVisualsOnlyForUpdatedTask() =
++        testScope.runTest {
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(0, 1))
++            val unchangedCalls = taskThumbnailDataSource.getNumberOfGetThumbnailCalls(1)
++            val newBitmap = mock<Bitmap>()
++            taskThumbnailDataSource.taskIdToBitmap[0] = newBitmap
++            val updated = createTaskWithId(0).apply { key.lastActiveTime++ }
++            recentsModel.seedTasks(
++                defaultTaskList.map {
++                    if (it is SingleTask && it.task.key.id == 0) SingleTask(updated) else it
++                }
++            )
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++
++            assertThat(systemUnderTest.getCurrentThumbnailById(0)?.thumbnail)
++                .isSameInstanceAs(newBitmap)
++            assertThat(taskThumbnailDataSource.getNumberOfGetThumbnailCalls(1))
++                .isEqualTo(unchangedCalls)
++        }
++
+     @Test
+     fun getAllTaskData_clearsPreviouslyLoadedImagesForRemovedTasks() =
+         testScope.runTest {
+@@ -433,6 +457,28 @@ class TasksRepositoryTest {
+             assertThat(lastThumbnailValue.reducedResolution).isTrue()
+         }
+ 
++    @Test
++    fun onHighResLoadingStateChanged_retriesEmptyPreloadOnce() =
++        testScope.runTest {
++            setHighResEnabled(false)
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            taskThumbnailDataSource.taskIdToBitmap[1] = null
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1))
++            val bitmap = mock<Bitmap>()
++            taskThumbnailDataSource.taskIdToBitmap[1] = bitmap
++
++            setHighResEnabled(true)
++            setHighResEnabled(false)
++            setHighResEnabled(true)
++
++            assertThat(systemUnderTest.getCurrentThumbnailById(1)?.thumbnail)
++                .isSameInstanceAs(bitmap)
++            assertThat(taskThumbnailDataSource.getThumbnailCallsRes(1))
++                .containsExactly(ANY_RES, HIGH_RES)
++                .inOrder()
++        }
++
+     @Test
+     fun onHighResLoadingStateChanged_highResReplacesLowResThumbnail() =
+         testScope.runTest {
+@@ -589,6 +635,73 @@ class TasksRepositoryTest {
+             assertThat(task1ThumbnailValues.map { it?.reducedResolution }.last()).isEqualTo(false)
+         }
+ 
++    @Test
++    @EnableFlags(Flags.FLAG_ENABLE_LOW_RES_THUMBNAIL_PRELOADING)
++    fun highResRequestedWhileInitialFetchBlocked_upgradesAfterLoad() =
++        testScope.runTest {
++            setHighResEnabled(false)
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            taskThumbnailDataSource.preventThumbnailLoad(1)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1))
++            setHighResEnabled(true)
++            taskThumbnailDataSource.completeLoadingForTask(1)
++            advanceTimeBy(2)
++            assertThat(taskThumbnailDataSource.getThumbnailCallsRes(1))
++                .containsExactly(ANY_RES, HIGH_RES)
++                .inOrder()
++            assertThat(systemUnderTest.getCurrentThumbnailById(1)?.reducedResolution).isFalse()
++        }
++
++    @Test
++    @EnableFlags(Flags.FLAG_ENABLE_LOW_RES_THUMBNAIL_PRELOADING)
++    fun lateHighResResult_doesNotRepopulateInvisibleTask() =
++        testScope.runTest {
++            setHighResEnabled(false)
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1))
++            taskThumbnailDataSource.preventThumbnailLoad(1)
++            setHighResEnabled(true)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, emptySet())
++            taskThumbnailDataSource.completeLoadingForTask(1)
++            advanceTimeBy(2)
++            assertThat(systemUnderTest.getCurrentThumbnailById(1)).isNull()
++        }
++
++    @Test
++    fun newSnapshotWhileInitialFetchBlocked_winsOverStaleData() =
++        testScope.runTest {
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            taskThumbnailDataSource.preventThumbnailLoad(1)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1))
++            val fresh = createThumbnailData()
++            taskVisualsChangedDelegate.onTaskThumbnailChanged(1, fresh)
++            taskThumbnailDataSource.completeLoadingForTask(1)
++            advanceTimeBy(2)
++            assertThat(systemUnderTest.getCurrentThumbnailById(1)).isSameInstanceAs(fresh)
++        }
++
++    @Test
++    fun changingResolutionWithSameSnapshotId_updatesOnlyThatTask() =
++        testScope.runTest {
++            setHighResEnabled(false)
++            recentsModel.seedTasks(defaultTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1, 2))
++            val preview = createThumbnailData().copy(snapshotId = 42, reducedResolution = true)
++            taskVisualsChangedDelegate.onTaskThumbnailChanged(1, preview)
++            val images = mutableListOf<ThumbnailData?>()
++            val unrelated = mutableListOf<Task?>()
++            backgroundScope.launch { systemUnderTest.getThumbnailById(1).toList(images) }
++            backgroundScope.launch { systemUnderTest.getTaskDataById(2).toList(unrelated) }
++            val full = preview.copy(reducedResolution = false)
++            taskVisualsChangedDelegate.onTaskThumbnailChanged(1, full)
++            assertThat(images).containsExactly(preview, full).inOrder()
++            assertThat(unrelated).hasSize(1)
++        }
++
+     @Test
+     @EnableFlags(Flags.FLAG_ENABLE_LOW_RES_THUMBNAIL_PRELOADING)
+     fun setHighResThumbnailsRequired_makesHighResCallLater_whenNotNeededImmediately() =
+@@ -612,6 +725,24 @@ class TasksRepositoryTest {
+                 .inOrder()
+         }
+ 
++    @Test
++    @EnableFlags(Flags.FLAG_ENABLE_LOW_RES_THUMBNAIL_PRELOADING)
++    fun flingEnd_enqueuesOnscreenBeforePrefetchAndIgnoresUnknownTasks() =
++        testScope.runTest {
++            recentsModel.seedTasks(defaultTaskList + secondaryTaskList)
++            systemUnderTest.getAllTaskData(DEFAULT_DISPLAY, forceRefresh = true)
++            setHighResEnabled(false)
++            systemUnderTest.setVisibleTasks(DEFAULT_DISPLAY, setOf(1, 2, 3))
++            systemUnderTest.setVisibleTasks(SECONDARY_DISPLAY, setOf(8))
++            assertThat(taskThumbnailDataSource.highResOrder).isEmpty()
++
++            systemUnderTest.setHighResThumbnailsRequired(true, setOf(3, 99, 2))
++            systemUnderTest.setHighResThumbnailsRequired(true, setOf(1))
++
++            assertThat(taskThumbnailDataSource.highResOrder.take(2)).containsExactly(2, 3)
++            assertThat(taskThumbnailDataSource.highResOrder.drop(2)).containsExactly(1, 8)
++        }
++
+     @Test
+     @EnableFlags(Flags.FLAG_ENABLE_LOW_RES_THUMBNAIL_PRELOADING)
+     fun setHighResThumbnailsRequiredRepeatedly_doesNotMakeAdditionalHighResCalls() =
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapperTest.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapperTest.kt
+index 91e57656387aa27db5ab41f4990f3daec09bbbf4..f5b79c50986de4f7e2f260935d517aaf8111e95a 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapperTest.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/recents/ui/mapper/TaskUiStateMapperTest.kt
+@@ -246,13 +246,27 @@ class TaskUiStateMapperTest {
+     }
+ 
+     @Test
+-    fun taskData_thumbnailIsNull_returns_BackgroundOnly() {
++    fun taskData_noPersistedSnapshot_returns_AppPlaceholder() {
+         val result =
+             TaskUiStateMapper.toTaskThumbnailUiState(
+                 taskData =
+                     TASK_DATA.copy(thumbnailData = TASK_THUMBNAIL_DATA.copy(thumbnail = null))
+             )
+ 
++        val expected = TaskThumbnailUiState.AppPlaceholder(TASK_BACKGROUND_COLOR, TASK_ICON)
++        assertThat(result).isEqualTo(expected)
++    }
++
++    @Test
++    fun taskData_noSnapshotAndNoIcon_returns_BackgroundOnly() {
++        val result =
++            TaskUiStateMapper.toTaskThumbnailUiState(
++                TASK_DATA.copy(
++                    icon = null,
++                    thumbnailData = TASK_THUMBNAIL_DATA.copy(thumbnail = null),
++                )
++            )
++
+         val expected = TaskThumbnailUiState.BackgroundOnly(TASK_BACKGROUND_COLOR)
+         assertThat(result).isEqualTo(expected)
+     }
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/util/BorderAnimatorTest.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/BorderAnimatorTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..19271e17ed1f922981a945e0eece52a075a131d0
+--- /dev/null
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/BorderAnimatorTest.kt
+@@ -0,0 +1,87 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.util
++
++import android.animation.ValueAnimator
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Color
++import android.view.View
++import androidx.test.annotation.UiThreadTest
++import androidx.test.core.app.ApplicationProvider
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SmallTest
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@SmallTest
++@UiThreadTest
++@RunWith(AndroidJUnit4::class)
++class BorderAnimatorTest {
++    private var outlines = 0
++    private val target by lazy { View(ApplicationProvider.getApplicationContext()) }
++    private val border by lazy {
++        BorderAnimator.createSimpleBorderAnimator(
++            6,
++            4,
++            { rect ->
++                outlines++
++                rect.set(8, 8, 56, 56)
++            },
++            target,
++        )
++    }
++
++    @Test
++    fun hidingSettledBorderDoesNotStartTrackingLayout() {
++        repeat(4) { border.setBorderVisibility(visible = false, animated = true) }
++        target.layout(0, 0, 64, 64)
++        assertEquals(0, outlines)
++    }
++
++    @Test
++    fun colorChangeDoesNotRevealHiddenBorder() {
++        border.setBorderVisibility(visible = true, animated = false)
++        assertTrue(hasInk())
++        border.setBorderVisibility(visible = false, animated = false)
++        border.setBorderColor(Color.RED)
++        assertFalse(hasInk())
++        border.setBorderVisibility(visible = true, animated = false)
++        assertTrue(hasInk())
++    }
++
++    @Test
++    fun reversingPartialAnimationStillHidesAndStopsTracking() {
++        val show = border.buildAnimator(isAppearing = true) as ValueAnimator
++        show.start()
++        show.setCurrentFraction(0.5f)
++        border.setBorderVisibility(visible = false, animated = true)
++        border.setBorderVisibility(visible = false, animated = false)
++        val before = outlines
++        target.layout(0, 0, 64, 64)
++        assertEquals(before, outlines)
++        assertFalse(hasInk())
++    }
++
++    private fun hasInk(): Boolean {
++        val buffer = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
++        border.drawBorder(Canvas(buffer))
++        return (0 until 64).any { y -> (0 until 64).any { x -> buffer.getPixel(x, y) != 0 } }
++    }
++}
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskGridNavHelperTest.kt b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskGridNavHelperTest.kt
+index f776b94cd0c2e42a802c59a57ea22603e911cdfe..64080a6447108e6503d632d89d1deafe637cb07e 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskGridNavHelperTest.kt
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskGridNavHelperTest.kt
+@@ -28,6 +28,45 @@ import org.junit.Test
+ 
+ class TaskGridNavHelperTest {
+ 
++    @Test
++    fun verticalArrowKeys_withoutCycling_stopAtRowEdges() {
++        assertThat(getNextGridPage(3, UP, delta = 1, cycle = false)).isEqualTo(3)
++        assertThat(getNextGridPage(3, DOWN, delta = 1, cycle = false)).isEqualTo(4)
++        assertThat(getNextGridPage(4, DOWN, delta = 1, cycle = false)).isEqualTo(4)
++        assertThat(getNextGridPage(4, UP, delta = 1, cycle = false)).isEqualTo(3)
++    }
++
++    @Test
++    fun mirroredArrows_leaveClearAllInTheDirectionOfTraversal() {
++        assertThat(getNextGridPage(CLEAR_ALL_PLACEHOLDER_ID, LEFT, delta = -1)).isEqualTo(6)
++        assertThat(getNextGridPage(CLEAR_ALL_PLACEHOLDER_ID, RIGHT, delta = 1)).isEqualTo(1)
++        assertThat(getNextGridPage(2, LEFT, delta = -1)).isEqualTo(CLEAR_ALL_PLACEHOLDER_ID)
++    }
++
++    @Test
++    fun mirroredArrows_withoutCycling_stopAtFirstAndLastColumn() {
++        assertThat(getNextGridPage(1, LEFT, delta = -1, cycle = false)).isEqualTo(1)
++        assertThat(getNextGridPage(2, LEFT, delta = -1, cycle = false)).isEqualTo(2)
++        assertThat(getNextGridPage(CLEAR_ALL_PLACEHOLDER_ID, RIGHT, delta = 1, cycle = false))
++            .isEqualTo(CLEAR_ALL_PLACEHOLDER_ID)
++    }
++
++    @Test
++    fun unpairedLastTask_returnsToItsOriginalRow() {
++        assertThat(getNextGridPage(7, RIGHT, -1, bottomIds = IntArray.wrap(2, 4, 6, 7)))
++            .isEqualTo(6)
++        assertThat(getNextGridPage(7, RIGHT, -1, topIds = IntArray.wrap(1, 3, 5, 7)))
++            .isEqualTo(5)
++    }
++
++    @Test
++    fun singleColumn_skipsMissingBottomTask() {
++        val top = IntArray.wrap(1)
++        val bottom = IntArray()
++        assertThat(getNextGridPage(1, DOWN, 1, top, bottom, cycle = false)).isEqualTo(1)
++        assertThat(getNextGridPage(1, UP, 1, top, bottom)).isEqualTo(1)
++    }
++
+     /*
+                     5   3   1
+         CLEAR_ALL           ↓
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCacheTest.java b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCacheTest.java
+index ea2688a0fc79b187982ba3f67e1b35c013157449..309d9f444876beccdcbc3858ca9a1d3234e2eeca 100644
+--- a/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCacheTest.java
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/util/TaskKeyByLastActiveTimeCacheTest.java
+@@ -31,6 +31,114 @@ import org.junit.Test;
+ 
+ @SmallTest
+ public class TaskKeyByLastActiveTimeCacheTest {
++    private static Task.TaskKey key(int id) {
++        return new Task.TaskKey(id, 0, new Intent(), new ComponentName("", ""), 0, id);
++    }
++
++    @Test
++    public void alternatingGridDoesNotDisplaceEveryOlderReducedPreview() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(8);
++        cache.setQuarterSizePredicate("low"::equals);
++        for (int i = 10; i < 18; i++) cache.put(key(i), "full");
++        for (int i = 1; i <= 4; i++) cache.put(key(i), "low");
++        for (int pass = 0; pass < 15; pass++) {
++            for (int i = 10; i < 18; i++) {
++                if (cache.getAndInvalidateIfModified(key(i)) == null) cache.put(key(i), "full");
++            }
++            for (int i = 1; i <= 4; i++) {
++                assertEquals("low", cache.getAndInvalidateIfModified(key(i)));
++            }
++            assertEquals(11, cache.getSize());
++        }
++        cache.setQuarterSizePredicate(null);
++        assertEquals(8, cache.getSize());
++        for (int i = 1; i <= 3; i++) assertNull(cache.getAndInvalidateIfModified(key(i)));
++    }
++
++    @Test
++    public void oneFullSlotForOlderPreviewsIsEnough() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(8);
++        cache.setQuarterSizePredicate("low"::equals);
++        for (int i = 10; i < 18; i++) cache.put(key(i), "full");
++        for (int i = 1; i <= 5; i++) cache.put(key(i), "low");
++        assertNull(cache.getAndInvalidateIfModified(key(1)));
++        for (int i = 2; i <= 5; i++) assertEquals("low", cache.getAndInvalidateIfModified(key(i)));
++        for (int i = 11; i < 18; i++) assertEquals("full", cache.getAndInvalidateIfModified(key(i)));
++        cache.remove(key(4));
++        cache.updateIfAlreadyInCache(5, "full");
++        assertEquals("full", cache.getAndInvalidateIfModified(key(5)));
++        assertEquals(9, cache.getSize());
++    }
++
++    @Test
++    public void lowResolutionEntriesShareBudgetUntilOverviewCloses() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(2);
++        cache.setQuarterSizePredicate("low"::equals);
++        cache.put(key(10), "full");
++        for (int i = 1; i <= 5; i++) cache.put(key(i), "low");
++        assertEquals(2, cache.getMaxSize());
++        assertEquals(5, cache.getSize());
++        assertNull(cache.getAndInvalidateIfModified(key(1)));
++        assertEquals("full", cache.getAndInvalidateIfModified(key(10)));
++        cache.setQuarterSizePredicate(null);
++        assertEquals(2, cache.getSize());
++        assertEquals("low", cache.getAndInvalidateIfModified(key(5)));
++        assertEquals("full", cache.getAndInvalidateIfModified(key(10)));
++    }
++
++    @Test
++    public void promotionReplacementAndResizeRebalanceBothIndexes() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(2);
++        cache.setQuarterSizePredicate("low"::equals);
++        for (int i = 1; i <= 6; i++) cache.put(key(i), "low");
++        cache.updateIfAlreadyInCache(6, "full");
++        assertEquals(5, cache.getSize());
++        assertNull(cache.getAndInvalidateIfModified(key(1)));
++        // A newly loaded older task still gets a slot, matching the unweighted policy.
++        cache.put(key(2), "full");
++        assertEquals(2, cache.getSize());
++        assertEquals("full", cache.getAndInvalidateIfModified(key(2)));
++        assertEquals("full", cache.getAndInvalidateIfModified(key(6)));
++        cache.updateCacheSizeAndRemoveExcess(1);
++        assertEquals(1, cache.getQueue().size());
++        assertEquals("full", cache.getAndInvalidateIfModified(key(6)));
++        cache.updateIfAlreadyInCache(6, null);
++        assertEquals(0, cache.getSize());
++        assertEquals(0, cache.getQueue().size());
++    }
++
++    @Test
++    public void discountedEntriesStillExpireOnRevisionUserAndWindowChanges() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(4);
++        cache.setQuarterSizePredicate("low"::equals);
++        for (int i = 1; i <= 4; i++) cache.put(key(i), "low");
++        assertEquals("low", cache.getAndInvalidateIfModified(key(2)));
++        assertNull(cache.getAndInvalidateIfModified(new Task.TaskKey(
++                1, 0, new Intent(), null, 0, 7)));
++        assertNull(cache.getAndInvalidateIfModified(new Task.TaskKey(
++                2, 0, new Intent(), null, 1, 2)));
++        assertNull(cache.getAndInvalidateIfModified(new Task.TaskKey(
++                3, 2, new Intent(), null, 0, 3)));
++        cache.removeAll(k -> k.id == 4);
++        assertEquals(0, cache.getQueue().size());
++        assertEquals(0, cache.getSize());
++        cache.put(key(5), "low");
++        cache.evictAll();
++        assertEquals(0, cache.getQueue().size());
++        assertEquals(0, cache.getSize());
++    }
++
++    @Test
++    public void disabledCacheDoesNotAcceptBackgroundResults() {
++        TaskKeyByLastActiveTimeCache<String> cache = new TaskKeyByLastActiveTimeCache<>(1);
++        cache.setQuarterSizePredicate("low"::equals);
++        cache.put(key(1), "low");
++        cache.updateCacheSizeAndRemoveExcess(0);
++        cache.put(key(2), "low");
++        assertEquals(0, cache.getSize());
++        assertEquals(0, cache.getQueue().size());
++    }
++
+     @Test
+     public void add() {
+         TaskKeyByLastActiveTimeCache<ThumbnailData> cache = new TaskKeyByLastActiveTimeCache<>(3);
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/views/GridScrollPressureTest.java b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/GridScrollPressureTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb4c243fdef58c38c02148cfbb1c5eebe97eb736
+--- /dev/null
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/GridScrollPressureTest.java
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class GridScrollPressureTest {
++    private static final long P = 6_944_444L;
++    private final GridScrollPressure mPressure = new GridScrollPressure();
++
++    private boolean frame(int tick, long gpu, long total) {
++        return mPressure.needsHint(tick * P, gpu, total, P, (tick + 2) * P);
++    }
++
++    @Test
++    public void requiresConsecutiveGpuPressure() {
++        assertFalse(frame(10, 2_100_000, 8_000_000));
++        assertFalse(frame(11, 7_300_000, 8_400_000));
++        assertFalse(frame(12, 2_400_000, 8_100_000));
++        assertFalse(frame(13, 4_200_000, 5_900_000));
++        assertFalse(frame(14, 4_300_000, 7_800_000));
++        assertTrue(frame(15, 5_600_000, 7_300_000));
++    }
++
++    @Test
++    public void boundsRepeatedHints() {
++        for (int i = 20; i <= 31; i++) {
++            boolean hint = frame(i, P, P + 1_500_000);
++            if (i == 21 || i == 26 || i == 31) {
++                assertTrue(hint);
++            } else {
++                assertFalse(hint);
++            }
++        }
++    }
++
++    @Test
++    public void ignoresStaleRepeatedAndLowRefreshMeasurements() {
++        assertFalse(frame(20, P, P));
++        assertFalse(frame(22, P, P));
++        assertFalse(frame(22, P, P));
++        assertFalse(mPressure.needsHint(23 * P, P, P, P, 34 * P));
++        assertFalse(frame(24, P, P));
++        assertFalse(mPressure.needsHint(25 * P, P, P, P, 24 * P));
++        assertFalse(frame(26, P, P));
++        assertFalse(mPressure.needsHint(27 * P, 2 * P, 2 * P, 2 * P, 29 * P));
++        assertFalse(mPressure.needsHint(28 * P, P, P, 0, 29 * P));
++        assertFalse(frame(29, P, P));
++    }
++}
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/views/OverviewGpuPressureTest.java b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/OverviewGpuPressureTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d97b23438f520371adee6ba055fab28e1e524e7a
+--- /dev/null
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/OverviewGpuPressureTest.java
+@@ -0,0 +1,70 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++public class OverviewGpuPressureTest {
++    private static final long P = 6_944_444L;
++    private final OverviewGpuPressure mPressure = new OverviewGpuPressure();
++
++    private boolean frame(int tick, long gpu, long total) {
++        return mPressure.needsSpike(tick * P, gpu, total, P, (tick + 2) * P);
++    }
++
++    @Test
++    public void risingLoadSignalsOncePerTransition() {
++        assertFalse(frame(10, 2_560_000, 4_800_000));
++        assertFalse(frame(11, 3_020_000, 4_310_000));
++        assertTrue(frame(12, 3_490_000, 5_480_000));
++        assertFalse(frame(13, 3_830_000, 5_390_000));
++        assertFalse(frame(14, 4_020_000, 6_340_000));
++    }
++
++    @Test
++    public void ignoresLayoutsAndFallingGpuLoad() {
++        assertFalse(frame(1, 900_000, 9_800_000));
++        assertFalse(frame(2, 4_000_000, 6_000_000));
++        assertFalse(frame(3, 3_200_000, 5_800_000));
++        assertFalse(frame(4, 3_300_000, 4_000_000));
++    }
++
++    @Test
++    public void screensOutUnrelatedOrInvalidFrames() {
++        assertFalse(frame(1, 3_000_000, P));
++        assertFalse(frame(3, 3_500_000, P));
++        assertFalse(frame(3, 3_500_000, P));
++        assertFalse(frame(4, 4_000_000, P));
++        assertFalse(frame(5, 5_000_000, 3_000_000));
++        assertFalse(frame(6, 6_000_000, P));
++        assertFalse(mPressure.needsSpike(7 * P, P, P, P, 13 * P));
++        assertFalse(mPressure.needsSpike(8 * P, P, P, P, 7 * P));
++        assertFalse(mPressure.needsSpike(9 * P, P, P, 0, 9 * P));
++        assertFalse(frame(10, P, P));
++        assertTrue(frame(11, P, P));
++    }
++
++    @Test
++    public void lowerRefreshAndRateChangesResetHistory() {
++        assertFalse(frame(1, P, P));
++        assertFalse(mPressure.needsSpike(2 * P, P, P, 8_333_333, 3 * P));
++        assertFalse(frame(3, P, P));
++        assertFalse(mPressure.needsSpike(4 * P, P, P, P + 1, 5 * P));
++    }
++}
+diff --git a/quickstep/tests/multivalentTests/src/com/android/quickstep/views/TaskTitleViewTest.java b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/TaskTitleViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0163b9d617e5e652c42a157b50802a3dea35d31
+--- /dev/null
++++ b/quickstep/tests/multivalentTests/src/com/android/quickstep/views/TaskTitleViewTest.java
+@@ -0,0 +1,111 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.quickstep.views;
++
++import static android.view.View.MeasureSpec.AT_MOST;
++import static android.view.View.MeasureSpec.EXACTLY;
++import static android.view.View.MeasureSpec.makeMeasureSpec;
++import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
++
++import static androidx.test.core.app.ApplicationProvider.getApplicationContext;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import android.util.TypedValue;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
++import androidx.test.annotation.UiThreadTest;
++import androidx.test.ext.junit.runners.AndroidJUnit4;
++import androidx.test.filters.SmallTest;
++
++import org.junit.Test;
++import org.junit.runner.RunWith;
++
++@SmallTest
++@RunWith(AndroidJUnit4.class)
++public class TaskTitleViewTest {
++    private static void configure(TextView view) {
++        view.setLayoutParams(new FrameLayout.LayoutParams(215, WRAP_CONTENT));
++        view.setSingleLine(true);
++        view.setEllipsize(null);
++        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, 40);
++        view.setPadding(2, 5, 2, 5);
++    }
++
++    private static void measure(TextView view) {
++        view.measure(makeMeasureSpec(215, EXACTLY), makeMeasureSpec(240, AT_MOST));
++        view.layout(0, 0, 215, view.getMeasuredHeight());
++    }
++
++    @Test
++    @UiThreadTest
++    public void clearReleasesTitleWithoutResizingTheTask() {
++        TaskTitleView title = new TaskTitleView(getApplicationContext(), null);
++        configure(title);
++        title.bindTitle("键盘设置");
++        measure(title);
++        title.bindTitle(null);
++        assertEquals("", title.getText().toString());
++        assertFalse(title.isLayoutRequested());
++        title.bindTitle("键盘设置");
++        assertEquals("键盘设置", title.getText().toString());
++        assertFalse(title.isLayoutRequested());
++        title.setTextSize(TypedValue.COMPLEX_UNIT_PX, 75);
++        assertTrue(title.isLayoutRequested());
++    }
++
++    @Test
++    @UiThreadTest
++    public void measuringOffscreenDoesNotLoseTheLastVisibleRowSize() {
++        TaskTitleView title = new TaskTitleView(getApplicationContext(), null);
++        configure(title);
++        title.bindTitle("键盘设置");
++        measure(title);
++        int height = title.getHeight();
++        title.bindTitle(null);
++        title.forceLayout();
++        measure(title);
++        assertEquals("", title.getText().toString());
++        assertEquals(height, title.getHeight());
++        title.bindTitle("键盘设置");
++        assertFalse(title.isLayoutRequested());
++        // New parent constraints must still win over the old measurement.
++        title.bindTitle(null);
++        title.measure(makeMeasureSpec(215, EXACTLY), makeMeasureSpec(12, EXACTLY));
++        assertEquals(12, title.getMeasuredHeight());
++    }
++
++    @Test
++    @UiThreadTest
++    public void newScriptsUseSameHeightAsTextViewEvenAfterBlank() {
++        TaskTitleView title = new TaskTitleView(getApplicationContext(), null);
++        TextView reference = new TextView(getApplicationContext());
++        configure(title);
++        configure(reference);
++        for (String label : new String[]{"Card 8", "多任务", "தமிழ்", "🗂️", "العربية", "Card 8"}) {
++            reference.setText(label);
++            measure(reference);
++            title.bindTitle(label);
++            if (title.isLayoutRequested()) measure(title);
++            assertEquals(reference.getHeight(), title.getHeight());
++            assertEquals(label, title.getText().toString());
++            title.bindTitle(null);
++        }
++    }
++}
+diff --git a/src/com/android/launcher3/util/SystemUiController.java b/src/com/android/launcher3/util/SystemUiController.java
+index 314a590e22938e27aaf84392e0913e9d35d8870b..7490d843649153a5cde80b9d0473dcb5b3c70e05 100644
+--- a/src/com/android/launcher3/util/SystemUiController.java
++++ b/src/com/android/launcher3/util/SystemUiController.java
+@@ -16,7 +16,11 @@
+ 
+ package com.android.launcher3.util;
+ 
++import static android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
++import static android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
++
+ import android.view.View;
++import android.view.WindowInsetsController;
+ 
+ import androidx.annotation.IntDef;
+ 
+@@ -75,14 +79,42 @@ public class SystemUiController {
+         int oldFlags = mView.getSystemUiVisibility();
+         // Apply the state flags in priority order
+         int newFlags = oldFlags;
++        int requested = 0;
+         for (int stateFlag : mStates) {
+             newFlags = getSysUiVisibilityFlags(stateFlag, newFlags);
++            requested |= stateFlag;
+         }
+-        if (newFlags != oldFlags) {
++        // Changing legacy visibility redispatches window insets through the whole
++        // launcher hierarchy during animations. Change only the requested icon colors.
++        WindowInsetsController controller = mView.getWindowInsetsController();
++        if (controller != null) {
++            int mask = 0;
++            if ((requested & (FLAG_LIGHT_NAV | FLAG_DARK_NAV)) != 0) {
++                mask |= APPEARANCE_LIGHT_NAVIGATION_BARS;
++            }
++            if ((requested & (FLAG_LIGHT_STATUS | FLAG_DARK_STATUS)) != 0) {
++                mask |= APPEARANCE_LIGHT_STATUS_BARS;
++            }
++            int appearance = (newFlags & View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR) != 0
++                    ? APPEARANCE_LIGHT_NAVIGATION_BARS : 0;
++            if ((newFlags & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0) {
++                appearance |= APPEARANCE_LIGHT_STATUS_BARS;
++            }
++            if (mask != 0) controller.setSystemBarsAppearance(appearance & mask, mask);
++        } else if (newFlags != oldFlags) {
++            // Non-decor roots can be configured before attachment.
+             mView.setSystemUiVisibility(newFlags);
+         }
+     }
+ 
++    /** Status bar contrast to use when handing a predictive back animation to System UI. */
++    public boolean isLightStatusBar() {
++        WindowInsetsController controller = mView.getWindowInsetsController();
++        return controller != null
++                ? (controller.getSystemBarsAppearance() & APPEARANCE_LIGHT_STATUS_BARS) != 0
++                : (mView.getSystemUiVisibility() & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0;
++    }
++
+     /**
+      * Returns the sysui visibility for the base layer
+      */
+diff --git a/src/com/android/launcher3/util/WallpaperOffsetInterpolator.java b/src/com/android/launcher3/util/WallpaperOffsetInterpolator.java
+index 22e434f6ba0abc991af993aa6e6b171b79af1aa2..bff4013d34e6798d9693816e3bef2d5e61d1b428 100644
+--- a/src/com/android/launcher3/util/WallpaperOffsetInterpolator.java
++++ b/src/com/android/launcher3/util/WallpaperOffsetInterpolator.java
+@@ -239,8 +239,18 @@ public class WallpaperOffsetInterpolator {
+         private long mAnimationStartTime;
+         private float mAnimationStartOffset;
+ 
++        private IBinder mFrameToken;
++        private final android.view.Choreographer.FrameCallback mApplyFrame = frameTime -> {
++            IBinder token = mFrameToken;
++            mFrameToken = null;
++            if (token != null && mAnimating) {
++                obtainMessage(MSG_APPLY_OFFSET, token).sendToTarget();
++            }
++        };
++
+         private float mFinalOffset;
+         private float mOffsetX;
++        private float mLastAppliedOffsetX = -1f;
+ 
+         public OffsetHandler(Context context) {
+             super(UI_HELPER_EXECUTOR.getLooper());
+@@ -248,6 +258,13 @@ public class WallpaperOffsetInterpolator {
+             mWM = WallpaperManager.getInstance(context);
+         }
+ 
++        private void applyOffsetStepsIfChanged() {
++            if (Float.compare(mOffsetX, mLastAppliedOffsetX) != 0) {
++                mLastAppliedOffsetX = mOffsetX;
++                mWM.setWallpaperOffsetSteps(mOffsetX, 1.0f);
++            }
++        }
++
+         @Override
+         public void handleMessage(Message msg) {
+             final IBinder token = (IBinder) msg.obj;
+@@ -260,6 +277,9 @@ public class WallpaperOffsetInterpolator {
+                     mAnimating = true;
+                     mAnimationStartOffset = mCurrentOffset;
+                     mAnimationStartTime = msg.getWhen();
++                    // Force a single refresh of offset steps at animation start in case
++                    // another app modified them, while deduplicating per-frame Binder IPCs.
++                    mLastAppliedOffsetX = -1f;
+                     // Follow through
+                 }
+                 case MSG_UPDATE_OFFSET:
+@@ -281,23 +301,28 @@ public class WallpaperOffsetInterpolator {
+ 
+                     if (Float.compare(mCurrentOffset, oldOffset) != 0) {
+                         setOffsetSafely(token);
+-                        // Force the wallpaper offset steps to be set again, because another app
+-                        // might have changed them
+-                        mWM.setWallpaperOffsetSteps(mOffsetX, 1.0f);
++                        applyOffsetStepsIfChanged();
+                     }
+                     if (mAnimating) {
+-                        // If we are animating, keep updating the offset
+-                        Message.obtain(this, MSG_APPLY_OFFSET, token).sendToTarget();
++                        if (mFrameToken == null) {
++                            android.view.Choreographer.getInstance().postFrameCallback(mApplyFrame);
++                        }
++                        mFrameToken = token;
+                     }
+                     return;
+                 }
+                 case MSG_SET_NUM_PARALLAX: {
+                     // Set wallpaper offset steps (1 / (number of screens - 1))
+                     mOffsetX = 1.0f / (msg.arg1 - 1);
+-                    mWM.setWallpaperOffsetSteps(mOffsetX, 1.0f);
++                    applyOffsetStepsIfChanged();
+                     return;
+                 }
+                 case MSG_JUMP_TO_FINAL: {
++                    if (mFrameToken != null) {
++                        android.view.Choreographer.getInstance().removeFrameCallback(mApplyFrame);
++                        mFrameToken = null;
++                    }
++                    removeMessages(MSG_APPLY_OFFSET);
+                     if (Float.compare(mCurrentOffset, mFinalOffset) != 0) {
+                         mCurrentOffset = mFinalOffset;
+                         setOffsetSafely(token);
+@@ -316,4 +341,4 @@ public class WallpaperOffsetInterpolator {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/com/android/launcher3/util/window/WindowManagerProxy.java b/src/com/android/launcher3/util/window/WindowManagerProxy.java
+index e7d1d16bc47b132f7e43e9927ed49a56545e01bb..282d38ebba1dce565846563468e59253769365d4 100644
+--- a/src/com/android/launcher3/util/window/WindowManagerProxy.java
++++ b/src/com/android/launcher3/util/window/WindowManagerProxy.java
+@@ -179,20 +179,20 @@ public class WindowManagerProxy {
+         boolean isLargeScreen = config.smallestScreenWidthDp > MIN_TABLET_WIDTH;
+         boolean isGesture = isGestureNav(context);
+         boolean isPortrait = config.screenHeightDp > config.screenWidthDp;
+-        boolean isDefaultLandscape = isDefaultLandscape(context);
++        // Resolving the natural orientation reads maximum window insets over Binder.
++        // Only small displays with button navigation can have a side navigation bar.
++        boolean sideNav = !isLargeScreen && !isGesture
++                && isPortrait == isDefaultLandscape(context);
+ 
+         int navBarHeight = getDimenByName(systemRes,
+                 isPortrait ? NAVBAR_HEIGHT : NAVBAR_HEIGHT_LANDSCAPE);
+ 
+         int bottomNav = isLargeScreen
+                 ? isTaskbarEnabled(context) ? 0 : getDimenByName(systemRes, NAVBAR_HEIGHT)
+-                : ((isPortrait != isDefaultLandscape || isGesture
+-                        ? navBarHeight
+-                        : 0)
+-                + cutoutInsets.bottom);
++                : (sideNav ? 0 : navBarHeight) + cutoutInsets.bottom;
+         int leftNav = navInsets.left;
+         int rightNav = navInsets.right;
+-        if (!isLargeScreen && !isGesture && isPortrait == isDefaultLandscape) {
++        if (sideNav) {
+             // In 3-button landscape/seascape, Launcher should always have nav insets regardless if
+             // it's initiated from fullscreen apps.
+             int navBarWidth = getDimenByName(systemRes, NAVBAR_LANDSCAPE_LEFT_RIGHT_SIZE);
+diff --git a/src/com/android/launcher3/views/ScrimView.java b/src/com/android/launcher3/views/ScrimView.java
+index ea87e18703f3e76b358d9fea15e8063ab55d4d7a..4cc1fccd386d52e285d7e613b1fdbfb3480d7c88 100644
+--- a/src/com/android/launcher3/views/ScrimView.java
++++ b/src/com/android/launcher3/views/ScrimView.java
+@@ -15,6 +15,10 @@
+  */
+ package com.android.launcher3.views;
+ 
++import static com.android.launcher3.util.SystemUiController.FLAG_DARK_NAV;
++import static com.android.launcher3.util.SystemUiController.FLAG_DARK_STATUS;
++import static com.android.launcher3.util.SystemUiController.FLAG_LIGHT_NAV;
++import static com.android.launcher3.util.SystemUiController.FLAG_LIGHT_STATUS;
+ import static com.android.launcher3.util.SystemUiController.UI_STATE_SCRIM_VIEW;
+ 
+ import android.content.Context;
+@@ -22,15 +26,18 @@ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.Rect;
+ import android.graphics.drawable.ColorDrawable;
++import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
+ import android.view.View;
+ 
++import androidx.annotation.ColorInt;
+ import androidx.annotation.NonNull;
+ import androidx.annotation.Px;
+ import androidx.core.graphics.ColorUtils;
+ 
+ import com.android.launcher3.Insettable;
+ import com.android.launcher3.util.SystemUiController;
++import com.android.launcher3.util.SystemUiController.SystemUiControllerFlags;
+ 
+ import java.util.ArrayList;
+ 
+@@ -38,7 +45,8 @@ import java.util.ArrayList;
+  * Simple scrim which draws a flat color
+  */
+ public class ScrimView extends View implements Insettable {
+-    private static final float STATUS_BAR_COLOR_FORCE_UPDATE_THRESHOLD = 0.9f;
++    // The relative luminance where black and white have equal contrast.
++    private static final double EQUAL_CONTRAST = Math.sqrt(1.05 * 0.05) - 0.05;
+ 
+     private final ArrayList<Runnable> mOpaquenessListeners = new ArrayList<>(1);
+     private SystemUiController mSystemUiController;
+@@ -71,9 +79,9 @@ public class ScrimView extends View implements Insettable {
+     @Override
+     public void setBackgroundColor(int color) {
+         mBackgroundColor = color;
++        super.setBackgroundColor(color);
+         updateSysUiColors();
+         dispatchVisibilityListenersIfNeeded();
+-        super.setBackgroundColor(color);
+     }
+ 
+     public int getBackgroundColor() {
+@@ -115,17 +123,26 @@ public class ScrimView extends View implements Insettable {
+     }
+ 
+     private void updateSysUiColors() {
+-        // Use a light system UI (dark icons) if all apps is behind at least half of the
+-        // status bar.
+-        final float threshold = STATUS_BAR_COLOR_FORCE_UPDATE_THRESHOLD;
+-        boolean forceChange = getVisibility() == VISIBLE
+-                && getAlpha() > threshold
+-                && (Color.alpha(mBackgroundColor) / 255f) > threshold;
+-        if (forceChange) {
+-            getSystemUiController().updateUiState(UI_STATE_SCRIM_VIEW, !isScrimDark());
+-        } else {
+-            getSystemUiController().updateUiState(UI_STATE_SCRIM_VIEW, 0);
++        getSystemUiController().updateUiState(UI_STATE_SCRIM_VIEW,
++                getVisibility() == VISIBLE ? barFlags(mBackgroundColor, getAlpha()) : 0);
++    }
++
++    @SystemUiControllerFlags
++    static int barFlags(@ColorInt int color, float viewAlpha) {
++        int alpha = Math.round(Color.alpha(color) * viewAlpha);
++        if (alpha <= 0) return 0;
++        // The wallpaper may vary across the screen. Override its choice only when the
++        // current scrim gives the same contrast preference over both extremes.
++        int overlay = ColorUtils.setAlphaComponent(color, Math.min(alpha, 255));
++        if (ColorUtils.calculateLuminance(ColorUtils.compositeColors(overlay, Color.BLACK))
++                >= EQUAL_CONTRAST) {
++            return FLAG_LIGHT_NAV | FLAG_LIGHT_STATUS;
++        }
++        if (ColorUtils.calculateLuminance(ColorUtils.compositeColors(overlay, Color.WHITE))
++                < EQUAL_CONTRAST) {
++            return FLAG_DARK_NAV | FLAG_DARK_STATUS;
+         }
++        return 0;
+     }
+ 
+     private void dispatchVisibilityListenersIfNeeded() {
+@@ -147,16 +164,6 @@ public class ScrimView extends View implements Insettable {
+         return mSystemUiController;
+     }
+ 
+-    private boolean isScrimDark() {
+-        if (!(getBackground() instanceof ColorDrawable)) {
+-            throw new IllegalStateException(
+-                    "ScrimView must have a ColorDrawable background, this one has: "
+-                            + getBackground());
+-        }
+-        return ColorUtils.calculateLuminance(
+-                ((ColorDrawable) getBackground()).getColor()) < 0.5f;
+-    }
+-
+     /**
+      * Sets drawing controller. Invalidates ScrimView if drawerController has changed.
+      */
+@@ -187,8 +194,19 @@ public class ScrimView extends View implements Insettable {
+      * Set foreground and background color to this ScrimView
+      */
+     public void setScrimColors(ScrimColors scrimColors) {
+-        this.setBackgroundColor(scrimColors.getBackgroundColor());
+-        setForeground(new ColorDrawable(scrimColors.getForegroundColor()));
++        setBackgroundColor(scrimColors.getBackgroundColor());
++        // View.setForeground requests layout even for two transparent drawables.
++        // Recoloring a flat drawable preserves its bounds and only invalidates pixels.
++        int color = scrimColors.getForegroundColor();
++        Drawable foreground = getForeground();
++        if (foreground instanceof ColorDrawable drawable) {
++            if (drawable.getColor() != color) {
++                drawable.mutate();
++                drawable.setColor(color);
++            }
++        } else if (foreground != null || color != Color.TRANSPARENT) {
++            setForeground(new ColorDrawable(color));
++        }
+     }
+ 
+     /**
+diff --git a/tests/multivalentTests/src/com/android/launcher3/util/SystemUiControllerTest.kt b/tests/multivalentTests/src/com/android/launcher3/util/SystemUiControllerTest.kt
+index 0220cbde36f3bdd55ac2999a32d0162c97e3659e..4b7de6d250726257c513692d8950745991476ecb 100644
+--- a/tests/multivalentTests/src/com/android/launcher3/util/SystemUiControllerTest.kt
++++ b/tests/multivalentTests/src/com/android/launcher3/util/SystemUiControllerTest.kt
+@@ -19,6 +19,9 @@ package com.android.launcher3.util
+ import android.view.View
+ import android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+ import android.view.Window
++import android.view.WindowInsetsController
++import android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
++import android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+ import androidx.test.ext.junit.runners.AndroidJUnit4
+ import androidx.test.filters.SmallTest
+ import com.android.launcher3.util.SystemUiController.FLAG_DARK_NAV
+@@ -36,6 +39,7 @@ import org.mockito.ArgumentMatchers.anyInt
+ import org.mockito.ArgumentMatchers.eq
+ import org.mockito.Mock
+ import org.mockito.Mockito.never
++import org.mockito.Mockito.times
+ import org.mockito.Mockito.verify
+ import org.mockito.Mockito.`when`
+ import org.mockito.junit.MockitoJUnit
+@@ -46,6 +50,7 @@ class SystemUiControllerTest {
+ 
+     @Mock private lateinit var window: Window
+     @Mock private lateinit var decorView: View
++    @Mock private lateinit var controller: WindowInsetsController
+     @get:Rule val mockitoRule = MockitoJUnit.rule()
+ 
+     private lateinit var underTest: SystemUiController
+@@ -61,6 +66,37 @@ class SystemUiControllerTest {
+         assertThat(underTest.toString()).isEqualTo("mStates=[0, 0, 0, 0, 0]")
+     }
+ 
++    @Test
++    fun attached_partialOverrideLeavesNavigationBarAlone() {
++        `when`(decorView.windowInsetsController).thenReturn(controller)
++        underTest.updateUiState(UI_STATE_SCRIM_VIEW, FLAG_LIGHT_STATUS)
++        verify(controller)
++            .setSystemBarsAppearance(APPEARANCE_LIGHT_STATUS_BARS, APPEARANCE_LIGHT_STATUS_BARS)
++        verify(decorView, never()).systemUiVisibility = anyInt()
++    }
++
++    @Test
++    fun attached_clearingScrimRestoresBaseAndPreservesLayout() {
++        `when`(decorView.windowInsetsController).thenReturn(controller)
++        `when`(decorView.systemUiVisibility).thenReturn(SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
++        val both = APPEARANCE_LIGHT_STATUS_BARS or APPEARANCE_LIGHT_NAVIGATION_BARS
++        underTest.updateUiState(UI_STATE_BASE_WINDOW, true)
++        underTest.updateUiState(UI_STATE_SCRIM_VIEW, FLAG_DARK_NAV)
++        underTest.updateUiState(UI_STATE_SCRIM_VIEW, 0)
++        verify(controller).setSystemBarsAppearance(APPEARANCE_LIGHT_STATUS_BARS, both)
++        verify(controller, times(2)).setSystemBarsAppearance(both, both)
++        verify(decorView, never()).systemUiVisibility = anyInt()
++    }
++
++    @Test
++    fun predictiveBackReadsCurrentAppearance() {
++        `when`(decorView.windowInsetsController).thenReturn(controller)
++        `when`(controller.systemBarsAppearance).thenReturn(APPEARANCE_LIGHT_STATUS_BARS)
++        assertThat(underTest.isLightStatusBar).isTrue()
++        `when`(controller.systemBarsAppearance).thenReturn(APPEARANCE_LIGHT_NAVIGATION_BARS)
++        assertThat(underTest.isLightStatusBar).isFalse()
++    }
++
+     @Test
+     fun update_state_base_window_light() {
+         underTest.updateUiState(UI_STATE_BASE_WINDOW, /* isLight= */ true)
+diff --git a/tests/multivalentTests/src/com/android/launcher3/util/window/WindowManagerProxyTest.kt b/tests/multivalentTests/src/com/android/launcher3/util/window/WindowManagerProxyTest.kt
+index 4819388129b6067a7e0e20fc716715e7672da627..e5487942984eecee101aa7d13ed23f329ff859e8 100644
+--- a/tests/multivalentTests/src/com/android/launcher3/util/window/WindowManagerProxyTest.kt
++++ b/tests/multivalentTests/src/com/android/launcher3/util/window/WindowManagerProxyTest.kt
+@@ -16,10 +16,15 @@
+ 
+ package com.android.launcher3.util.window
+ 
++import android.content.Context
++import android.content.res.Configuration
+ import android.graphics.Rect
++import android.view.WindowInsets
++import androidx.test.core.app.ApplicationProvider
+ import androidx.test.ext.junit.runners.AndroidJUnit4
+ import androidx.test.filters.SmallTest
+ import com.android.launcher3.util.window.WindowManagerProxy.areBottomDisplayCutoutsSmallAndAtCorners
++import junit.framework.Assert.assertEquals
+ import junit.framework.Assert.assertFalse
+ import junit.framework.Assert.assertTrue
+ import org.junit.Test
+@@ -30,6 +35,31 @@ import org.junit.runner.RunWith
+ @RunWith(AndroidJUnit4::class)
+ class WindowManagerProxyTest {
+ 
++    @Test
++    fun naturalOrientationQueriedOnlyForSmallButtonNavigationDisplays() {
++        val base = ApplicationProvider.getApplicationContext<Context>()
++        for (smallestWidth in listOf(411, 600, 601, 1024)) {
++            val config = Configuration().apply { smallestScreenWidthDp = smallestWidth }
++            val context = base.createConfigurationContext(config)
++            for (gesture in listOf(true, false)) {
++                var displayQueries = 0
++                val proxy =
++                    object : WindowManagerProxy(true) {
++                        override fun isGestureNav(context: Context) = gesture
++                        override fun isTaskbarEnabled(context: Context) = true
++
++                        override fun getDisplayInfo(displayInfoContext: Context): CachedDisplayInfo {
++                            displayQueries++
++                            return CachedDisplayInfo()
++                        }
++                    }
++                proxy.normalizeWindowInsets(context, false, WindowInsets.Builder().build(), Rect())
++                val expectQuery = !gesture && smallestWidth <= WindowManagerProxy.MIN_TABLET_WIDTH
++                assertEquals(if (expectQuery) 1 else 0, displayQueries)
++            }
++        }
++    }
++
+     private val windowWidthPx = 2000
+ 
+     private val bottomLeftCutout = Rect(0, 2364, 136, 2500)
+diff --git a/tests/multivalentTests/src/com/android/launcher3/views/ScrimViewTest.kt b/tests/multivalentTests/src/com/android/launcher3/views/ScrimViewTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..82d79747b44e50d15526cad91c52ce62750c1600
+--- /dev/null
++++ b/tests/multivalentTests/src/com/android/launcher3/views/ScrimViewTest.kt
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.launcher3.views
++
++import android.graphics.Color
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SmallTest
++import com.android.launcher3.util.SystemUiController.FLAG_DARK_NAV
++import com.android.launcher3.util.SystemUiController.FLAG_DARK_STATUS
++import com.android.launcher3.util.SystemUiController.FLAG_LIGHT_NAV
++import com.android.launcher3.util.SystemUiController.FLAG_LIGHT_STATUS
++import org.junit.Assert.assertEquals
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@SmallTest
++@RunWith(AndroidJUnit4::class)
++class ScrimViewTest {
++    @Test
++    fun hiddenOrAmbiguousScrimKeepsTheBaseAppearance() {
++        assertEquals(0, ScrimView.barFlags(Color.TRANSPARENT, 1f))
++        assertEquals(0, ScrimView.barFlags(Color.WHITE, 0f))
++        assertEquals(0, ScrimView.barFlags(Color.BLACK, 0.4f))
++        assertEquals(0, ScrimView.barFlags(Color.argb(190, 255, 255, 255), 0.5f))
++    }
++
++    @Test
++    fun overridesOnlyWhenBothExtremesFavorTheSameIcons() {
++        val light = FLAG_LIGHT_NAV or FLAG_LIGHT_STATUS
++        val dark = FLAG_DARK_NAV or FLAG_DARK_STATUS
++        assertEquals(light, ScrimView.barFlags(Color.WHITE, 0.7f))
++        assertEquals(dark, ScrimView.barFlags(Color.BLACK, 0.7f))
++        assertEquals(light, ScrimView.barFlags(Color.rgb(200, 198, 210), 1f))
++        assertEquals(dark, ScrimView.barFlags(Color.rgb(90, 80, 88), 1f))
++    }
++}

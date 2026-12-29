@@ -1,0 +1,156 @@
+Match hardware conversions to constant folding and keep distinct point sizes across geometry emissions.
+
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -1364,6 +1364,16 @@
+    screen->ntv_info.broken_arbitary_type_const = screen->driver_compiler_workarounds.broken_const;
+    screen->ntv_info.spirv_version = screen->spirv_version;
+    if (screen->info.have_KHR_shader_float_controls) {
++      screen->ntv_info.float_controls.rte16 =
++         zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
++         screen->info.props12.shaderRoundingModeRTEFloat16 &&
++         screen->info.props12.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
++
++      screen->ntv_info.float_controls.rte32 =
++         zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
++         screen->info.props12.shaderRoundingModeRTEFloat32 &&
++         screen->info.props12.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
++
+       if (screen->info.props12.shaderDenormFlushToZeroFloat16)
+          screen->ntv_info.float_controls.flush_denorms |= 0x1;
+       if (screen->info.props12.shaderDenormFlushToZeroFloat32)
+@@ -2770,6 +2780,24 @@
+ static bool
+ delete_psiz_store(nir_shader *nir, bool one)
+ {
++   /* maintenance5 defaults apply only when the shader never writes
++    * PointSize. A store of 1.0 before EmitVertex or in one branch can
++    * be followed by a non-default store. Keep both in that case. */
++   if (one) {
++      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if ((intr->intrinsic == nir_intrinsic_store_output ||
++                 intr->intrinsic == nir_intrinsic_store_per_vertex_output ||
++                 intr->intrinsic == nir_intrinsic_store_per_primitive_output) &&
++                nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_PSIZ &&
++                (!nir_src_is_const(intr->src[0]) || nir_src_as_float(intr->src[0]) != 1.0f))
++               return false;
++         }
++      }
++   }
+    bool progress = nir_shader_intrinsics_pass(nir, delete_psiz_store_instr,
+                                               nir_metadata_control_flow, one ? nir : NULL);
+    if (progress)
+@@ -6135,11 +6163,10 @@
+ zink_shader_serialize_blob(nir_shader *nir, struct blob *blob)
+ {
+    blob_init(blob);
+-#ifndef NDEBUG
++   /* The state tracker disk cache strips debug names. Match that
++    * representation on first link as well, or debug-only OpName changes
++    * invalidate the pipeline cache on the next process launch. */
+    bool strip = !(zink_debug & (ZINK_DEBUG_NIR | ZINK_DEBUG_SPIRV | ZINK_DEBUG_TGSI));
+-#else
+-   bool strip = false;
+-#endif
+    nir_serialize(blob, nir, strip);
+ }
+
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.h
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.h
+@@ -55,6 +55,8 @@
+    struct {
+       uint8_t flush_denorms:3; // 16, 32, 64
+       uint8_t preserve_denorms:3; // 16, 32, 64
++      bool rte16:1;
++      bool rte32:1;
+       bool denorms_32_bit_independence:1;
+       bool denorms_all_independence:1;
+    } float_controls;
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -50,6 +50,8 @@
+     */
+    bool spirv_1_4_interfaces;
+    bool have_spirv16;
++   bool rte16;
++   bool packs_half;
+
+    bool explicit_lod; //whether to set lod=0 for texture()
+    bool have_sparse;
+@@ -2004,7 +2006,18 @@
+
+    BUILTIN_UNOP(nir_op_iabs, GLSLstd450SAbs)
+    BUILTIN_UNOP(nir_op_fabs, GLSLstd450FAbs)
+-   BUILTIN_UNOP(nir_op_fsqrt, GLSLstd450Sqrt)
++   case nir_op_fsqrt:
++      if (bit_size == 16 && ctx->rte16) {
++         /* Native half SQRT truncates even with an RTE execution mode.
++          * Use the single precision SFU and round once on conversion. */
++         SpvId wide = get_fvec_type(ctx, 32, alu->def.num_components);
++         SpvId x = emit_unop(ctx, SpvOpFConvert, wide, src[0]);
++         SpvId root = emit_builtin_unop(ctx, GLSLstd450Sqrt, wide, x);
++         result = emit_unop(ctx, SpvOpFConvert, dest_type, root);
++      } else {
++         result = emit_builtin_unop(ctx, GLSLstd450Sqrt, dest_type, src[0]);
++      }
++      break;
+    BUILTIN_UNOP(nir_op_frsq, GLSLstd450InverseSqrt)
+    BUILTIN_UNOP(nir_op_flog2, GLSLstd450Log2)
+    BUILTIN_UNOP(nir_op_fexp2, GLSLstd450Exp2)
+@@ -2022,6 +2035,7 @@
+    BUILTIN_UNOP(nir_op_ifind_msb, GLSLstd450FindSMsb)
+
+    case nir_op_pack_half_2x16:
++      ctx->packs_half = true;
+       assert(nir_op_infos[alu->op].num_inputs == 1);
+       result = emit_builtin_unop(ctx, GLSLstd450PackHalf2x16, get_def_type(ctx, &alu->def, nir_type_uint), src[0]);
+       break;
+@@ -2180,6 +2194,7 @@
+       break;
+
+    case nir_op_pack_half_2x16_split: {
++      ctx->packs_half = true;
+       SpvId fvec = spirv_builder_emit_composite_construct(&ctx->builder, get_fvec_type(ctx, 32, 2),
+                                                           src, 2);
+       result = emit_builtin_unop(ctx, GLSLstd450PackHalf2x16, dest_type, fvec);
+@@ -5299,6 +5314,12 @@
+          spirv_builder_emit_cap(&ctx.builder, SpvCapabilityDenormPreserve);
+    }
+
++   /* GLSL ES can mix highp coordinates and mediump storage. Prefer
++    * round-to-nearest-even for half conversions instead of accumulating
++    * a truncation bias. Keep FP16 arithmetic and explicit RTZ intact. */
++   ctx.rte16 = sinfo->float_controls.rte16 &&
++               !(s->info.float_controls_execution_mode & FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16);
++
+    if (sinfo->have_float_controls2 && s->info.bit_sizes_float) {
+       spirv_builder_emit_extension(&ctx.builder, "SPV_KHR_float_controls2");
+       spirv_builder_emit_cap(&ctx.builder, SpvCapabilityFloatControls2);
+@@ -5528,6 +5549,23 @@
+       spirv_builder_return(&ctx.builder); // doesn't belong here, but whatevz
+    spirv_builder_function_end(&ctx.builder);
+
++   /* packHalf2x16 has 32-bit operands and a 32-bit result. NIR's
++    * bit_sizes_float can miss the half conversion in the driver. */
++   if (ctx.rte16 && ((s->info.bit_sizes_float & 16) || ctx.packs_half)) {
++      spirv_builder_emit_cap(&ctx.builder, SpvCapabilityRoundingModeRTE);
++      spirv_builder_emit_exec_mode_literal(&ctx.builder, entry_point,
++                                           SpvExecutionModeRoundingModeRTE, 16);
++   }
++
++   /* Dynamic integer conversions must agree with constant folding at
++    * the top of the uint range. Turnip defaults to truncating cov. */
++   if (sinfo->float_controls.rte32 && (s->info.bit_sizes_float & 32) &&
++       !(s->info.float_controls_execution_mode & FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32)) {
++      spirv_builder_emit_cap(&ctx.builder, SpvCapabilityRoundingModeRTE);
++      spirv_builder_emit_exec_mode_literal(&ctx.builder, entry_point,
++                                           SpvExecutionModeRoundingModeRTE, 32);
++   }
++
+    spirv_builder_emit_entry_point(&ctx.builder, exec_model, entry_point,
+                                   "main", ctx.entry_ifaces,
+                                   ctx.num_entry_ifaces);

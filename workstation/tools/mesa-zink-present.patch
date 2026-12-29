@@ -1,0 +1,576 @@
+Backport the Zink changes from Mesa !45267 (patches 1-13, MIT).
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45267
+Acquire before readback: bf1edbde7df52f79487bdd65cd20ff6a1eececa8
+Recycle per image: 7c9ed48e680df3460c22833c5a50b853859b5e3d
+Adapt the swapchain lock to this branch using the Mesa 26.3.2 implementation.
+Wait on the retiring chain's own queued present and clean up initialization
+failures. The Windows-only frontend change does not apply.
+
+--- a/src/gallium/drivers/zink/zink_blit.c
++++ b/src/gallium/drivers/zink/zink_blit.c
+@@ -30,7 +30,7 @@
+ }
+
+ static bool
+-blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool *needs_present_readback)
++blit_resolve(struct zink_context *ctx, const struct pipe_blit_info *info, bool needs_present_readback)
+ {
+    if (util_format_get_mask(info->dst.format) != info->mask ||
+        util_format_get_mask(info->src.format) != info->mask ||
+@@ -58,7 +58,6 @@
+       return false;
+
+    struct zink_resource *src = zink_resource(info->src.resource);
+-   struct zink_resource *use_src = src;
+    struct zink_resource *dst = zink_resource(info->dst.resource);
+
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+@@ -73,22 +72,19 @@
+    apply_dst_clears(ctx, info, false);
+    zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
+
+-   if (src->obj->dt)
+-      *needs_present_readback = zink_kopper_acquire_readback(ctx, src, &use_src);
+-
+    if (zink_screen(ctx->base.screen)->driver_workarounds.general_layout) {
+       zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
+-      screen->image_barrier(ctx, use_src,
++      screen->image_barrier(ctx, src,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    } else {
+-      zink_resource_setup_transfer_layouts(ctx, use_src, dst);
++      zink_resource_setup_transfer_layouts(ctx, src, dst);
+    }
+-   VkCommandBuffer cmdbuf = *needs_present_readback ?
++   VkCommandBuffer cmdbuf = needs_present_readback ?
+                             ctx->bs->cmdbuf :
+                             zink_get_cmdbuf(ctx, src, dst);
+-   zink_batch_reference_resource_rw(ctx, use_src, false);
++   zink_batch_reference_resource_rw(ctx, src, false);
+    zink_batch_reference_resource_rw(ctx, dst, true);
+
+    bool marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "blit_resolve(%s->%s, %dx%d->%dx%d)",
+@@ -145,7 +141,7 @@
+       region.extent.depth = u_minify(src->base.b.depth0, region.srcSubresource.mipLevel) - region.srcOffset.z;
+    if (region.dstOffset.z + region.extent.depth >= u_minify(dst->base.b.depth0, region.dstSubresource.mipLevel))
+       region.extent.depth = u_minify(dst->base.b.depth0, region.dstSubresource.mipLevel) - region.dstOffset.z;
+-   VKCTX(CmdResolveImage)(cmdbuf, use_src->obj->image, src->layout,
++   VKCTX(CmdResolveImage)(cmdbuf, src->obj->image, src->layout,
+                      dst->obj->image, dst->layout,
+                      1, &region);
+    zink_cmd_debug_marker_end(ctx, cmdbuf, marker);
+@@ -154,7 +150,7 @@
+ }
+
+ static bool
+-blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool *needs_present_readback)
++blit_native(struct zink_context *ctx, const struct pipe_blit_info *info, bool needs_present_readback)
+ {
+    enum pipe_format dst_format = info->mask == PIPE_MASK_Z ? util_format_get_depth_only(info->dst.format) : info->mask == PIPE_MASK_S ? PIPE_FORMAT_S8_UINT : info->dst.format;
+    if (util_format_get_mask(dst_format) != info->mask ||
+@@ -177,7 +173,6 @@
+       return false;
+
+    struct zink_resource *src = zink_resource(info->src.resource);
+-   struct zink_resource *use_src = src;
+    struct zink_resource *dst = zink_resource(info->dst.resource);
+
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+@@ -297,22 +292,19 @@
+    apply_dst_clears(ctx, info, false);
+    zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
+
+-   if (src->obj->dt)
+-      *needs_present_readback = zink_kopper_acquire_readback(ctx, src, &use_src);
+-
+    if (zink_screen(ctx->base.screen)->driver_workarounds.general_layout) {
+       zink_resource_image_transfer_dst_barrier(ctx, dst, info->dst.level, &info->dst.box, false);
+-      screen->image_barrier(ctx, use_src,
++      screen->image_barrier(ctx, src,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    } else {
+-      zink_resource_setup_transfer_layouts(ctx, use_src, dst);
++      zink_resource_setup_transfer_layouts(ctx, src, dst);
+    }
+-   VkCommandBuffer cmdbuf = *needs_present_readback ?
++   VkCommandBuffer cmdbuf = needs_present_readback ?
+                             ctx->bs->cmdbuf :
+                             zink_get_cmdbuf(ctx, src, dst);
+-   zink_batch_reference_resource_rw(ctx, use_src, false);
++   zink_batch_reference_resource_rw(ctx, src, false);
+    zink_batch_reference_resource_rw(ctx, dst, true);
+
+    bool marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "blit_native(%s->%s, %dx%d->%dx%d)",
+@@ -321,7 +313,7 @@
+                                              info->src.box.width, info->src.box.height,
+                                              info->dst.box.width, info->dst.box.height);
+
+-   VKCTX(CmdBlitImage)(cmdbuf, use_src->obj->image, src->layout,
++   VKCTX(CmdBlitImage)(cmdbuf, src->obj->image, src->layout,
+                   dst->obj->image, dst->layout,
+                   1, &region,
+                   zink_filter(info->filter));
+@@ -384,6 +376,17 @@
+          return;
+    }
+
++   /* every path below reads a swapchain source from the image the readback picks */
++   struct pipe_blit_info src_info = *info;
++   if (src->obj->dt) {
++      zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
++      needs_present_readback = zink_kopper_acquire_readback(ctx, src, &use_src);
++      /* no image to read from */
++      if (zink_is_swapchain(use_src) && !zink_kopper_acquire(ctx, use_src, UINT64_MAX))
++         goto end;
++      src_info.src.resource = &use_src->base.b;
++   }
++
+    if (src_desc == dst_desc ||
+        src_desc->nr_channels != 4 || src_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+        (src_desc->nr_channels == 4 && src_desc->channel[3].type != UTIL_FORMAT_TYPE_VOID)) {
+@@ -392,12 +395,13 @@
+        */
+       if (info->src.resource->nr_samples > 1 &&
+           info->dst.resource->nr_samples <= 1) {
+-         if (blit_resolve(ctx, info, &needs_present_readback))
++         if (blit_resolve(ctx, &src_info, needs_present_readback))
+             goto end;
+       } else {
+-         if (try_copy_region(pctx, info))
++         /* a readback cycle needs the main cmdbuf, which copies don't guarantee */
++         if (!needs_present_readback && try_copy_region(pctx, &src_info))
+             goto end;
+-         if (blit_native(ctx, info, &needs_present_readback))
++         if (blit_native(ctx, &src_info, needs_present_readback))
+             goto end;
+       }
+    }
+@@ -426,11 +430,6 @@
+       }
+    }
+
+-   if (src->obj->dt) {
+-      zink_fb_clears_apply_region(ctx, info->src.resource, zink_rect_from_box(&info->src.box), info->src.box.z, info->src.box.depth);
+-      needs_present_readback = zink_kopper_acquire_readback(ctx, src, &use_src);
+-   }
+-
+    /* this is discard_only because we're about to start a renderpass that will
+     * flush all pending clears anyway
+     */
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -3603,10 +3603,11 @@
+             continue;
+          }
+          struct zink_resource *res = zink_resource(ctx->fb_state.cbufs[i].texture);
+-         if (zink_is_swapchain(res)) {
+-            if (!zink_kopper_acquire(ctx, res, UINT64_MAX))
+-               /* technically this is a failure condition, but there's no safe way out */
+-               return;
++         if (zink_is_swapchain(res) && !zink_kopper_acquire(ctx, res, UINT64_MAX)) {
++            /* no image to clear, so leave it out of this pass */
++            ctx->has_swapchain = false;
++            ctx->fb_state.cbufs[i].texture = NULL;
++            continue;
+          }
+          screen->image_barrier(ctx, res,
+                               general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+@@ -4996,6 +4997,9 @@
+       assert(!(map_flags & PIPE_MAP_UNSYNCHRONIZED));
+       if (zink_is_swapchain(img))
+          needs_present_readback = zink_kopper_acquire_readback(ctx, img, &use_img);
++      /* no image to read from */
++      if (zink_is_swapchain(use_img) && !zink_kopper_acquire(ctx, use_img, UINT64_MAX))
++         return;
+       VkImageLayout layout = screen->driver_workarounds.general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+       screen->image_barrier(ctx, use_img, layout, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+       zink_resource_buffer_transfer_dst_barrier(ctx, buf, box->x, box->width);
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -154,6 +154,14 @@
+ }
+
+ static void
++recycle_semaphore(struct zink_screen *screen, VkSemaphore sem)
++{
++   simple_mtx_lock(&screen->semaphores_lock);
++   util_dynarray_append(&screen->semaphores, sem);
++   simple_mtx_unlock(&screen->semaphores_lock);
++}
++
++static void
+ destroy_swapchain(struct zink_screen *screen, struct kopper_swapchain *cswap)
+ {
+    if (!cswap)
+@@ -171,17 +179,14 @@
+       pipe_resource_reference(&cswap->images[i].readback, NULL);
+       zink_destroy_resource_surface_cache(screen, &cswap->images[i].surface_cache, false);
+    }
+-   free(cswap->images);
+-   hash_table_u64_foreach(cswap->presents, he) {
+-      struct util_dynarray *arr = he.data;
+-      simple_mtx_lock(&screen->semaphores_lock);
+-      util_dynarray_append_dynarray(&screen->semaphores, arr);
+-      simple_mtx_unlock(&screen->semaphores_lock);
+-      util_dynarray_fini(arr);
+-      free(arr);
+-   }
+-   _mesa_hash_table_u64_destroy(cswap->presents);
++   simple_mtx_destroy(&cswap->lock);
+    VKSCR(DestroySwapchainKHR)(screen->dev, cswap->swapchain, NULL);
++   /* the images can't be acquired again, so their presents end with the swapchain */
++   for (unsigned i = 0; i < cswap->num_images; i++) {
++      if (cswap->images[i].present)
++         recycle_semaphore(screen, cswap->images[i].present);
++   }
++   free(cswap->images);
+    free(cswap);
+ }
+
+@@ -190,10 +195,10 @@
+ {
+    while (cdt->old_swapchain) {
+       struct kopper_swapchain *cswap = cdt->old_swapchain;
+-      if (cswap->async_presents) {
+-         if (wait)
+-            continue;
+-         return;
++      if (p_atomic_read(&cswap->async_presents)) {
++         if (!wait)
++            return;
++         util_queue_fence_wait(&cswap->present_fence);
+       }
+       struct zink_batch_usage *u = cswap->batch_uses;
+       if (!zink_screen_usage_check_completion(screen, u)) {
+@@ -204,6 +209,12 @@
+          zink_screen_timeline_wait(screen, u->usage, UINT64_MAX);
+          cswap->batch_uses = NULL;
+       }
++      if (cswap->present_batch) {
++         /* don't wait on a timeline syncpoint which will never occur */
++         uint64_t batch = wait ? MIN2(cswap->present_batch, screen->curr_batch - 1) : cswap->present_batch;
++         if (!zink_screen_timeline_wait(screen, batch, wait ? UINT64_MAX : 0))
++            return;
++      }
+       cdt->old_swapchain = cswap->next;
+       destroy_swapchain(screen, cswap);
+    }
+@@ -269,7 +280,7 @@
+       *result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       return NULL;
+    }
+-   cswap->last_present_prune = 1;
++   simple_mtx_init(&cswap->lock, mtx_plain);
+    util_queue_fence_init(&cswap->present_fence);
+
+    bool has_alpha = cdt->info.has_alpha && (cdt->caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+@@ -359,6 +370,8 @@
+    }
+    if (error != VK_SUCCESS) {
+        mesa_loge("CreateSwapchainKHR failed with %s\n", vk_Result_to_str(error));
++       simple_mtx_destroy(&cswap->lock);
++       util_queue_fence_destroy(&cswap->present_fence);
+        free(cswap);
+        *result = error;
+        return NULL;
+@@ -381,7 +394,6 @@
+       mesa_loge("ZINK: failed to allocate cswap->images!");
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+-   cswap->presents = _mesa_hash_table_u64_create(NULL);
+    VkImage images[32];
+    error = VKSCR(GetSwapchainImagesKHR)(screen->dev, cswap->swapchain, &cswap->num_images, images);
+    assert(cswap->num_images <= ARRAY_SIZE(images));
+@@ -549,6 +561,16 @@
+    FREE(cdt);
+ }
+
++/* images the app holds, including presents still queued on the flush thread */
++static unsigned
++kopper_held_images(const struct kopper_swapchain *cswap)
++{
++   unsigned held = p_atomic_read(&cswap->async_presents);
++   for (unsigned i = 0; i < cswap->num_images; i++)
++      held += cswap->images[i].acquire || cswap->images[i].acquired;
++   return held;
++}
++
+ static VkResult
+ kopper_acquire(struct zink_screen *screen, struct zink_resource *res, uint64_t timeout)
+ {
+@@ -565,6 +587,7 @@
+        (cdt->swapchain->images[res->obj->dt_idx].acquire || cdt->swapchain->images[res->obj->dt_idx].acquired))
+       return VK_SUCCESS;
+    VkSemaphore acquire = VK_NULL_HANDLE;
++   const bool infinite = timeout == UINT64_MAX;
+
+    while (true) {
+       if (res->obj->new_dt) {
+@@ -577,9 +600,10 @@
+          res->obj->access = 0;
+          res->obj->access_stage = 0;
+       }
+-      if (timeout == UINT64_MAX && cdt->async &&
+-          p_atomic_read_relaxed(&cdt->swapchain->num_acquires) >= cdt->swapchain->max_acquires) {
+-         util_queue_fence_wait(&cdt->swapchain->present_fence);
++      if (timeout == UINT64_MAX &&
++          kopper_held_images(cdt->swapchain) >= cdt->swapchain->max_acquires) {
++         if (cdt->async)
++            util_queue_fence_wait(&cdt->swapchain->present_fence);
+          /* With a sequence of
+               glDrawBuffer(GL_FRONT_AND_BACK);
+               glClearBufferfv(GL_COLOR, 0, purple);
+@@ -597,7 +621,7 @@
+             So let's check whether the number of acquired images is still too
+             large after the fence was signalled, and if so then clear the timeout.
+          */
+-         if (p_atomic_read_relaxed(&cdt->swapchain->num_acquires) >= cdt->swapchain->max_acquires)
++         if (kopper_held_images(cdt->swapchain) >= cdt->swapchain->max_acquires)
+             timeout = 0;
+       }
+       VkResult ret;
+@@ -607,15 +631,16 @@
+          if (!acquire)
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+       }
++      simple_mtx_lock(&cdt->swapchain->lock);
+       ret = VKSCR(AcquireNextImageKHR)(screen->dev, cdt->swapchain->swapchain, timeout, acquire, VK_NULL_HANDLE, &res->obj->dt_idx);
++      simple_mtx_unlock(&cdt->swapchain->lock);
+       if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+          if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
+             res->obj->new_dt = true;
+             continue;
+          }
+-         if (ret == VK_NOT_READY || ret == VK_TIMEOUT) {
+-            if (timeout > 1000000)
+-               UNREACHABLE("kopper_acquire: updated timeout after failure has become unreasonable large");
++         /* past the acquire limit an image may never come back, so retry only briefly */
++         if ((ret == VK_NOT_READY || ret == VK_TIMEOUT) && infinite && timeout < 1000000) {
+             timeout += 4000;
+             continue;
+          }
+@@ -626,6 +651,11 @@
+    }
+
+    cdt->swapchain->images[res->obj->dt_idx].acquire = acquire;
++   /* getting the image back means its last present is done with the semaphore */
++   if (cdt->swapchain->images[res->obj->dt_idx].present) {
++      recycle_semaphore(screen, cdt->swapchain->images[res->obj->dt_idx].present);
++      cdt->swapchain->images[res->obj->dt_idx].present = VK_NULL_HANDLE;
++   }
+    if (cdt->swapchain->images[res->obj->dt_idx].readback)
+       zink_resource(cdt->swapchain->images[res->obj->dt_idx].readback)->valid = false;
+    res->obj->image = cdt->swapchain->images[res->obj->dt_idx].image;
+@@ -784,7 +814,12 @@
+       cpi->info.pWaitSemaphores = NULL;
+       cpi->info.waitSemaphoreCount = 0;
+    }
++   simple_mtx_lock(&swapchain->lock);
+    VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);
++   /* under the lock, so an acquire that returns the image finds it */
++   if (cpi->info.waitSemaphoreCount)
++      swapchain->images[cpi->image].present = cpi->sem;
++   simple_mtx_unlock(&swapchain->lock);
+    zink_screen_debug_marker_end(screen, screen->frame_marker_emitted);
+    zink_screen_debug_marker_begin(screen, "frame");
+    simple_mtx_unlock(screen->queue_lock);
+@@ -794,44 +829,14 @@
+    if (error2 == VK_SUBOPTIMAL_KHR && cdt->swapchain == swapchain)
+       cpi->res->obj->new_dt = true;
+
+-   /* it's illegal to destroy semaphores if they're in use by a cmdbuf.
+-    * but what does "in use" actually mean?
+-    * in truth, when using timelines, nobody knows. especially not VVL.
+-    *
+-    * thus, to avoid infinite error spam and thread-related races,
+-    * present semaphores need their own free queue based on the
+-    * last-known completed timeline id so that the semaphore persists through
+-    * normal cmdbuf submit/signal and then also exists here when it's needed for the present operation
+-    */
+-   struct util_dynarray *arr;
+-   for (; screen->last_finished && swapchain->last_present_prune != screen->last_finished; swapchain->last_present_prune++) {
+-      arr = _mesa_hash_table_u64_search(swapchain->presents, swapchain->last_present_prune);
+-      if (arr) {
+-         simple_mtx_lock(&screen->semaphores_lock);
+-         util_dynarray_append_dynarray(&screen->semaphores, arr);
+-         simple_mtx_unlock(&screen->semaphores_lock);
+-         util_dynarray_fini(arr);
+-         free(arr);
+-         _mesa_hash_table_u64_remove(swapchain->presents, swapchain->last_present_prune);
+-      }
+-   }
+-   /* queue this wait semaphore for deletion on completion of the next batch */
++   /* with implicit sync, the submit above already waited on the semaphore */
++   if (!cpi->info.waitSemaphoreCount)
++      recycle_semaphore(screen, cpi->sem);
+    assert(screen->curr_batch > 0);
+    uint32_t next = (uint32_t)screen->curr_batch + 1;
+    /* handle overflow */
+    next = MAX2(next + 1, 1);
+-   arr = _mesa_hash_table_u64_search(swapchain->presents, next);
+-   if (!arr) {
+-      arr = malloc(sizeof(struct util_dynarray));
+-      if (!arr) {
+-         mesa_loge("ZINK: failed to allocate arr!");
+-         return;
+-      }
+-
+-      *arr = UTIL_DYNARRAY_INIT;
+-      _mesa_hash_table_u64_insert(swapchain->presents, next, arr);
+-   }
+-   util_dynarray_append(arr, cpi->sem);
++   swapchain->present_batch = next;
+ out:
+    if (thread_idx != -1) {
+       p_atomic_dec(&swapchain->async_presents);
+@@ -926,6 +931,7 @@
+       kopper_present(cpi, screen, -1);
+    }
+    res->obj->indefinite_acquire = false;
++   cdt->present_count++;
+    res->use_damage = false;
+    memset(&res->damage, 0, sizeof(res->damage));
+    cdt->swapchain->images[res->obj->dt_idx].acquired = NULL;
+@@ -964,6 +970,7 @@
+       struct pipe_resource templ = res->base.b;
+       templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+       cswap->images[i].readback = screen->base.resource_create(&screen->base, &templ);
++      cswap->images[i].readback_needs_update = true;
+    }
+    return true;
+ }
+@@ -978,13 +985,20 @@
+    uint32_t last_dt_idx = res->obj->last_dt_idx;
+    VkResult ret = VK_SUCCESS;
+
++   /* a front buffer created after a present shows the window's last present */
++   if (last_dt_idx == UINT32_MAX && cdt->present_count) {
++      if (cdt->async)
++         util_queue_fence_wait(&cdt->swapchain->present_fence);
++      last_dt_idx = res->obj->last_dt_idx = cswap->last_present;
++   }
++
+    if (++cdt->readback_counter >= ZINK_READBACK_THRESHOLD) {
+       if (kopper_ensure_readback(screen, res) &&
+           res->obj->dt_idx != UINT32_MAX && cswap->images[res->obj->dt_idx].readback_needs_update)
+          zink_kopper_readback_update(ctx, res);
+    }
+    /* if this hasn't been presented or if it has data, use this as the readback target */
+-   if (res->obj->last_dt_idx == UINT32_MAX ||
++   if (last_dt_idx == UINT32_MAX ||
+        (res->obj->dt_idx != UINT32_MAX && cdt->swapchain->images[res->obj->dt_idx].age)) {
+       *readback = res;
+       return false;
+@@ -995,7 +1009,7 @@
+       return false;
+    }
+    if (cswap->images[last_dt_idx].readback) {
+-      struct zink_resource *rb = zink_resource(cswap->images[res->obj->last_dt_idx].readback);
++      struct zink_resource *rb = zink_resource(cswap->images[last_dt_idx].readback);
+       if (!cswap->images[last_dt_idx].readback_needs_update) {
+          *readback = rb;
+          return false;
+@@ -1019,9 +1033,17 @@
+          util_queue_fence_wait(&cdt->swapchain->present_fence);
+       }
+       cdt->age_locked = true;
+-      do {
+-         ret = kopper_acquire(screen, res, 0);
+-      } while (!is_swapchain_kill(ret) && (ret == VK_NOT_READY || ret == VK_TIMEOUT));
++      /* this waits, and gives up shortly once past the acquire limit */
++      ret = kopper_acquire(screen, res, UINT64_MAX);
++      if (ret == VK_NOT_READY || ret == VK_TIMEOUT) {
++         /* other buffers hold every acquirable image, so read the copies kept from now on */
++         kopper_ensure_readback(screen, res);
++         const struct kopper_swapchain *cur = cdt->swapchain;
++         struct pipe_resource *copy = cur->images[last_dt_idx < cur->num_images ? last_dt_idx : 0].readback;
++         *readback = copy ? zink_resource(copy) : res;
++         cdt->age_locked = false;
++         return false;
++      }
+       if (is_swapchain_kill(ret)) {
+          kill_swapchain(ctx, res);
+          *readback = NULL;
+@@ -1049,6 +1071,8 @@
+    if (res->obj->last_dt_idx == UINT32_MAX)
+       return true;
+    if (res->layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
++      /* the transition has to wait for the acquire */
++      zink_batch_reference_resource_rw(ctx, res, false);
+       zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+       ctx->base.flush(&ctx->base, NULL, 0);
+    }
+@@ -1077,9 +1101,11 @@
+    error = VKSCR(QueueWaitIdle)(screen->queue);
+    simple_mtx_unlock(screen->queue_lock);
+
+-   simple_mtx_lock(&screen->semaphores_lock);
+-   util_dynarray_append(&screen->semaphores, acquire);
+-   simple_mtx_unlock(&screen->semaphores_lock);
++   if (acquire) {
++      simple_mtx_lock(&screen->semaphores_lock);
++      util_dynarray_append(&screen->semaphores, acquire);
++      simple_mtx_unlock(&screen->semaphores_lock);
++   }
+
+    cdt->age_locked = false;
+
+--- a/src/gallium/drivers/zink/zink_kopper.h
++++ b/src/gallium/drivers/zink/zink_kopper.h
+@@ -49,6 +49,7 @@
+    struct zink_resource *acquired;
+    struct pipe_resource *readback;
+    VkSemaphore acquire;
++   VkSemaphore present; // waited on by the last present, free once the image is acquired again
+    VkImageLayout layout;
+
+    struct set surface_cache;
+@@ -57,11 +58,11 @@
+ struct kopper_swapchain {
+    struct kopper_swapchain *next;
+    VkSwapchainKHR swapchain;
++   simple_mtx_t lock;
+
+    unsigned last_present;
+    unsigned num_images;
+-   uint32_t last_present_prune;
+-   struct hash_table_u64 *presents;
++   uint32_t present_batch; // wait for this batch before destroying the swapchain
+    VkSwapchainCreateInfoKHR scci;
+    unsigned num_acquires;
+    unsigned max_acquires;
+@@ -99,6 +100,7 @@
+    VkImageFormatListCreateInfo format_list;
+    enum kopper_type type;
+    bool is_kill;
++   unsigned present_count; // presents queued
+    VkPresentModeKHR present_mode;
+    unsigned readback_counter;
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2657,8 +2657,8 @@
+       return NULL;
+
+    trans->base.b.level = level;
+-   if (zink_is_swapchain(res))
+-      /* this is probably a multi-chain which has already been acquired */
++   /* reads of presented images go through zink_kopper_acquire_readback */
++   if (zink_is_swapchain(res) && (!(usage & PIPE_MAP_READ) || !res->obj->dt->present_count))
+       zink_kopper_acquire(ctx, res, 0);
+
+    void *ptr;
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -684,5 +684,7 @@
+    }
+
+    /* this is just a synchronization barrier with GENERAL layout: use memory barrier for better granularity */
++   if (zink_resource_access_is_write(flags) && zink_is_swapchain(res))
++      zink_kopper_set_readback_needs_update(res);
+    zink_resource_memory_barrier<barrier_KHR_synchronzation2, false, true>(ctx, res, flags, pipeline);
+ }

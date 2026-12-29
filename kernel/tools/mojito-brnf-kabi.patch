@@ -1,0 +1,263 @@
+--- a/include/net/netns/netfilter.h
++++ b/include/net/netns/netfilter.h
+@@ -25,9 +25,6 @@ struct netns_nf {
+ #ifdef CONFIG_NETFILTER_FAMILY_ARP
+ 	struct nf_hook_entries __rcu *hooks_arp[NF_ARP_NUMHOOKS];
+ #endif
+-#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-	struct nf_hook_entries __rcu *hooks_bridge[NF_INET_NUMHOOKS];
+-#endif
+ #if IS_ENABLED(CONFIG_NF_DEFRAG_IPV4)
+ 	unsigned int defrag_ipv4_users;
+ #endif
+@@ -37,4 +34,12 @@ struct netns_nf {
+ 
+ 	ANDROID_KABI_RESERVE(1);
+ };
++
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++struct nf_bridge_pernet {
++	struct nf_hook_entries __rcu *hooks_bridge[NF_INET_NUMHOOKS];
++};
++extern unsigned int nf_bridge_net_id;
++#endif
++
+ #endif
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -17,6 +17,17 @@
+ #include <linux/sockptr.h>
+ #include <linux/android_kabi.h>
+ #include <net/net_namespace.h>
++#if defined(CONFIG_NETFILTER_FAMILY_BRIDGE) && !defined(__GENKSYMS__)
++#include <net/netns/generic.h>
++
++static inline struct nf_hook_entries __rcu **
++nf_net_hooks_bridge(const struct net *net)
++{
++	struct nf_bridge_pernet *p = net_generic(net, nf_bridge_net_id);
++
++	return p->hooks_bridge;
++}
++#endif
+ 
+ static inline int NF_DROP_GETERR(int verdict)
+ {
+@@ -245,7 +256,7 @@ static inline int nf_hook(u_int8_t pf, unsigned int hook, struct net *net,
+ 		break;
+ 	case NFPROTO_BRIDGE:
+-#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-		hook_head = rcu_dereference(net->nf.hooks_bridge[hook]);
++#if defined(CONFIG_NETFILTER_FAMILY_BRIDGE) && !defined(__GENKSYMS__)
++		hook_head = rcu_dereference(nf_net_hooks_bridge(net)[hook]);
+ #endif
+ 		break;
+ 	default:
+--- a/net/bridge/br_input.c
++++ b/net/bridge/br_input.c
+@@ -265,7 +265,7 @@ static int nf_hook_bridge_pre(struct sk_buff *skb, struct sk_buff **pskb)
+ 		goto frame_finish;
+ #endif
+ 
+-	e = rcu_dereference(net->nf.hooks_bridge[NF_BR_PRE_ROUTING]);
++	e = rcu_dereference(nf_net_hooks_bridge(net)[NF_BR_PRE_ROUTING]);
+ 	if (!e)
+ 		goto frame_finish;
+ 
+--- a/net/bridge/br_netfilter_hooks.c
++++ b/net/bridge/br_netfilter_hooks.c
+@@ -1152,7 +1152,7 @@ int br_nf_hook_thresh(unsigned int hook, struct net *net,
+ 	unsigned int i;
+ 	int ret;
+ 
+-	e = rcu_dereference(net->nf.hooks_bridge[hook]);
++	e = rcu_dereference(nf_net_hooks_bridge(net)[hook]);
+ 	if (!e)
+ 		return okfn(net, sk, skb);
+ 
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -275,6 +275,10 @@ nf_hook_entries_grow(const struct nf_hook_entries *old,
+ 	return old;
+ }
+ 
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++unsigned int nf_bridge_net_id __read_mostly;
++#endif
++
+ static struct nf_hook_entries __rcu **
+ nf_hook_entry_head(struct net *net, int pf, unsigned int hooknum,
+ 		   struct net_device *dev)
+@@ -290,9 +294,9 @@ nf_hook_entry_head(struct net *net, int pf, unsigned int hooknum,
+ #endif
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+ 	case NFPROTO_BRIDGE:
+-		if (WARN_ON_ONCE(ARRAY_SIZE(net->nf.hooks_bridge) <= hooknum))
++		if (WARN_ON_ONCE(NF_INET_NUMHOOKS <= hooknum))
+ 			return NULL;
+-		return net->nf.hooks_bridge + hooknum;
++		return nf_net_hooks_bridge(net) + hooknum;
+ #endif
+ #ifdef CONFIG_NETFILTER_INGRESS
+ 	case NFPROTO_INET:
+@@ -781,7 +785,7 @@ static int __net_init netfilter_net_init(struct net *net)
+ 	__netfilter_net_init(net->nf.hooks_arp, ARRAY_SIZE(net->nf.hooks_arp));
+ #endif
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-	__netfilter_net_init(net->nf.hooks_bridge, ARRAY_SIZE(net->nf.hooks_bridge));
++	__netfilter_net_init(nf_net_hooks_bridge(net), NF_INET_NUMHOOKS);
+ #endif
+ #ifdef CONFIG_PROC_FS
+ 	net->nf.proc_netfilter = proc_net_mkdir(net, "netfilter",
+@@ -805,6 +809,10 @@ static void __net_exit netfilter_net_exit(struct net *net)
+ static struct pernet_operations netfilter_net_ops = {
+ 	.init = netfilter_net_init,
+ 	.exit = netfilter_net_exit,
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	.id = &nf_bridge_net_id,
++	.size = sizeof(struct nf_bridge_pernet),
++#endif
+ };
+ 
+ int __init netfilter_init(void)
+--- a/net/netfilter/nf_queue.c
++++ b/net/netfilter/nf_queue.c
+@@ -279,7 +279,7 @@ static struct nf_hook_entries *nf_hook_entries_head(const struct net *net, u8 pf
+ 	switch (pf) {
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+ 	case NFPROTO_BRIDGE:
+-		return rcu_dereference(net->nf.hooks_bridge[hooknum]);
++		return rcu_dereference(nf_net_hooks_bridge(net)[hooknum]);
+ #endif
+ 	case NFPROTO_IPV4:
+ 		return rcu_dereference(net->nf.hooks_ipv4[hooknum]);
+--- a/net/netfilter/nfnetlink_hook.c
++++ b/net/netfilter/nfnetlink_hook.c
+@@ -265,9 +265,9 @@ static struct nf_hook_entries *nf_hook_entries_head(const struct net *net,
+ 		break;
+ 	case NFPROTO_BRIDGE:
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-		if (hook >= ARRAY_SIZE(net->nf.hooks_bridge))
++		if (hook >= NF_INET_NUMHOOKS)
+ 			return ERR_PTR(-EINVAL);
+-		hook_head = rcu_dereference(net->nf.hooks_bridge[hook]);
++		hook_head = rcu_dereference(nf_net_hooks_bridge(net)[hook]);
+ #endif
+ 		break;
+ #if defined(CONFIG_NETFILTER_INGRESS) || defined(CONFIG_NETFILTER_EGRESS)
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4732,9 +4732,6 @@ static inline void skb_set_nfct(struct sk_buff *skb, unsigned long nfct)
+ 
+ #ifdef CONFIG_SKB_EXTENSIONS
+ enum skb_ext_id {
+-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+-	SKB_EXT_BRIDGE_NF,
+-#endif
+ #ifdef CONFIG_XFRM
+ 	SKB_EXT_SEC_PATH,
+ #endif
+@@ -4747,6 +4744,9 @@ enum skb_ext_id {
+ #if IS_ENABLED(CONFIG_MCTP_FLOWS)
+ 	SKB_EXT_MCTP,
+ #endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
++	SKB_EXT_BRIDGE_NF,
++#endif
+ 	SKB_EXT_NUM, /* must be last */
+ };
+ 
+@@ -4762,11 +4762,36 @@ enum skb_ext_id {
+  */
+ struct skb_ext {
+ 	refcount_t refcnt;
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
++	u8 offset[SKB_EXT_NUM - 1]; /* in chunks of 8 bytes */
++	u8 chunks;		/* same */
++	u8 bridge_nf_offset;	/* KMI-safe slot in alignment padding */
++#else
+ 	u8 offset[SKB_EXT_NUM]; /* in chunks of 8 bytes */
+ 	u8 chunks;		/* same */
++#endif
+ 	char data[] __aligned(8);
+ };
+ 
++static inline u8 *skb_ext_offset_ptr(struct skb_ext *ext, enum skb_ext_id id)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
++	if (id == SKB_EXT_BRIDGE_NF)
++		return &ext->bridge_nf_offset;
++#endif
++	return &ext->offset[id];
++}
++
++static inline u8 skb_ext_offset_get(const struct skb_ext *ext,
++				    enum skb_ext_id id)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(__GENKSYMS__)
++	if (id == SKB_EXT_BRIDGE_NF)
++		return ext->bridge_nf_offset;
++#endif
++	return ext->offset[id];
++}
++
+ struct skb_ext *__skb_ext_alloc(gfp_t flags);
+ void *__skb_ext_set(struct sk_buff *skb, enum skb_ext_id id,
+ 		    struct skb_ext *ext);
+@@ -4801,7 +4826,7 @@ static inline void skb_ext_copy(struct sk_buff *dst, const struct sk_buff *src)
+ 
+ static inline bool __skb_ext_exist(const struct skb_ext *ext, enum skb_ext_id i)
+ {
+-	return !!ext->offset[i];
++	return !!skb_ext_offset_get(ext, i);
+ }
+ 
+ static inline bool skb_ext_exist(const struct sk_buff *skb, enum skb_ext_id id)
+@@ -4820,7 +4845,7 @@ static inline void *skb_ext_find(const struct sk_buff *skb, enum skb_ext_id id)
+ 	if (skb_ext_exist(skb, id)) {
+ 		struct skb_ext *ext = skb->extensions;
+ 
+-		return (void *)ext + (ext->offset[id] << 3);
++		return (void *)ext + (skb_ext_offset_get(ext, id) << 3);
+ 	}
+ 
+ 	return NULL;
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -6643,7 +6643,7 @@ EXPORT_SYMBOL(skb_condense);
+ #ifdef CONFIG_SKB_EXTENSIONS
+ static void *skb_ext_get_ptr(struct skb_ext *ext, enum skb_ext_id id)
+ {
+-	return (void *)ext + (ext->offset[id] * SKB_EXT_ALIGN_VALUE);
++	return (void *)ext + (skb_ext_offset_get(ext, id) * SKB_EXT_ALIGN_VALUE);
+ }
+ 
+ /**
+@@ -6661,6 +6661,9 @@ struct skb_ext *__skb_ext_alloc(gfp_t flags)
+ 
+ 	if (new) {
+ 		memset(new->offset, 0, sizeof(new->offset));
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++		new->bridge_nf_offset = 0;
++#endif
+ 		refcount_set(&new->refcnt, 1);
+ 	}
+ 
+@@ -6721,7 +6724,7 @@ void *__skb_ext_set(struct sk_buff *skb, enum skb_ext_id id,
+ 	skb_ext_put(skb);
+ 	newlen = newoff + skb_ext_type_len[id];
+ 	ext->chunks = newlen;
+-	ext->offset[id] = newoff;
++	*skb_ext_offset_ptr(ext, id) = newoff;
+ 	skb->extensions = ext;
+ 	skb->active_extensions = 1 << id;
+ 	return skb_ext_get_ptr(ext, id);
+@@ -6767,7 +6770,7 @@ void *skb_ext_add(struct sk_buff *skb, enum skb_ext_id id)
+ 
+ 	newlen = newoff + skb_ext_type_len[id];
+ 	new->chunks = newlen;
+-	new->offset[id] = newoff;
++	*skb_ext_offset_ptr(new, id) = newoff;
+ set_active:
+ 	skb->slow_gro = 1;
+ 	skb->extensions = new;

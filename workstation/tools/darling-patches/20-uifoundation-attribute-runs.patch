@@ -1,0 +1,96 @@
+diff --git a/src/private-frameworks/UIFoundation/src/NSLayoutManager.m b/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
+index e224033a..5ec98886 100644
+--- a/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
++++ b/src/private-frameworks/UIFoundation/src/NSLayoutManager.m
+@@ -2523,6 +2523,15 @@ static void _strokeLines(CGPathRef path, CGFloat lineWidth, CGLineCap lineCap,
+         _fillRect(rectArray[i]);
+ }
+
++// Return a bounded end without adding NSNotFound to a range location.
++// A subclass can return an empty effective range. Always make progress.
++static NSUInteger NSDrawingRunEnd(NSRange range, NSUInteger index, NSUInteger limit) {
++    if (range.location > index || range.length <= index - range.location)
++        return index + 1;
++    NSUInteger left = range.length - (index - range.location);
++    return index + MIN(limit - index, left);
++}
++
+ - (void) drawBackgroundForGlyphRange: (NSRange) glyphRange
+                              atPoint: (NSPoint) origin
+ {
+@@ -2555,53 +2564,19 @@ static void _strokeLines(CGPathRef path, CGFloat lineWidth, CGLineCap lineCap,
+             NSDictionary *attributes =
+                     [_textStorage attributesAtIndex: location
+                                      effectiveRange: &effectiveRange];
+-            // Make sure the effectiveRange doesn't take us backwards!
+-            NSInteger reduction = location - effectiveRange.location;
+-            effectiveRange.location = location;
+-            effectiveRange.length -= reduction;
+-
+-            BOOL continueSearch = YES;
+-            // We've got to look carefully because we need to chop the
+-            // effectiveRange so that the temporary attributes get added at the
+-            // right places
+-            for (NSInteger tempOffset = effectiveRange.location;
+-                 continueSearch && tempOffset < NSMaxRange(effectiveRange);
+-                 tempOffset++) {
+-                NSRange tempEffectiveRange = NSMakeRange(0, 0);
+-                NSDictionary *tempAttrs =
+-                        [self temporaryAttributesAtCharacterIndex: tempOffset
+-                                                   effectiveRange:
+-                                                           &tempEffectiveRange];
+-                if (NSEqualRanges(effectiveRange, tempEffectiveRange)) {
+-                    // Things are lined up nicely - we can just use the
+-                    // effectiveRange as is
+-                    continueSearch = NO;
+-                } else {
+-                    if ([tempAttrs count] > 0) {
+-                        // We've got some real attributes to worry about
+-                        if (tempOffset > effectiveRange.location) {
+-                            // The temporary attributes start further along so
+-                            // cut effectiveRange down so it ends at the start
+-                            // of the temp range
+-                            effectiveRange.length =
+-                                    tempOffset - effectiveRange.location;
+-                            continueSearch = NO;
+-                        } else if (tempEffectiveRange.length <
+-                                   effectiveRange.length) {
+-                            // The temp range starts at the same point as the
+-                            // effective range - but it's shorter so cut the
+-                            // effectiveRange length down to match.
+-                            effectiveRange.length = tempEffectiveRange.length;
+-                            continueSearch = NO;
+-                        }
+-                    }
+-                }
+-            }
+-
++            // Intersect permanent and temporary runs at the current
++            // character. A single attributes run can span an entire document.
++            // Checking its suffix character by character also visits text
++            // outside the invalidated glyph range on every frame.
++            NSUInteger end = NSDrawingRunEnd(effectiveRange, location, limit);
+             NSRange tempEffectiveRange = NSMakeRange(0, 0);
+-            NSDictionary *tempAttrs = [self
+-                    temporaryAttributesAtCharacterIndex: location
+-                                         effectiveRange: &tempEffectiveRange];
++            NSDictionary *tempAttrs = [self temporaryAttributesAtCharacterIndex: location
++                                                                 effectiveRange: &tempEffectiveRange];
++            // NSRangeEntryAtIndex returns {NSNotFound, 0} for an empty
++            // table and {start, NSNotFound} for a trailing gap.
++            if (tempEffectiveRange.location != NSNotFound || [tempAttrs count])
++                end = NSDrawingRunEnd(tempEffectiveRange, location, end);
++            effectiveRange = NSMakeRange(location, end - location);
+             if ([tempAttrs count] > 0) {
+                 // Merge in the temporary attributes
+                 BOOL checkTemporaryAttributesUsage = [_delegate
+@@ -2627,9 +2602,6 @@ static void _strokeLines(CGPathRef path, CGFloat lineWidth, CGLineCap lineCap,
+             NSColor *color =
+                     [attributes objectForKey: NSBackgroundColorAttributeName];
+
+-            effectiveRange =
+-                    NSIntersectionRange(characterRange, effectiveRange);
+-
+             if (color != nil) {
+                 NSUInteger i, rectCount;
+                 NSRect *rects = [self

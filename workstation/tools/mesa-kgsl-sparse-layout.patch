@@ -1,0 +1,299 @@
+Align opaque sparse tails and bind Adreno 830 volume slices in memory order. (Mesa MIT)
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -447,6 +447,9 @@
+    features->sparseResidencyBuffer = pdevice->has_sparse_prr;
+    features->sparseResidencyImage2D = pdevice->has_sparse_prr &&
+       pdevice->info->props.ubwc_all_formats_compatible;
++   features->sparseResidencyImage3D = features->sparseResidencyImage2D &&
++      is_kgsl(pdevice->instance) &&
++      (pdevice->dev_id.chip_id & 0xffffff00u) == 0x44050000u;
+    features->sparseResidency2Samples = features->sparseResidencyImage2D;
+    features->sparseResidency4Samples = features->sparseResidencyImage2D;
+    features->sparseResidency8Samples = features->sparseResidencyImage2D;
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -563,9 +563,11 @@
+
+       /* We can't support sparse when we force linear tiling, so disable
+        * sparse with formats or usages which could cause us to fall back to
+-       * linear. We also currently don't support sparse for 3D images.
++       * linear. 3D sparse residency uses the native per-slice stride.
+        */
+-      if (info->type != VK_IMAGE_TYPE_2D ||
++      if ((info->type != VK_IMAGE_TYPE_2D &&
++           !(info->type == VK_IMAGE_TYPE_3D &&
++             physical_device->vk.supported_features.sparseResidencyImage3D)) ||
+           info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+           !tiling_possible(info->format) ||
+           (info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -287,6 +287,12 @@
+       if (level == params->mip_levels - 1)
+          nblocksy = align(nblocksy, 4);
+
++      /* Sparse binding and sampling use 32-bit FDL layer offsets.
++       * Check before rounding or narrowing either slice dimension. */
++      if (params->sparse &&
++          (layout->size > UINT32_MAX ||
++           (uint64_t)nblocksy * pitch > UINT32_MAX - 4095))
++         return false;
+       slice->offset = offset + layout->size;
+
+       /* 1d array and 2d array textures must all have the same layer size for
+@@ -322,7 +328,7 @@
+          slice->size0 = nblocksy * pitch;
+       }
+
+-      layout->size += slice->size0 * depth * layers_in_level;
++      layout->size += (uint64_t) slice->size0 * depth * layers_in_level;
+
+       if (layout->ubwc && tile_mode != TILE6_LINEAR) {
+          /* with UBWC every level is aligned to 4K */
+@@ -339,42 +345,37 @@
+       }
+    }
+
+-   if (layout->layer_first)
+-      layout->layer_size = align64(layout->size, 4096);
+-
+-   if (layout->layer_first && !explicit_layout) {
+-      if (params->sparse) {
+-         if (!in_sparse_miptail) {
+-            layout->mip_tail_first_lod = layout->mip_levels;
+-            assert(layout->layer_size % 4096 == 0);
+-         }
+-
+-         /* Honor the Vulkan requirement that the mip tail region is a
+-          * multiple of the sparse block size (i.e. 64k). Note that the mip
+-          * tail offset is *not* required to be a multiple of the sparse
+-          * block size, and we can't guarantee that anyway as the miplevel
+-          * offset is controlled by the HW. The partial block before the
+-          * miptail will only be partially mapped.
+-          */
+-         uint32_t mip_tail_size = fdl_sparse_miptail_size(layout);
+-
+-         /* Vulkan CTS requires that as the image size decreases, the
+-          * memory requirements always decrease or stay the same. If there
+-          * is no sparse miptail, apply the same padding to the last layer
+-          * so that if the image becomes small enough to have a sparse
+-          * miptail then the padding still applies.
+-          */
+-         if (mip_tail_size == 0) {
+-            mip_tail_size = layout->slices[params->mip_levels - 1].size0;
+-         }
+-
+-         assert(mip_tail_size % 4096 == 0);
+-
+-         layout->layer_size +=
+-            (sparse_blocksize - mip_tail_size) % sparse_blocksize;
++   if (params->sparse && !explicit_layout) {
++      /* Sparse opaque binds require 64 KiB alignment of both the tail
++       * and its stride. Mip offsets are fixed by the GPU, so shift the
++       * entire level chain by a 4 KiB-aligned prefix, not individual
++       * levels. Prefix pages stay unbound. For volumes there is only one
++       * tail, after the last independently resident stack of slices. */
++      if (!in_sparse_miptail)
++         layout->mip_tail_first_lod = layout->mip_levels;
++      unsigned last = MIN2(layout->mip_tail_first_lod, layout->mip_levels - 1);
++      if (layout->size > UINT32_MAX)
++         return false;
++      uint64_t start = layout->slices[last].offset;
++      uint64_t aligned = align64(start, sparse_blocksize);
++      uint64_t tail = align64(layout->size - start, sparse_blocksize);
++      if (aligned + tail > UINT32_MAX)
++         return false;
++
++      if (in_sparse_miptail) {
++         for (unsigned l = 0; l < layout->mip_levels; l++)
++            layout->slices[l].offset += aligned - start;
+       }
++      /* Reserve the same padding for the final LOD even without a tail,
++       * so shrinking a texture cannot increase its memory requirements. */
++      layout->size = aligned + tail;
++      layout->mip_tail_size = in_sparse_miptail ? tail : 0;
++   }
+
+-      layout->size = layout->layer_size * params->array_size;
++   if (layout->layer_first) {
++      layout->layer_size = align64(layout->size, 4096);
++      if (!explicit_layout)
++         layout->size = layout->layer_size * params->array_size;
+    }
+
+    /* Place the UBWC slices before the uncompressed slices, because the
+@@ -391,6 +392,9 @@
+       layout->size += layout->ubwc_layer_size * params->array_size * params->depth0;
+    }
+
++   if (params->sparse && layout->size > UINT32_MAX)
++      return false;
++
+    /* include explicit offset in size */
+    layout->size += offset;
+
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -171,6 +171,7 @@
+    uint32_t mip_levels;
+    uint32_t nr_samples;
+    uint32_t mip_tail_first_lod; /* for sparse resources */
++   uint32_t mip_tail_size;
+    enum pipe_format format;
+
+    uint64_t size;       /* Size of the whole image, in bytes. */
+@@ -276,10 +277,9 @@
+ static inline uint32_t
+ fdl_sparse_miptail_offset(const struct fdl_layout *layout)
+ {
+-   assert(layout->layer_first);
+-
+    if (layout->mip_tail_first_lod == layout->mip_levels)
+-      return layout->layer_size + layout->slices[0].offset;
++      return layout->layer_first ?
++         layout->layer_size + layout->slices[0].offset : layout->size;
+    else
+       return layout->slices[layout->mip_tail_first_lod].offset;
+ }
+@@ -287,14 +287,7 @@
+ static inline uint32_t
+ fdl_sparse_miptail_size(const struct fdl_layout *layout)
+ {
+-   assert(layout->layer_first);
+-
+-   if (layout->mip_tail_first_lod == layout->mip_levels)
+-      return 0;
+-   else
+-      return layout->layer_size -
+-         (layout->slices[layout->mip_tail_first_lod].offset -
+-         layout->slices[0].offset);
++   return layout->mip_tail_size;
+ }
+
+ static inline uint32_t
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -593,7 +593,9 @@
+
+       if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
+                              &params, plane_layouts ? &plane_layout : NULL)) {
+-         assert(plane_layouts); /* can only fail with explicit layout */
++         if (params.sparse)
++            return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         assert(plane_layouts);
+          return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+       }
+
+@@ -604,6 +606,8 @@
+        * add offset manually for extra layouts for planes
+        */
+       if (!plane_layouts && i > 0) {
++         if (params.sparse && image->total_size + layout->size > UINT32_MAX)
++            return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          uint32_t offset = ALIGN_POT(image->total_size, 4096);
+          for (int i = 0; i < image->vk.mip_levels; i++) {
+             layout->slices[i].offset += offset;
+@@ -1158,7 +1162,7 @@
+ static VkSparseImageFormatProperties
+ tu_fill_sparse_image_fmt_props(VkImageAspectFlags aspects,
+                                const enum pipe_format format,
+-                               VkSampleCountFlags samples)
++                               VkSampleCountFlags samples, bool is_3d)
+ {
+    uint32_t width, height;
+    fdl_get_sparse_block_size(format, samples, &width, &height);
+@@ -1170,7 +1174,8 @@
+          .height = height * util_format_get_blockheight(format),
+          .depth = 1,
+       },
+-      .flags = 0,
++      .flags = is_3d ?
++         VkSparseImageFormatFlags(VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT) : 0u,
+    };
+
+    return sparse_format_props;
+@@ -1235,13 +1240,14 @@
+          vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props) {
+             props->properties =
+                tu_fill_sparse_image_fmt_props(aspect, aspect_format,
+-                                              pFormatInfo->samples);
++                                              pFormatInfo->samples, false);
+          }
+       }
+    } else {
+       vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props) {
+          props->properties = tu_fill_sparse_image_fmt_props(aspects, pipe_format,
+-                                                            pFormatInfo->samples);
++                                                            pFormatInfo->samples,
++                                                            pFormatInfo->type == VK_IMAGE_TYPE_3D);
+       }
+    }
+ }
+@@ -1253,7 +1259,7 @@
+    VkSparseImageFormatProperties sparse_format_props =
+       tu_fill_sparse_image_fmt_props(aspects,
+                                      layout->format,
+-                                     layout->nr_samples);
++                                     layout->nr_samples, !layout->layer_first);
+
+    VkSparseImageMemoryRequirements sparse_memory_reqs = {
+       .formatProperties = sparse_format_props,
+@@ -1570,17 +1576,17 @@
+  * bank swizzling.
+  */
+
+-void
+-tu_bind_sparse_image(struct tu_device *device, void *submit,
+-                     struct tu_image *image,
+-                     const VkSparseImageMemoryBind *bind)
++static void
++tu_bind_sparse_image_slice(struct tu_device *device, void *submit,
++                           struct tu_image *image,
++                           const VkSparseImageMemoryBind *bind,
++                           uint32_t layer, uint64_t &bo_offset)
+ {
+    VK_FROM_HANDLE(tu_device_memory, mem, bind->memory);
+    const struct fdl_layout *layout =
+       &image->layout[tu6_plane_index(image->vk.format,
+                                      bind->subresource.aspectMask)];
+    struct tu_bo *bo = mem ? mem->bo : NULL;
+-   uint64_t bo_offset = mem ? bind->memoryOffset : 0;
+    uint32_t sparse_width, sparse_height;
+    uint32_t macrotile_width, macrotile_height;
+    fdl_get_sparse_block_size(layout->format,
+@@ -1603,7 +1609,7 @@
+    uint32_t pitch = fdl_pitch(layout, bind->subresource.mipLevel);
+    uint64_t image_offset = fdl_surface_offset(layout,
+                                               bind->subresource.mipLevel,
+-                                              bind->subresource.arrayLayer);
++                                              layer);
+    uint32_t bank_mask = fdl6_get_bank_mask(layout,
+                                            bind->subresource.mipLevel,
+                                            &device->physical_device->ubwc_config);
+@@ -1642,7 +1648,7 @@
+                   prev_bo_offset = bo ? column_bo_offset : 0;
+                   bind_range = 4096;
+                } else if (prev_image_offset + bind_range == image_offset &&
+-                          (!bo || prev_bo_offset + bind_range == bo_offset)) {
++                          (!bo || prev_bo_offset + bind_range == column_bo_offset)) {
+                   bind_range += 4096;
+                } else {
+                   tu_submit_add_bind(device, submit, &image->vma,
+@@ -1663,3 +1669,15 @@
+    }
+ }
+
++void
++tu_bind_sparse_image(struct tu_device *device, void *submit,
++                     struct tu_image *image,
++                     const VkSparseImageMemoryBind *bind)
++{
++   /* 3D pages use a single native slice. Memory advances by one full
++    * 64 KiB page even at clipped edges, then continues in Z order. */
++   uint64_t bo_offset = bind->memory ? bind->memoryOffset : 0;
++   const uint32_t first = bind->subresource.arrayLayer + bind->offset.z;
++   for (uint32_t z = 0; z < bind->extent.depth; ++z)
++      tu_bind_sparse_image_slice(device, submit, image, bind, first + z, bo_offset);
++}

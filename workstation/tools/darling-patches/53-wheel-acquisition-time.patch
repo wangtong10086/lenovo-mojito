@@ -1,0 +1,228 @@
+diff --git a/AppKit/NSEventQueue.m b/AppKit/NSEventQueue.m
+index 618d8f2..4401faf 100644
+--- a/AppKit/NSEventQueue.m
++++ b/AppKit/NSEventQueue.m
+@@ -38,6 +38,8 @@
+ // the event; otherwise the NSEvent is made from the CGEvent's fields.
+ 
+ #import "NSEventQueue.h"
++#include <stdlib.h>
++#include <string.h>
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSEvent_mouse.h>
+@@ -515,11 +517,20 @@ NSEvent *_NSEventCreateFromCGEvent(CGEventRef cgEvent) {
+ 
+         NSEvent_mouse *mouse;
+         if (type == kCGEventScrollWheel) {
+-            mouse = [[NSEvent_mouse alloc] initWithType: NSScrollWheel
+-                                               location: location
+-                                          modifierFlags: flags
+-                                                 window: window
+-                                                 deltaY: CGEventGetDoubleValueField(cgEvent, kCGScrollWheelEventFixedPtDeltaAxis1)];
++            // The short scroll initializer stamps the arrival time. Preserve
++            // the native input clock when available for a discrete wheel.
++            const char *clock = getenv("DARLING_WAYLAND_WHEEL_CLOCK");
++            if (clock && !strcmp(clock, "1") && timestamp > 0 &&
++                CGEventGetIntegerValueField(cgEvent, kCGSEventNativeWindow) != 0 &&
++                !CGEventGetIntegerValueField(cgEvent, kCGScrollWheelEventIsContinuous)) {
++                mouse = [[NSEvent_mouse alloc] initWithType: NSScrollWheel
++                    location: location modifierFlags: flags timestamp: timestamp
++                    windowNumber: windowNumber context: nil eventNumber: 0 clickCount: 0 pressure: 0];
++            } else {
++                mouse = [[NSEvent_mouse alloc] initWithType: NSScrollWheel
++                    location: location modifierFlags: flags window: window
++                    deltaY: CGEventGetDoubleValueField(cgEvent, kCGScrollWheelEventFixedPtDeltaAxis1)];
++            }
+             double lineDeltaX = CGEventGetDoubleValueField(cgEvent, kCGScrollWheelEventFixedPtDeltaAxis2);
+             double lineDeltaY = CGEventGetDoubleValueField(cgEvent, kCGScrollWheelEventFixedPtDeltaAxis1);
+             // QUIRK: with Shift held, the NSEvent of a wheel of whole lines (not a continuous scroll) moves
+diff --git a/AppKit/NSScrollView.m b/AppKit/NSScrollView.m
+index d2aa980..09be8d7 100644
+--- a/AppKit/NSScrollView.m
++++ b/AppKit/NSScrollView.m
+@@ -1804,7 +1804,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     return visible.origin;
+ }
+ 
+-- (void) _motionStartTimer: (NSScrollViewMotion *) motion {
++- (void) _motionStartTimer: (NSScrollViewMotion *) motion wheelTime: (NSTimeInterval) wheelTime {
+     if (motion->timer != nil)
+         return;
+     motion->lastTick = NSEventCurrentTime();
+@@ -1823,7 +1823,18 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+             const char *flag = getenv("DARLING_APPKIT_EARLY_WHEEL");
+             fast = flag && !strcmp(flag, "1");
+         }
+-        NSTimeInterval delay = fast && mhz >= 120000 && mhz <= 240000 ? .0005 : .002;
++        BOOL early = fast && mhz >= 120000 && mhz <= 240000;
++        NSTimeInterval age = motion->lastTick - wheelTime;
++        const char *clock = getenv("DARLING_WAYLAND_WHEEL_CLOCK");
++        if (early && clock && !strcmp(clock, "1") && wheelTime > 0 && age >= .0005 && age <= .016) {
++            // The event already waited in the compositor/client queues.
++            // Account for at most one period, never predict a future step.
++            motion->lastTick -= MIN(age, interval);
++            [[NSRunLoop currentRunLoop] addTimer:motion->timer forMode:NSRunLoopCommonModes];
++            [motion tick:motion->timer];
++            return;
++        }
++        NSTimeInterval delay = early ? .0005 : .002;
+         [motion->timer setFireDate:[NSDate dateWithTimeIntervalSinceNow:MIN(delay, interval)]];
+     }
+     [[NSRunLoop currentRunLoop] addTimer: motion->timer forMode: NSRunLoopCommonModes];
+@@ -1975,7 +1986,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+                 motion->velocity = speed;
+                 motion->position = origin;
+                 motion->mode = 2;
+-                [self _motionStartTimer: motion];
++                [self _motionStartTimer: motion wheelTime:0];
+             }
+             return;
+         }
+@@ -2025,7 +2036,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     motion->target.y += [event scrollingDeltaY] * direction * [self verticalLineScroll] * NSScrollViewLinesPerWheelNotch * wheelFactor;
+     motion->target = NSScrollViewClampedOrigin(motion->target, [documentView visibleRect], [documentView bounds]);
+     motion->mode = 1;
+-    [self _motionStartTimer: motion];
++    [self _motionStartTimer: motion wheelTime:[event timestamp]];
+ }
+ 
+ - (void) _verticalScroll: (NSScroller *) scroller {
+diff --git a/CoreGraphics/Wayland.backend/CGSWaylandPointer.h b/CoreGraphics/Wayland.backend/CGSWaylandPointer.h
+index 080fbca..f09bf0b 100644
+--- a/CoreGraphics/Wayland.backend/CGSWaylandPointer.h
++++ b/CoreGraphics/Wayland.backend/CGSWaylandPointer.h
+@@ -54,6 +54,9 @@ struct wl_proxy;
+     // The high-resolution time of the next input event, in CGEvent's clock (nanoseconds since boot).
+     uint64_t _pendingTimestamp;
+     BOOL _hasPendingTimestamp;
++    uint64_t _lastPostedTime;
++    uint32_t _axisMilliseconds;
++    BOOL _axisTimed;
+     struct wl_proxy *_pointer;
+     struct wl_proxy *_pinch;
+     // Where the pointer is: the surface (compared by value), the compositor's serial of the enter, the
+diff --git a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+index dac8395..37c2b71 100644
+--- a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
++++ b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+@@ -24,6 +24,21 @@
+ #import "CGSWindowWayland.h"
+ #import "WaylandLibrary.h"
+ #import "WaylandProtocol.h"
++#import "CGSWheelTime.h"
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++static BOOL useWheelTime(void) {
++    static int active;
++    int state = __atomic_load_n(&active, __ATOMIC_RELAXED);
++    if (!state) {
++        const char *flag = getenv("DARLING_WAYLAND_WHEEL_CLOCK");
++        state = flag && !strcmp(flag, "1") ? 1 : -1;
++        __atomic_store_n(&active, state, __ATOMIC_RELAXED);
++    }
++    return state > 0;
++}
+ #import <CoreGraphics/CGEvent.h>
+ #import <CoreGraphics/CGEventSource.h>
+ #import <CoreGraphics/CGSNativeConnection.h>
+@@ -357,6 +372,11 @@ static BOOL sProcessLastGlobalValid;
+         CGEventSetTimestamp(event, _pendingTimestamp);
+         _hasPendingTimestamp = NO;
+     }
++    if (useWheelTime()) {
++        // Event taps ordinarily stamp zero-valued times later.
++        uint64_t time = CGEventGetTimestamp(event);
++        _lastPostedTime = time ? time : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    }
+ 
+     // The observer is asked even for the events of a display overlay (it keeps the state of the buttons), but
+     // no window can refuse them: the overlay's events always go to the process' event stream.
+@@ -443,6 +463,8 @@ static BOOL sProcessLastGlobalValid;
+         break;
+ 
+     case WP_POINTER_EV_AXIS:
++        _axisMilliseconds = args[0].u;
++        _axisTimed = YES;
+         [self axis: args[1].u value: wl_fixed_to_double(args[2].f)];
+         break;
+ 
+@@ -899,6 +921,7 @@ static const double kNothing = 0;
+ }
+ 
+ - (void) discardPendingScroll {
++    _axisTimed = NO;
+     _scrollX = _scrollY = _scrollStepsX = _scrollStepsY = 0;
+     _scrollSurface = NULL;
+     _scrollActive = _scrollSourceNamed = _scrollHasSteps = NO;
+@@ -957,7 +980,8 @@ static int64_t wholeLines(double lines) {
+ 
+ - (void) postScrollOfX: (double) unitsX y: (double) unitsY stepsX: (double) stepsXValue stepsY: (double) stepsYValue
+               hasSteps: (BOOL) hasSteps continuous: (BOOL) continuous phase: (int64_t) phase
+-               surface: (struct wl_proxy *) surface point: (CGPoint) point flags: (uint64_t) flags {
++               surface: (struct wl_proxy *) surface point: (CGPoint) point flags: (uint64_t) flags
++              axisTime: (int64_t) axisTime {
+     CGPoint global = [self globalLocationOfSurface: surface point: point];
+     CGEventRef event;
+ 
+@@ -994,12 +1018,18 @@ static int64_t wholeLines(double lines) {
+     }
+     CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, continuous);
+     CGEventSetIntegerValueField(event, kCGScrollWheelEventScrollPhase, phase);
++    if (!continuous && axisTime >= 0 && !_hasPendingTimestamp && useWheelTime()) {
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        CGEventSetTimestamp(event, CGSWheelEventTime(now, _lastPostedTime, (uint32_t)axisTime));
++    }
+     CGEventSetLocation(event, global);
+     [self addCommonFieldsTo: event surface: surface point: point global: global flags: flags];
+     [self postEvent: event];
+ }
+ 
+ - (void) postPendingScroll {
++    int64_t axisTime = _axisTimed ? (int64_t) _axisMilliseconds : -1;
++    _axisTimed = NO;
+     double unitsX = _scrollX, unitsY = _scrollY, stepsX = _scrollStepsX, stepsY = _scrollStepsY;
+     struct wl_proxy *surface = _scrollSurface;
+     CGPoint point = _scrollPoint;
+@@ -1046,7 +1076,8 @@ static int64_t wholeLines(double lines) {
+         return;
+     }
+     [self postScrollOfX: unitsX y: unitsY stepsX: stepsX stepsY: stepsY hasSteps: hasSteps
+-             continuous: phase != 0 || smoothSource phase: phase surface: surface point: point flags: flags];
++             continuous: phase != 0 || smoothSource phase: phase surface: surface point: point flags: flags
++               axisTime: axisTime];
+     // The pixels held back belong to one scroll: the next one starts clean.
+     if (phase == 0 || phase == kCGScrollPhaseEnded)
+         _scrollRemainderX = _scrollRemainderY = 0;
+@@ -1066,7 +1097,7 @@ static int64_t wholeLines(double lines) {
+     if (!known)
+         return;
+     [self postScrollOfX: 0 y: 0 stepsX: 0 stepsY: 0 hasSteps: NO continuous: YES phase: kCGScrollPhaseCancelled
+-                surface: surface point: point flags: [_connection modifierFlags]];
++                surface: surface point: point flags: [_connection modifierFlags] axisTime: -1];
+ }
+ 
+ - (void) flushPending {
+diff --git a/CoreGraphics/Wayland.backend/CGSWheelTime.h b/CoreGraphics/Wayland.backend/CGSWheelTime.h
+new file mode 100644
+index 0000000..c208ef0
+--- /dev/null
++++ b/CoreGraphics/Wayland.backend/CGSWheelTime.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++
++// wl_pointer.axis time is in milliseconds with an unspecified epoch. Only
++// accept it on a compositor whose clock agrees with the event clock now.
++// Take the end of the reported millisecond to avoid adding artificial age.
++static inline uint64_t CGSWheelEventTime(uint64_t now, uint64_t last, uint32_t axis) {
++    const uint64_t ms = 1000000;
++    uint32_t elapsed = (uint32_t)(now / ms) - axis; // wraps at 2^32 ms
++    if (!elapsed || elapsed > 16 || now / ms < elapsed)
++        return now;
++    uint64_t stamp = (now / ms - elapsed + 1) * ms;
++    return stamp >= last ? stamp : now;
++}

@@ -1,0 +1,2298 @@
+diff --git a/libs/gui/Choreographer.cpp b/libs/gui/Choreographer.cpp
+index 47340fa4ee8a3fffd6a3aa3cc40247603278dcc8..de7f2c53a4858e24b5bfa5185cb98f24f6226000 100644
+--- a/libs/gui/Choreographer.cpp
++++ b/libs/gui/Choreographer.cpp
+@@ -37,29 +37,28 @@ struct {
+     } displayManagerGlobal;
+ } gJni;
+ 
+-// Gets the JNIEnv* for this thread, and performs one-off initialization if we
+-// have never retrieved a JNIEnv* pointer before.
+-JNIEnv* getJniEnv() {
+-    if (gJni.jvm == nullptr) {
+-        ALOGW("AChoreographer: No JVM provided!");
+-        return nullptr;
+-    }
+-
+-    JNIEnv* env = nullptr;
+-    if (gJni.jvm->GetEnv((void**)&env, JNI_VERSION_1_4) != JNI_OK) {
+-        ALOGD("Attaching thread to JVM for AChoreographer");
+-        JavaVMAttachArgs args = {JNI_VERSION_1_4, "AChoreographer_env", NULL};
+-        jint attachResult = gJni.jvm->AttachCurrentThreadAsDaemon(&env, (void*)&args);
+-        if (attachResult != JNI_OK) {
+-            ALOGE("Unable to attach thread. Error: %d", attachResult);
+-            return nullptr;
++// A looper thread can be native, including when its TLS destructors run.
++// Only release an attachment made by this call.
++class ScopedJniEnv {
++public:
++    ScopedJniEnv() {
++        if (gJni.jvm == nullptr) return;
++        if (gJni.jvm->GetEnv(reinterpret_cast<void**>(&mEnv), JNI_VERSION_1_4) == JNI_EDETACHED) {
++            JavaVMAttachArgs args = {JNI_VERSION_1_4, "AChoreographer_env", nullptr};
++            mAttached = gJni.jvm->AttachCurrentThreadAsDaemon(&mEnv, &args) == JNI_OK;
+         }
+     }
+-    if (env == nullptr) {
+-        ALOGW("AChoreographer: No JNI env available!");
++
++    ~ScopedJniEnv() {
++        if (mAttached) gJni.jvm->DetachCurrentThread();
+     }
+-    return env;
+-}
++
++    JNIEnv* get() const { return mEnv; }
++
++private:
++    JNIEnv* mEnv = nullptr;
++    bool mAttached = false;
++};
+ 
+ inline const char* toString(bool value) {
+     return value ? "true" : "false";
+@@ -70,7 +69,56 @@ namespace android {
+ 
+ Choreographer::Context Choreographer::gChoreographers;
+ 
+-static thread_local sp<Choreographer> gChoreographer;
++namespace {
++// DisplayManagerGlobal can synchronously call signalRefreshRateCallbacks()
++// while registering. Serialize only the JNI transitions, never hold the
++// per-frame registry lock or a callback lock while calling Java.
++std::mutex gDisplayManagerMutex;
++
++// Return true when a new callback needs to request the cached period.
++// On initial registration DisplayManagerGlobal publishes the period itself.
++bool updateDisplayManagerRegistration() {
++    std::lock_guard transition(gDisplayManagerMutex);
++    auto& registry = Choreographer::gChoreographers;
++    bool requested;
++    {
++        std::lock_guard lock(registry.lock);
++        requested = !registry.ptrs.empty();
++        if (requested == registry.registeredToDisplayManager) return requested;
++    }
++
++    ScopedJniEnv scope;
++    JNIEnv* env = scope.get();
++    if (!env) return false;
++    const auto& manager = gJni.displayManagerGlobal;
++    jobject dmg = env->CallStaticObjectMethod(manager.clazz, manager.getInstance);
++    if (!dmg) return false;
++    env->CallVoidMethod(dmg, requested ? manager.registerNativeChoreographerForRefreshRateCallbacks
++                                       : manager.unregisterNativeChoreographerForRefreshRateCallbacks);
++    env->DeleteLocalRef(dmg);
++    if (!env->ExceptionCheck()) {
++        std::lock_guard lock(registry.lock);
++        registry.registeredToDisplayManager = requested;
++    }
++    return false;
++}
++
++// True if this removed the last subscriber. A racing registration will
++// recheck the current set under gDisplayManagerMutex.
++bool removeSubscriber(Choreographer* instance) {
++    auto& registry = Choreographer::gChoreographers;
++    std::lock_guard lock(registry.lock);
++    return std::erase(registry.ptrs, instance) && registry.ptrs.empty();
++}
++
++struct ThreadChoreographer {
++    sp<Choreographer> instance;
++
++    ~ThreadChoreographer() {
++        if (instance) instance->detachFromLooper();
++    }
++};
++} // namespace
+ 
+ void Choreographer::initJVM(JNIEnv* env) {
+     env->GetJavaVM(&gJni.jvm);
+@@ -88,56 +136,38 @@ void Choreographer::initJVM(JNIEnv* env) {
+ }
+ 
+ sp<Choreographer> Choreographer::getForThread() {
+-    if (gChoreographer == nullptr) {
++    static thread_local ThreadChoreographer local;
++    if (!local.instance) {
+         sp<Looper> looper = Looper::getForThread();
+-        if (!looper.get()) {
++        if (!looper) {
+             ALOGW("No looper prepared for thread");
+             return nullptr;
+         }
+-        gChoreographer = sp<Choreographer>::make(looper);
+-        status_t result = gChoreographer->initialize();
+-        if (result != OK) {
++        auto instance = sp<Choreographer>::make(looper);
++        if (instance->initialize() != OK) {
+             ALOGW("Failed to initialize");
+             return nullptr;
+         }
++        local.instance = std::move(instance);
+     }
+-    return gChoreographer;
++    return local.instance;
+ }
+ 
+ Choreographer::Choreographer(const sp<Looper>& looper, const sp<IBinder>& layerHandle)
+       : DisplayEventDispatcher(looper, {}, layerHandle),
+         mLooper(looper),
+-        mThreadId(std::this_thread::get_id()) {
+-    std::lock_guard<std::mutex> _l(gChoreographers.lock);
+-    gChoreographers.ptrs.push_back(this);
+-}
++        mThreadId(std::this_thread::get_id()) {}
+ 
+ Choreographer::~Choreographer() {
+-    std::lock_guard<std::mutex> _l(gChoreographers.lock);
+-    gChoreographers.ptrs.erase(std::remove_if(gChoreographers.ptrs.begin(),
+-                                              gChoreographers.ptrs.end(),
+-                                              [=, this](Choreographer* c) { return c == this; }),
+-                               gChoreographers.ptrs.end());
+-    // Only poke DisplayManagerGlobal to unregister if we previously registered
+-    // callbacks.
+-    if (gChoreographers.ptrs.empty() && gChoreographers.registeredToDisplayManager) {
+-        gChoreographers.registeredToDisplayManager = false;
+-        JNIEnv* env = getJniEnv();
+-        if (env == nullptr) {
+-            ALOGW("JNI environment is unavailable, skipping choreographer cleanup");
+-            return;
+-        }
+-        jobject dmg = env->CallStaticObjectMethod(gJni.displayManagerGlobal.clazz,
+-                                                  gJni.displayManagerGlobal.getInstance);
+-        if (dmg == nullptr) {
+-            ALOGW("DMS is not initialized yet, skipping choreographer cleanup");
+-        } else {
+-            env->CallVoidMethod(dmg,
+-                                gJni.displayManagerGlobal
+-                                        .unregisterNativeChoreographerForRefreshRateCallbacks);
+-            env->DeleteLocalRef(dmg);
+-        }
+-    }
++    if (removeSubscriber(this)) updateDisplayManagerRegistration();
++}
++
++void Choreographer::detachFromLooper() {
++    // The display fd and queued messages both keep the Choreographer alive.
++    // Unpublish before draining so a concurrent display change cannot requeue it.
++    if (removeSubscriber(this)) updateDisplayManagerRegistration();
++    dispose();
++    if (mLooper) mLooper->removeMessages(sp<Choreographer>::fromExisting(this));
+ }
+ 
+ void Choreographer::postFrameCallbackDelayed(AChoreographer_frameCallback cb,
+@@ -172,57 +202,34 @@ void Choreographer::postFrameCallbackDelayed(AChoreographer_frameCallback cb,
+ }
+ 
+ void Choreographer::registerRefreshRateCallback(AChoreographer_refreshRateCallback cb, void* data) {
+-    std::lock_guard<std::mutex> _l{mLock};
+-    for (const auto& callback : mRefreshRateCallbacks) {
+-        // Don't re-add callbacks.
+-        if (cb == callback.callback && data == callback.data) {
+-            return;
+-        }
+-    }
+-    mRefreshRateCallbacks.emplace_back(
+-            RefreshRateCallback{.callback = cb, .data = data, .firstCallbackFired = false});
+-    bool needsRegistration = false;
+     {
+-        std::lock_guard<std::mutex> _l2(gChoreographers.lock);
+-        needsRegistration = !gChoreographers.registeredToDisplayManager;
+-    }
+-    if (needsRegistration) {
+-        JNIEnv* env = getJniEnv();
+-        if (env == nullptr) {
+-            ALOGW("JNI environment is unavailable, skipping registration");
+-            return;
++        std::lock_guard lock(mLock);
++        for (const auto& callback : mRefreshRateCallbacks) {
++            if (cb == callback.callback && data == callback.data) return;
+         }
+-        jobject dmg = env->CallStaticObjectMethod(gJni.displayManagerGlobal.clazz,
+-                                                  gJni.displayManagerGlobal.getInstance);
+-        if (dmg == nullptr) {
+-            ALOGW("DMS is not initialized yet: skipping registration");
+-            return;
+-        } else {
+-            env->CallVoidMethod(dmg,
+-                                gJni.displayManagerGlobal
+-                                        .registerNativeChoreographerForRefreshRateCallbacks,
+-                                reinterpret_cast<int64_t>(this));
+-            env->DeleteLocalRef(dmg);
+-            {
+-                std::lock_guard<std::mutex> _l2(gChoreographers.lock);
+-                gChoreographers.registeredToDisplayManager = true;
+-            }
++        mRefreshRateCallbacks.emplace_back(
++                RefreshRateCallback{.callback = cb, .data = data, .firstCallbackFired = false});
++        if (mRefreshRateCallbacks.size() == 1) {
++            // Publishing from the constructor races sp::make's first strong
++            // reference. Only a fully initialized subscriber needs a wakeup.
++            std::lock_guard registryLock(gChoreographers.lock);
++            gChoreographers.ptrs.push_back(this);
+         }
+-    } else {
+-        scheduleLatestConfigRequest();
+     }
++    if (updateDisplayManagerRegistration()) scheduleLatestConfigRequest();
+ }
+ 
+ void Choreographer::unregisterRefreshRateCallback(AChoreographer_refreshRateCallback cb,
+                                                   void* data) {
+-    std::lock_guard<std::mutex> _l{mLock};
+-    mRefreshRateCallbacks.erase(std::remove_if(mRefreshRateCallbacks.begin(),
+-                                               mRefreshRateCallbacks.end(),
+-                                               [&](const RefreshRateCallback& callback) {
+-                                                   return cb == callback.callback &&
+-                                                           data == callback.data;
+-                                               }),
+-                                mRefreshRateCallbacks.end());
++    bool lastSubscriber = false;
++    {
++        std::lock_guard lock(mLock);
++        const auto removed = std::erase_if(mRefreshRateCallbacks, [&](const auto& callback) {
++            return cb == callback.callback && data == callback.data;
++        });
++        if (removed && mRefreshRateCallbacks.empty()) lastSubscriber = removeSubscriber(this);
++    }
++    if (lastSubscriber) updateDisplayManagerRegistration();
+ }
+ 
+ void Choreographer::scheduleLatestConfigRequest() {
+diff --git a/libs/gui/SurfaceControl.cpp b/libs/gui/SurfaceControl.cpp
+index 550f7bbd9ae1ac78d71892385166200dd206c8aa..3d8fd0d4824b6271a53182ede9f79e86b0ff86e1 100644
+--- a/libs/gui/SurfaceControl.cpp
++++ b/libs/gui/SurfaceControl.cpp
+@@ -77,6 +77,11 @@ SurfaceControl::SurfaceControl(const sp<SurfaceControl>& other) {
+ 
+ SurfaceControl::~SurfaceControl()
+ {
++    if (mChoreographer) {
++        mChoreographer->detachFromLooper();
++        mChoreographer.clear();
++    }
++
+     // Trigger an IPC now, to make sure things
+     // happen without delay, since these resources are quite heavy.
+     mClient.clear();
+@@ -147,7 +152,7 @@ sp<Surface> SurfaceControl::generateSurfaceLocked()
+     // This surface is always consumed by SurfaceFlinger, so the
+     // producerControlledByApp value doesn't matter; using false.
+     mSurfaceData = mBbq->getSurface(true);
+-    if (Surface::IsCursorPlaneCompatibilitySupported()) {
++    if (mFormat == PIXEL_FORMAT_BGRA_8888 && Surface::IsCursorPlaneCompatibilitySupported()) {
+         mSurfaceData->setIsForCursor(flags & ISurfaceComposerClient::eCursorWindow);
+     }
+ 
+@@ -198,6 +203,7 @@ const std::string& SurfaceControl::getName() const {
+ }
+ 
+ Choreographer* SurfaceControl::getChoreographer() {
++    Mutex::Autolock lock(mLock);
+     if (mChoreographer) {
+         return mChoreographer.get();
+     }
+diff --git a/libs/gui/include/gui/Choreographer.h b/libs/gui/include/gui/Choreographer.h
+index 8d0d67659597cbc516b822294749e2dbe062c32a..cab368c61dafa11499f469a6ff6652c4073f8339 100644
+--- a/libs/gui/include/gui/Choreographer.h
++++ b/libs/gui/include/gui/Choreographer.h
+@@ -105,6 +105,8 @@ public:
+     static void signalRefreshRateCallbacks(nsecs_t vsyncPeriod) EXCLUDES(gChoreographers.lock);
+     static int64_t getStartTimeNanosForVsyncId(AVsyncId vsyncId) EXCLUDES(gChoreographers.lock);
+     virtual ~Choreographer() override EXCLUDES(gChoreographers.lock);
++    // Called while the owning thread or SurfaceControl still holds a reference.
++    void detachFromLooper() EXCLUDES(gChoreographers.lock);
+     int64_t getFrameInterval() const;
+     bool inCallback() const;
+     const sp<Looper> getLooper();
+diff --git a/libs/gui/tests/Choreographer_test.cpp b/libs/gui/tests/Choreographer_test.cpp
+index 314dea62d4a7e313efbca2c96ff74074d81668fa..58d77d1261a4d6af80a26653101a4748045df0d3 100644
+--- a/libs/gui/tests/Choreographer_test.cpp
++++ b/libs/gui/tests/Choreographer_test.cpp
+@@ -20,10 +20,13 @@
+ #include <android/choreographer.h>
+ #include <gtest/gtest.h>
+ #include <gui/Choreographer.h>
++#include <gui/SurfaceComposerClient.h>
++#include <gui/SurfaceControl.h>
+ #include <utils/Looper.h>
+ #include <chrono>
+ #include <future>
+ #include <string>
++#include <thread>
+ 
+ namespace android {
+ class ChoreographerTest : public ::testing::Test {};
+@@ -48,6 +51,77 @@ static void vsyncCallback(const AChoreographerFrameCallbackData* callbackData, v
+     cb->onVsyncCallback(callbackData);
+ }
+ 
++TEST_F(ChoreographerTest, ThreadExitReleasesLooperAndQueuedCallbacks) {
++    wp<Looper> looper;
++    wp<Choreographer> choreographer;
++    std::thread worker([&] {
++        looper = Looper::prepare(0);
++        auto instance = Choreographer::getForThread();
++        ASSERT_NE(nullptr, instance);
++        EXPECT_EQ(instance, Choreographer::getForThread());
++        choreographer = instance;
++        instance->scheduleLatestConfigRequest();
++        instance->postFrameCallbackDelayed(nullptr, nullptr, vsyncCallback, nullptr, s2ns(60),
++                                           CALLBACK_ANIMATION);
++    });
++    worker.join();
++
++    EXPECT_EQ(nullptr, choreographer.promote());
++    EXPECT_EQ(nullptr, looper.promote());
++}
++
++TEST_F(ChoreographerTest, ReleasingSurfaceDetachesItsOwnChoreographer) {
++    wp<Looper> looper;
++    std::thread worker([&] {
++        looper = Looper::prepare(0);
++        auto client = sp<SurfaceComposerClient>::make();
++        ASSERT_EQ(OK, client->initCheck());
++        auto shared = Choreographer::getForThread();
++        ASSERT_NE(nullptr, shared);
++        auto surface = client->createSurface(String8("AttachedVsync"), 1, 1, PIXEL_FORMAT_RGBA_8888);
++        ASSERT_NE(nullptr, surface);
++        auto* attached = surface->getChoreographer();
++        ASSERT_NE(nullptr, attached);
++        ASSERT_NE(shared.get(), attached);
++        EXPECT_EQ(attached, surface->getChoreographer());
++        wp<Choreographer> observer = sp<Choreographer>::fromExisting(attached);
++        attached->scheduleLatestConfigRequest();
++        attached->postFrameCallbackDelayed(nullptr, nullptr, vsyncCallback, nullptr, s2ns(60),
++                                           CALLBACK_ANIMATION);
++        surface.clear();
++        EXPECT_EQ(nullptr, observer.promote());
++        EXPECT_EQ(shared, Choreographer::getForThread());
++    });
++    worker.join();
++    EXPECT_EQ(nullptr, looper.promote());
++}
++
++TEST_F(ChoreographerTest, RefreshChangesOnlyWakeSubscribedLoopers) {
++    std::thread worker([] {
++        auto looper = Looper::prepare(0);
++        auto instance = Choreographer::getForThread();
++        ASSERT_NE(nullptr, instance);
++        auto callback = [](int64_t period, void* data) {
++            *static_cast<int64_t*>(data) = period;
++        };
++        int64_t observed = 0;
++        // A refresh message holds an additional strong reference until
++        // this thread polls. Do not wake idle frame-only loopers.
++        const auto owners = instance->getStrongCount();
++        Choreographer::signalRefreshRateCallbacks(ms2ns(17));
++        EXPECT_EQ(owners, instance->getStrongCount());
++
++        instance->registerRefreshRateCallback(callback, &observed);
++        Choreographer::signalRefreshRateCallbacks(ms2ns(8));
++        looper->pollOnce(0);
++        EXPECT_EQ(ms2ns(8), observed);
++        instance->unregisterRefreshRateCallback(callback, &observed);
++        Choreographer::signalRefreshRateCallbacks(ms2ns(17));
++        EXPECT_EQ(owners, instance->getStrongCount());
++    });
++    worker.join();
++}
++
+ TEST_F(ChoreographerTest, InputCallbackBeforeAnimation) {
+     sp<Looper> looper = Looper::prepare(0);
+     sp<Choreographer> choreographer = Choreographer::getForThread();
+diff --git a/services/inputflinger/reader/mapper/gestures/HardwareProperties.cpp b/services/inputflinger/reader/mapper/gestures/HardwareProperties.cpp
+index d8a1f501d142c830ad69c151c96bea992940f3e6..42ff93e1076bb469be1d1d7048629c1c676becbb 100644
+--- a/services/inputflinger/reader/mapper/gestures/HardwareProperties.cpp
++++ b/services/inputflinger/reader/mapper/gestures/HardwareProperties.cpp
+@@ -35,17 +35,28 @@ unsigned short getMaxTouchCount(const InputDeviceContext& context) {
+ 
+ HardwareProperties createHardwareProperties(const InputDeviceContext& context) {
+     HardwareProperties props;
++    const PropertyMap& config = context.getConfiguration();
+     // We can safely assume that ABS_MT_POSITION_X and _Y axes will be available, as EventHub won't
+     // classify a device as a touchpad if they're not present.
+     RawAbsoluteAxisInfo absMtPositionX = context.getAbsoluteAxisInfo(ABS_MT_POSITION_X).value();
+     props.left = absMtPositionX.minValue;
+     props.right = absMtPositionX.maxValue;
+     props.res_x = absMtPositionX.resolution;
++    if (props.res_x == 0) {
++        if (auto resX = config.getFloat("touch.resolution.x"); resX && *resX > 0.0f) {
++            props.res_x = *resX;
++        }
++    }
+ 
+     RawAbsoluteAxisInfo absMtPositionY = context.getAbsoluteAxisInfo(ABS_MT_POSITION_Y).value();
+     props.top = absMtPositionY.minValue;
+     props.bottom = absMtPositionY.maxValue;
+     props.res_y = absMtPositionY.resolution;
++    if (props.res_y == 0) {
++        if (auto resY = config.getFloat("touch.resolution.y"); resY && *resY > 0.0f) {
++            props.res_y = *resY;
++        }
++    }
+ 
+     if (std::optional<RawAbsoluteAxisInfo> absMtOrientation =
+                 context.getAbsoluteAxisInfo(ABS_MT_ORIENTATION);
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h
+index 5e53d1c3613c4bf4d76e6b3542edf428fe94f276..e20b22b4f92cb38cd1a7c948276838516cc712ae 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h
+@@ -160,6 +160,11 @@ struct OutputLayerCompositionState {
+         // True when this layer was skipped as part of SF-side layer caching.
+         bool layerSkipped = false;
+ 
++        // True after HWC downgrades a requested CURSOR layer to DEVICE so SF
++        // syncs DEVICE once and stops re-requesting CURSOR every frame.
++        bool cursorCompositionUnsupported = false;
++        bool cursorNeedsDeviceSync = false;
++
+         // lut information
+         std::shared_ptr<gui::DisplayLuts> luts;
+     };
+diff --git a/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp b/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
+index 4c749656d92cfc68c38c459a42a20291cfe631a1..45577ac620b08aac246631788ec7e75025049b64 100644
+--- a/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp
+@@ -1097,14 +1097,21 @@ void OutputLayer::writeCompositionTypeToHWC(HWC2::Layer* hwcLayer,
+     if (isClientCompositionForced(isPeekingThrough)) {
+         // If we are forcing client composition, we need to tell the HWC
+         requestedCompositionType = Composition::CLIENT;
++    } else if (requestedCompositionType == Composition::CURSOR &&
++               outputDependentState.hwc->cursorCompositionUnsupported) {
++        // HWC already downgraded this cursor layer to DEVICE hardware composition;
++        // keep requesting DEVICE to avoid invalidating SkipValidate every frame.
++        requestedCompositionType = Composition::DEVICE;
+     }
+ 
+     // Set the requested composition type with the HWC whenever it changes
+     // We also resend the composition type when this layer was previously skipped, to ensure that
+     // the composition type is up-to-date.
+     if (outputDependentState.hwc->hwcCompositionType != requestedCompositionType ||
++        outputDependentState.hwc->cursorNeedsDeviceSync ||
+         (outputDependentState.hwc->layerSkipped && !skipLayer)) {
+         outputDependentState.hwc->hwcCompositionType = requestedCompositionType;
++        outputDependentState.hwc->cursorNeedsDeviceSync = false;
+ 
+         if (auto error = hwcLayer->setCompositionType(requestedCompositionType);
+             error != hal::Error::NONE) {
+@@ -1204,6 +1211,11 @@ void OutputLayer::applyDeviceCompositionTypeChange(Composition compositionType)
+     // fewer GPU layers)
+     if (!hwcState.layerSkipped) {
+         detectDisallowedCompositionTypeChange(hwcState.hwcCompositionType, compositionType);
++        if (hwcState.hwcCompositionType == Composition::CURSOR &&
++            compositionType == Composition::DEVICE) {
++            hwcState.cursorCompositionUnsupported = true;
++            hwcState.cursorNeedsDeviceSync = true;
++        }
+     }
+ 
+     hwcState.hwcCompositionType = compositionType;
+diff --git a/services/surfaceflinger/CompositionEngine/tests/OutputLayerTest.cpp b/services/surfaceflinger/CompositionEngine/tests/OutputLayerTest.cpp
+index 9dc30c06ce013dc61a1ddadb54b6ab3347852540..e8a1fc65232a638967efc51531e698b5746c61e6 100644
+--- a/services/surfaceflinger/CompositionEngine/tests/OutputLayerTest.cpp
++++ b/services/surfaceflinger/CompositionEngine/tests/OutputLayerTest.cpp
+@@ -1125,6 +1125,37 @@ TEST_F(OutputLayerWriteStateToHWCTest, canSetPerFrameStateForCursor) {
+                                  /*hasLutsProperties*/ false);
+ }
+ 
++TEST_F(OutputLayerWriteStateToHWCTest, cursorDowngradedToDeviceSyncsOnceAndStopsResendingCursor) {
++    mLayerFEState.compositionType = Composition::CURSOR;
++
++    // Frame 1: requests CURSOR.
++    expectPerFrameCommonCalls();
++    expectSetHdrMetadataAndBufferCalls();
++    expectSetCompositionTypeCall(Composition::CURSOR);
++    mOutputLayer.writeStateToHWC(/*includeGeometry*/ false, /*skipLayer*/ false, 0,
++                                 /*zIsOverridden*/ false, /*isPeekingThrough*/ false,
++                                 /*hasLutsProperties*/ false);
++
++    // HWC validates and downgrades CURSOR -> DEVICE.
++    mOutputLayer.applyDeviceCompositionTypeChange(Composition::DEVICE);
++
++    // Frame 2: syncs DEVICE once so HWC client-requested type matches DEVICE.
++    expectPerFrameCommonCalls();
++    expectSetHdrMetadataAndBufferCalls();
++    expectSetCompositionTypeCall(Composition::DEVICE);
++    mOutputLayer.writeStateToHWC(/*includeGeometry*/ false, /*skipLayer*/ false, 0,
++                                 /*zIsOverridden*/ false, /*isPeekingThrough*/ false,
++                                 /*hasLutsProperties*/ false);
++
++    // Frame 3: neither CURSOR nor DEVICE is resent (SkipValidate preserved).
++    expectPerFrameCommonCalls();
++    expectSetHdrMetadataAndBufferCalls();
++    EXPECT_CALL(*mHwcLayer, setCompositionType(_)).Times(0);
++    mOutputLayer.writeStateToHWC(/*includeGeometry*/ false, /*skipLayer*/ false, 0,
++                                 /*zIsOverridden*/ false, /*isPeekingThrough*/ false,
++                                 /*hasLutsProperties*/ false);
++}
++
+ TEST_F(OutputLayerWriteStateToHWCTest, canSetPerFrameStateForDevice) {
+     mLayerFEState.compositionType = Composition::DEVICE;
+ 
+diff --git a/services/surfaceflinger/PowerAdvisor/PowerAdvisor.cpp b/services/surfaceflinger/PowerAdvisor/PowerAdvisor.cpp
+index c5876d8404d244e547551172c9a64d4ccf24c89e..59fe47c2962fbef16274dfd715bc902628a6b1a2 100644
+--- a/services/surfaceflinger/PowerAdvisor/PowerAdvisor.cpp
++++ b/services/surfaceflinger/PowerAdvisor/PowerAdvisor.cpp
+@@ -19,6 +19,7 @@
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
+ #include <unistd.h>
++#include <algorithm>
+ #include <cinttypes>
+ #include <cstdint>
+ #include <functional>
+@@ -786,6 +787,10 @@ void PowerAdvisor::setScreenshotWorkload() {
+ void PowerAdvisor::setCommittedWorkload(ftl::Flags<Workload> workload) {
+     workload &= TRIGGER_LOAD_CHANGE_HINTS;
+     uint32_t queued = mQueuedWorkload.exchange(0);
++    // The previous composition is the baseline. A queued transaction may be
++    // deferred, and queuing alone does not issue a hint. Count each new bit
++    // once, even when multiple transactions commit before the next present.
++    const auto added = workload & ~mCommittedWorkload;
+     mCommittedWorkload |= workload;
+ 
+     bool cancelLoadupHint = queued && !mCommittedWorkload.get();
+@@ -799,18 +804,31 @@ void PowerAdvisor::setCommittedWorkload(ftl::Flags<Workload> workload) {
+         // TODO(b/385028458) cancel load up hint
+     }
+ 
+-    bool increasedWorkload = queued == 0 && mCommittedWorkload.get() != 0;
+-    if (increasedWorkload) {
++    // The queue is sampled when the transaction is received. A geometry
++    // change deferred to a later commit can require the same repaint as a
++    // buffer-only update. Keep that fallback only after real RenderEngine
++    // work. New effects already receive a hint below.
++    if (!queued && !added.any(adpf::Workload::EFFECTS) &&
++        mCommittedWorkload.any(adpf::Workload::EFFECTS) &&
++        std::any_of(mDisplayIds.begin(), mDisplayIds.end(), [&](DisplayId id) {
++            const auto it = mDisplayTimingData.find(id);
++            return it != mDisplayTimingData.end() && it->second.requiresRenderEngine;
++        })) {
++        SFTRACE_INSTANT_FOR_TRACK(WorkloadTracer::TRACK_NAME, "Repaint client effects");
++        notifyCpuLoadUp();
++    }
++
++    if (added.get()) {
+         SFTRACE_INSTANT_FOR_TRACK(WorkloadTracer::TRACK_NAME,
+                                   ftl::Concat("CommittedWorkload: ",
+-                                              ftl::truncated<20>(mCommittedWorkload.string()))
++                                              ftl::truncated<20>(added.string()))
+                                           .c_str());
+ 
+         // TODO(b/385028458) load up hint for other increased workloads.
+ 
+         // Provides a load up hint only for effects that require client
+         // composition, such as blur or shadows.
+-        if (mCommittedWorkload.any(adpf::Workload::EFFECTS)) {
++        if (added.any(adpf::Workload::EFFECTS)) {
+             notifyCpuLoadUp();
+         }
+     }
+diff --git a/services/surfaceflinger/Scheduler/FrameTimeline.cpp b/services/surfaceflinger/Scheduler/FrameTimeline.cpp
+index 2302425e98c352cff5f9ff0911f2d0bf458b3fac..0a821dea5d9a8385dcdc1d019c67d79fd9f30d05 100644
+--- a/services/surfaceflinger/Scheduler/FrameTimeline.cpp
++++ b/services/surfaceflinger/Scheduler/FrameTimeline.cpp
+@@ -26,6 +26,7 @@
+ #include <chrono>
+ #include <cinttypes>
+ #include <numeric>
++#include <ranges>
+ #include <unordered_set>
+ 
+ #include "Jank/JankTracker.h"
+@@ -608,6 +609,12 @@ TimelineItem SurfaceFrame::getActuals() const {
+     return mActuals;
+ }
+ 
++std::optional<TimelineItem> SurfaceFrame::getLatchedBufferTimings() const {
++    std::scoped_lock lock(mMutex);
++    if (!mIsBuffer || mPresentState != PresentState::Presented) return std::nullopt;
++    return mActuals;
++}
++
+ PredictionState SurfaceFrame::getPredictionState() const {
+     std::scoped_lock lock(mMutex);
+     return mPredictionState;
+@@ -2058,27 +2065,32 @@ float FrameTimeline::computeFps(const std::unordered_set<int32_t>& layerIds) {
+ }
+ 
+ void FrameTimeline::generateFrameStats(int32_t layer, size_t count, FrameStats* outStats) const {
+-    std::scoped_lock lock(mMutex);
+-
+-    // TODO: Include FPS calculation here
+-    for (auto displayFrame : mDisplayFrames) {
+-        if (!count--) {
+-            break;
+-        }
+-
+-        if (displayFrame->getActuals().presentTime <= 0) {
+-            continue;
+-        }
+-
+-        for (const auto& surfaceFrame : displayFrame->getSurfaceFrames()) {
+-            if (surfaceFrame->getLayerId() == layer) {
+-                outStats->actualPresentTimesNano.push_back(surfaceFrame->getActuals().presentTime);
+-                outStats->desiredPresentTimesNano.push_back(
+-                        surfaceFrame->getActuals().desiredPresentTime);
+-                outStats->frameReadyTimesNano.push_back(surfaceFrame->getActuals().endTime);
++    if (count == 0) return;
++    std::vector<TimelineItem> frames;
++    {
++        std::scoped_lock lock(mMutex);
++        frames.reserve(std::min(count, mDisplayFrames.size()));
++        // The display history also includes other layers and frames from before
++        // latency-clear. Count backwards from the most recent latch of this layer.
++        for (const auto& displayFrame : mDisplayFrames | std::views::reverse) {
++            for (const auto& surfaceFrame : displayFrame->getSurfaceFrames()) {
++                if (surfaceFrame->getLayerId() != layer) continue;
++                const auto timings = surfaceFrame->getLatchedBufferTimings();
++                if (!timings) continue;
++                // A pending or invalid fence still consumes one latch. Never
++                // substitute an older, already cleared frame for it.
++                if (timings->presentTime > 0) frames.push_back(*timings);
++                --count;
++                break;
+             }
++            if (count == 0) break;
+         }
+     }
++    for (const auto& frame : frames | std::views::reverse) {
++        outStats->actualPresentTimesNano.push_back(frame.presentTime);
++        outStats->desiredPresentTimesNano.push_back(frame.desiredPresentTime);
++        outStats->frameReadyTimesNano.push_back(frame.endTime);
++    }
+ }
+ 
+ std::optional<size_t> FrameTimeline::getFirstSignalFenceIndex() const {
+diff --git a/services/surfaceflinger/Scheduler/FrameTimeline.h b/services/surfaceflinger/Scheduler/FrameTimeline.h
+index f9442f6a715c0b7de3df95189f7ff42ee1ee0f38..ab388fb1d2208c4ff17b51f6b5334b397ee23bab 100644
+--- a/services/surfaceflinger/Scheduler/FrameTimeline.h
++++ b/services/surfaceflinger/Scheduler/FrameTimeline.h
+@@ -99,12 +99,7 @@ struct TimelineItem {
+     nsecs_t presentTime;
+     nsecs_t desiredPresentTime;
+ 
+-    bool operator==(const TimelineItem& other) const {
+-        return startTime == other.startTime && endTime == other.endTime &&
+-                presentTime == other.presentTime && desiredPresentTime != other.desiredPresentTime;
+-    }
+-
+-    bool operator!=(const TimelineItem& other) const { return !(*this == other); }
++    bool operator==(const TimelineItem&) const = default;
+ };
+ 
+ struct JankClassificationThresholds {
+@@ -271,6 +266,9 @@ public:
+     void trace(int64_t displayFrameToken, nsecs_t monoBootOffset,
+                bool filterFramesBeforeTraceStarts) const;
+ 
++    // Returns the latched buffer's timestamps, even if the present fence is pending.
++    std::optional<TimelineItem> getLatchedBufferTimings() const;
++
+     // Getter functions used only by FrameTimelineTests and SurfaceFrame internally
+     TimelineItem getActuals() const;
+     pid_t getOwnerPid() const { return mOwnerPid; };
+@@ -456,7 +454,7 @@ public:
+     // containing at least one layer ID.
+     virtual float computeFps(const std::unordered_set<int32_t>& layerIds) = 0;
+ 
+-    // Supports the legacy FrameStats interface
++    // count is the number of buffers latched by this layer since the last clear.
+     virtual void generateFrameStats(int32_t layer, size_t count, FrameStats* outStats) const = 0;
+ 
+     // Restores the max number of display frames to default. Called by SF backdoor.
+diff --git a/services/surfaceflinger/Scheduler/MessageQueue.cpp b/services/surfaceflinger/Scheduler/MessageQueue.cpp
+index fb39e8839fbccb03625de85e59e991226811a90b..b7921b461fa8e14c04f5af3c67740c772735adc3 100644
+--- a/services/surfaceflinger/Scheduler/MessageQueue.cpp
++++ b/services/surfaceflinger/Scheduler/MessageQueue.cpp
+@@ -211,7 +211,11 @@ std::optional<scheduler::ScheduleResult> MessageQueue::getScheduledFrameResult()
+ }
+ 
+ void MessageQueue::scheduleImmediateFrame() {
+-    mHandler->dispatchFrame(VsyncId(), TimePoint::now());
++    scheduleImmediateFrame(TimePoint::now());
++}
++
++void MessageQueue::scheduleImmediateFrame(TimePoint expectedVsyncTime) {
++    mHandler->dispatchFrame(VsyncId(), expectedVsyncTime);
+ }
+ 
+ } // namespace android::impl
+diff --git a/services/surfaceflinger/Scheduler/MessageQueue.h b/services/surfaceflinger/Scheduler/MessageQueue.h
+index 7c18d31c62fcfd084e88dd9773d86a0c6e1307c8..22c716907b203116340dd61f829d45268e731eed 100644
+--- a/services/surfaceflinger/Scheduler/MessageQueue.h
++++ b/services/surfaceflinger/Scheduler/MessageQueue.h
+@@ -152,6 +152,7 @@ public:
+     void scheduleConfigure() override;
+     void scheduleFrame(Duration workDurationSlack = Duration::fromNs(0)) override;
+     void scheduleImmediateFrame() override;
++    void scheduleImmediateFrame(TimePoint expectedVsyncTime);
+ 
+     std::optional<scheduler::ScheduleResult> getScheduledFrameResult() const override;
+ };
+diff --git a/services/surfaceflinger/Scheduler/Scheduler.cpp b/services/surfaceflinger/Scheduler/Scheduler.cpp
+index d53c93d3768244231c8976b18e21ef83b265b37d..5a863394316d2b40ba79720a94e91c1e563c049f 100644
+--- a/services/surfaceflinger/Scheduler/Scheduler.cpp
++++ b/services/surfaceflinger/Scheduler/Scheduler.cpp
+@@ -823,6 +823,11 @@ void Scheduler::resyncAllToHardwareVsync(bool allowToEnable) {
+     ftl::FakeGuard guard(kMainThreadContext);
+ 
+     for (const auto& [id, display] : mDisplays) {
++        // A first transaction or Choreographer request after idle can
++        // race a touch boost. The selector still reports the old mode
++        // until HWC completes the switch. Reapplying it here would end
++        // period confirmation and disable hardware VSYNC prematurely.
++        if (!allowToEnable && display.isModeChangePending) continue;
+         if (display.powerMode != hal::PowerMode::OFF) {
+             resyncToHardwareVsyncLocked(id, allowToEnable);
+         }
+diff --git a/services/surfaceflinger/Scheduler/VSyncPredictor.cpp b/services/surfaceflinger/Scheduler/VSyncPredictor.cpp
+index 71156195b24a390b1f20eac047e65b84a3c29c35..5f0ba951e0971b558752f32269f6fb0bbcbeeb55 100644
+--- a/services/surfaceflinger/Scheduler/VSyncPredictor.cpp
++++ b/services/surfaceflinger/Scheduler/VSyncPredictor.cpp
+@@ -289,9 +289,11 @@ nsecs_t VSyncPredictor::snapToVsync(nsecs_t timePoint) const {
+     if (mTimestamps.empty()) {
+         traceInt64("VSP-mode", 1);
+         auto const knownTimestamp = mKnownTimestamp ? *mKnownTimestamp : timePoint;
++        // A new sample immediately takes the normal path below. Keep the
++        // synthetic cadence local to the empty history, never currentPeriod().
++        const auto period = mSyntheticPeriod > 0 ? mSyntheticPeriod : idealPeriod();
+         if (FlagManager::getInstance().get_display_known_vsync_sample_enabled()) {
+             auto const timeDifference = timePoint - knownTimestamp;
+-            auto const period = idealPeriod();
+ 
+             // Calculate the number of full periods from knownTimestamp to the VSync just before or
+             // at timePoint.
+@@ -303,10 +305,10 @@ nsecs_t VSyncPredictor::snapToVsync(nsecs_t timePoint) const {
+             // The ordinal for the next VSync is numPeriods + 1.
+             auto const numPeriodsOut = numPeriods + 1;
+ 
+-            return knownTimestamp + numPeriodsOut * idealPeriod();
++            return knownTimestamp + numPeriodsOut * period;
+         } else {
+-            auto const numPeriodsOut = ((timePoint - knownTimestamp) / idealPeriod()) + 1;
+-            return knownTimestamp + numPeriodsOut * idealPeriod();
++            auto const numPeriodsOut = ((timePoint - knownTimestamp) / period) + 1;
++            return knownTimestamp + numPeriodsOut * period;
+         }
+     }
+ 
+@@ -652,8 +654,9 @@ VSyncPredictor::Model VSyncPredictor::getVSyncPredictionModelLocked() const {
+     return mRateMap.find(idealPeriod())->second;
+ }
+ 
+-void VSyncPredictor::clearTimestamps(bool clearTimelines) {
++void VSyncPredictor::clearTimestamps(bool clearTimelines, nsecs_t syntheticPeriod) {
+     SFTRACE_FORMAT("%s: clearTimelines=%d", __func__, clearTimelines);
++    mSyntheticPeriod = syntheticPeriod;
+ 
+     if (!mTimestamps.empty()) {
+         auto const maxRb = *std::max_element(mTimestamps.begin(), mTimestamps.end());
+@@ -754,11 +757,51 @@ VSyncTracker::HwVsyncStability VSyncPredictor::calculateVsyncStability(nsecs_t t
+     return stability;
+ }
+ 
++// Re-enabling hardware callbacks after idle clears the model. A transaction
++// may already need a deadline before the first new pulse. Even a small clock
++// error accumulates over hundreds of nominal periods. Only extrapolate a
++// stable fixed-rate clock, keeping the original timestamp as the phase anchor.
++nsecs_t VSyncPredictor::stableIdlePeriod() const {
++    constexpr size_t kIntervals = 4;
++    constexpr nsecs_t kMaxPeriods = 1024;
++    const size_t size = mTimestamps.size();
++    if (mDisplayModePtr->getVrrConfig() || size <= kIntervals ||
++        size < getMinSamplesRequiredForPrediction()) {
++        return 0;
++    }
++
++    const auto last = mTimestamps[mLastTimestampIndex];
++    // A newer rejected pulse takes precedence over the previous timebase.
++    if (mKnownTimestamp && *mKnownTimestamp > last) return 0;
++    const auto nominal = idealPeriod();
++    const auto age = mClock->now() - last;
++    if (age <= kPredictorThreshold.ns() || age > nominal * kMaxPeriods) return 0;
++
++    // The first interval across a mode change can include a phase step.
++    // Use the most recent four consecutive periods, including across wrap.
++    nsecs_t shortest = 2 * nominal;
++    nsecs_t longest = 0;
++    auto index = mLastTimestampIndex;
++    for (size_t i = 0; i < kIntervals; ++i) {
++        const auto prev = index == 0 ? size - 1 : index - 1;
++        const auto delta = mTimestamps[index] - mTimestamps[prev];
++        if (std::abs(delta - nominal) > nominal / 200) return 0;
++        shortest = std::min(shortest, delta);
++        longest = std::max(longest, delta);
++        index = prev;
++    }
++    // Limit the spread extrapolated over the horizon to a quarter period.
++    if (longest - shortest > nominal / (4 * kMaxPeriods)) return 0;
++    return (last - mTimestamps[index]) / static_cast<nsecs_t>(kIntervals);
++}
++
+ void VSyncPredictor::resetModel() {
+     SFTRACE_CALL();
+     std::lock_guard lock(mMutex);
++    const auto syntheticPeriod = stableIdlePeriod();
++    traceInt64("VSP-idlePeriod", syntheticPeriod);
+     mRateMap[idealPeriod()] = {idealPeriod(), 0};
+-    clearTimestamps(/* clearTimelines */ true);
++    clearTimestamps(/* clearTimelines */ true, syntheticPeriod);
+ }
+ 
+ void VSyncPredictor::dump(std::string& result) const {
+diff --git a/services/surfaceflinger/Scheduler/VSyncPredictor.h b/services/surfaceflinger/Scheduler/VSyncPredictor.h
+index e301582f0e47e640d029e68ec55ddc0daf7d965e..dde41a59af24076888194a0609013ede0e688c00 100644
+--- a/services/surfaceflinger/Scheduler/VSyncPredictor.h
++++ b/services/surfaceflinger/Scheduler/VSyncPredictor.h
+@@ -76,9 +76,11 @@ public:
+ 
+     bool isCurrentMode(const ftl::NonNull<DisplayModePtr>& modePtr) const EXCLUDES(mMutex) {
+         std::lock_guard lock(mMutex);
+-        return mDisplayModePtr->getId() == modePtr->getId() &&
+-                mDisplayModePtr->getVsyncRate().getPeriodNsecs() ==
+-                mRateMap.find(idealPeriod())->second.slope;
++        // A fitted hardware period includes clock drift. It says nothing
++        // about whether the requested display mode changed.
++        return mId == modePtr->getPhysicalDisplayId() &&
++                mDisplayModePtr->getId() == modePtr->getId() &&
++                idealPeriod() == modePtr->getVsyncRate().getPeriodNsecs();
+     }
+ 
+     void setRenderRate(Fps, bool applyImmediately, std::vector<FrameRateOverride>) final
+@@ -139,7 +141,8 @@ private:
+ 
+     VSyncPredictor(VSyncPredictor const&) = delete;
+     VSyncPredictor& operator=(VSyncPredictor const&) = delete;
+-    void clearTimestamps(bool clearTimelines) REQUIRES(mMutex);
++    void clearTimestamps(bool clearTimelines, nsecs_t syntheticPeriod = 0) REQUIRES(mMutex);
++    nsecs_t stableIdlePeriod() const REQUIRES(mMutex);
+ 
+     const std::unique_ptr<Clock> mClock;
+     const PhysicalDisplayId mId;
+@@ -173,6 +176,7 @@ private:
+     std::mutex mutable mMutex;
+ 
+     std::optional<nsecs_t> mKnownTimestamp GUARDED_BY(mMutex);
++    nsecs_t mSyntheticPeriod GUARDED_BY(mMutex) = 0;
+     nsecs_t mOldestVsync GUARDED_BY(mMutex);
+     // Map between ideal vsync period and the calculated model
+     std::unordered_map<nsecs_t, Model> mutable mRateMap GUARDED_BY(mMutex);
+diff --git a/services/surfaceflinger/Scheduler/VSyncReactor.cpp b/services/surfaceflinger/Scheduler/VSyncReactor.cpp
+index d5f180e5500bba37fae1a8a6ad23d4a6f175c8a3..a4cef2eebc5d0b5713c9a16cefffd7aa49086745 100644
+--- a/services/surfaceflinger/Scheduler/VSyncReactor.cpp
++++ b/services/surfaceflinger/Scheduler/VSyncReactor.cpp
+@@ -157,13 +157,17 @@ void VSyncReactor::onDisplayModeChanged(ftl::NonNull<DisplayModePtr> modePtr, bo
+     if (!supportKernelIdleTimer && mTracker.isCurrentMode(modePtr) && !force) {
+         endPeriodTransition();
+         setIgnorePresentFencesInternal(false);
+-        mMoreSamplesNeeded = false;
++        // A second caller can request the current mode while hardware
++        // sampling is already in progress. A pending fence must not then
++        // disable the pulse stream before the tracker has a fitted period.
++        mMoreSamplesNeeded = mTracker.needsMoreSamples();
+     } else {
+         startPeriodTransitionInternal(modePtr);
+     }
+ }
+ 
+-bool VSyncReactor::periodConfirmed(nsecs_t vsync_timestamp, std::optional<nsecs_t> HwcVsyncPeriod) {
++bool VSyncReactor::periodConfirmed(nsecs_t vsync_timestamp, std::optional<nsecs_t> hwcVsyncPeriod,
++                                   VSyncTracker::VsyncTimeSource source) {
+     if (!mPeriodConfirmationInProgress) {
+         return false;
+     }
+@@ -173,29 +177,42 @@ bool VSyncReactor::periodConfirmed(nsecs_t vsync_timestamp, std::optional<nsecs_
+         return true;
+     }
+ 
+-    if (!mLastHwVsync.get() && !HwcVsyncPeriod) {
+-        return false;
+-    }
+-
+     const std::optional<Period> newPeriod = mModePtrTransitioningTo
+             ? mModePtrTransitioningTo->getVsyncRate().getPeriod()
+             : std::optional<Period>{};
+-    const bool periodIsChanging = newPeriod && (newPeriod->ns() != mTracker.currentPeriod());
++    const auto currentPeriod = mTracker.currentPeriod();
++    const bool periodIsChanging = newPeriod && (newPeriod->ns() != currentPeriod);
+     if (mSupportKernelIdleTimer && !periodIsChanging) {
+         // Clear out the Composer-provided period and use the allowance logic below
+-        HwcVsyncPeriod = {};
++        hwcVsyncPeriod.reset();
+     }
+ 
+-    auto const period = newPeriod ? newPeriod->ns() : mTracker.currentPeriod();
++    auto const period = newPeriod ? newPeriod->ns() : currentPeriod;
+     static constexpr int allowancePercent = 10;
+     static constexpr std::ratio<allowancePercent, 100> allowancePercentRatio;
+     auto const allowance = period * allowancePercentRatio.num / allowancePercentRatio.den;
+-    if (HwcVsyncPeriod) {
+-        return std::abs(*HwcVsyncPeriod - period) < allowance;
++    const auto last = mLastHwVsync.get();
++    if (hwcVsyncPeriod) {
++        if (std::abs(*hwcVsyncPeriod - period) < allowance) return true;
++
++        // During a fixed-rate boost out of 30 Hz idle, the composer can still
++        // report the old period for several pulses at the new cadence. Require
++        // two direct callbacks and a much tighter match than for normal resync.
++        if (last && mLastHwVsync.wasCallback() &&
++            source == VSyncTracker::VsyncTimeSource::HwVsyncCallback &&
++            mDisplayPowerMode == hal::PowerMode::ON && periodIsChanging &&
++            !mModePtrTransitioningTo->getVrrConfig() && currentPeriod >= ms2ns(32) &&
++            period <= ms2ns(17) && std::abs(*hwcVsyncPeriod - currentPeriod) < currentPeriod / 32 &&
++            std::abs(vsync_timestamp - *last - period) < period / 32) {
++            SFTRACE_NAME("Idle panel cadence confirmed");
++            return true;
++        }
++        return false;
+     }
+ 
+-    auto const distance = vsync_timestamp - *mLastHwVsync.get();
+-    return std::abs(distance - period) < allowance;
++    // With a kernel idle timer the composer period may have just been
++    // discarded, including on the very first sample.
++    return last && std::abs(vsync_timestamp - *last - period) < allowance;
+ }
+ 
+ bool VSyncReactor::addHwVsyncTimestamp(nsecs_t timestamp, std::optional<nsecs_t> hwcVsyncPeriod,
+@@ -203,7 +220,7 @@ bool VSyncReactor::addHwVsyncTimestamp(nsecs_t timestamp, std::optional<nsecs_t>
+     assert(periodFlushed);
+ 
+     std::lock_guard lock(mMutex);
+-    if (periodConfirmed(timestamp, hwcVsyncPeriod)) {
++    if (periodConfirmed(timestamp, hwcVsyncPeriod, source)) {
+         SFTRACE_FORMAT("VSR %" PRIu64 ": period confirmed", mId.value);
+         if (mModePtrTransitioningTo) {
+             mTracker.setDisplayModePtr(ftl::as_non_null(mModePtrTransitioningTo));
+@@ -219,7 +236,7 @@ bool VSyncReactor::addHwVsyncTimestamp(nsecs_t timestamp, std::optional<nsecs_t>
+         mMoreSamplesNeeded = mTracker.needsMoreSamples();
+     } else if (mPeriodConfirmationInProgress) {
+         SFTRACE_FORMAT("VSR %" PRIu64 ": still confirming period", mId.value);
+-        mLastHwVsync.set(timestamp);
++        mLastHwVsync.set(timestamp, source);
+         // Add the first vsync callback to the tracker to be based on a fresh vsync
+         if (mLastHwVsync.isFirst()) {
+             addVsyncTimestampLocked(*mLastHwVsync.get(), source);
+@@ -253,6 +270,10 @@ void VSyncReactor::resetModel() {
+     std::lock_guard lock(mMutex);
+     updateTrackerWithSignaledFences();
+     mTracker.resetModel();
++    // A presentation can race the first hardware callback after reset.
++    // Keep sampling until the hardware path confirms the transition and
++    // the new model is ready.
++    mMoreSamplesNeeded = mPeriodConfirmationInProgress || mTracker.needsMoreSamples();
+ }
+ 
+ void VSyncReactor::reportModelAccuracyMetric(VSyncTracker::ModelAccuracy accuracy,
+diff --git a/services/surfaceflinger/Scheduler/VSyncReactor.h b/services/surfaceflinger/Scheduler/VSyncReactor.h
+index 1bc663f67830fd1e9aef8f480c1ba5b827ec1226..3d6326cd67e73e5ed1a49c4d61f7a207c82fa017 100644
+--- a/services/surfaceflinger/Scheduler/VSyncReactor.h
++++ b/services/surfaceflinger/Scheduler/VSyncReactor.h
+@@ -108,8 +108,8 @@ private:
+     void updateIgnorePresentFencesInternal() REQUIRES(mMutex);
+     void startPeriodTransitionInternal(ftl::NonNull<DisplayModePtr>) REQUIRES(mMutex);
+     void endPeriodTransition() REQUIRES(mMutex);
+-    bool periodConfirmed(nsecs_t vsync_timestamp, std::optional<nsecs_t> hwcVsyncPeriod)
+-            REQUIRES(mMutex);
++    bool periodConfirmed(nsecs_t vsync_timestamp, std::optional<nsecs_t> hwcVsyncPeriod,
++                         VSyncTracker::VsyncTimeSource source) REQUIRES(mMutex);
+     bool updateTrackerWithSignaledFences() REQUIRES(mMutex);
+ 
+     const PhysicalDisplayId mId;
+@@ -134,18 +134,22 @@ private:
+         void reset() {
+             mFirst = true;
+             mVsync.reset();
++            mWasCallback = false;
+         }
+         bool isFirst() const { return mFirst; }
++        bool wasCallback() const { return mWasCallback; }
+         std::optional<nsecs_t> get() const { return mVsync; }
+-        void set(nsecs_t vsync) {
++        void set(nsecs_t vsync, VSyncTracker::VsyncTimeSource source) {
+             if (mVsync.has_value()) {
+                 mFirst = false;
+             }
+             mVsync = vsync;
++            mWasCallback = source == VSyncTracker::VsyncTimeSource::HwVsyncCallback;
+         }
+ 
+     private:
+         bool mFirst;
++        bool mWasCallback;
+         std::optional<nsecs_t> mVsync;
+     };
+     LastHwVsync mLastHwVsync GUARDED_BY(mMutex);
+diff --git a/services/surfaceflinger/Scheduler/include/scheduler/FrameTargeter.h b/services/surfaceflinger/Scheduler/include/scheduler/FrameTargeter.h
+index 9f62bc967073fbb759cf87c3c4fd9806f0ab4063..6a7378c9a7021f76ffc30c6f065f4a206b8c86ea 100644
+--- a/services/surfaceflinger/Scheduler/include/scheduler/FrameTargeter.h
++++ b/services/surfaceflinger/Scheduler/include/scheduler/FrameTargeter.h
+@@ -60,6 +60,10 @@ public:
+     // Equivalent to `expectedSignaledPresentFence` unless running N VSYNCs ahead.
+     const FenceTimePtr& presentFenceForPreviousFrame() const;
+ 
++    // Also check a pending mode change targeting this or a later refresh.
++    // isFramePending() only examines elapsed deadlines.
++    bool hasPendingFrameForSameOrLaterVsync() const;
++
+     bool isFramePending() const { return mFramePending; }
+     bool wouldBackpressureHwc() const { return mWouldBackpressureHwc; }
+     bool didMissFrame() const { return mFrameMissed; }
+diff --git a/services/surfaceflinger/Scheduler/src/FrameTargeter.cpp b/services/surfaceflinger/Scheduler/src/FrameTargeter.cpp
+index 15e7f8ca0e4953d15330631f269217d48a8eb920..c243b2a75a437ee2e411866f733a5e991df1c405 100644
+--- a/services/surfaceflinger/Scheduler/src/FrameTargeter.cpp
++++ b/services/surfaceflinger/Scheduler/src/FrameTargeter.cpp
+@@ -82,6 +82,18 @@ const FenceTimePtr& FrameTarget::presentFenceForPreviousFrame() const {
+     return FenceTime::NO_FENCE;
+ }
+ 
++bool FrameTarget::hasPendingFrameForSameOrLaterVsync() const {
++    if (mPresentFences.size() == 0) return false;
++
++    const auto& previous = mPresentFences.back();
++    // The faster period can move the next prediction *before* an outstanding
++    // modeset. It cannot overtake that present. Tolerate small corrections
++    // in the other direction without suppressing a distinct later refresh.
++    return previous.expectedPresentTime > mFrameBeginTime &&
++            mExpectedPresentTime <= previous.expectedPresentTime + 500us &&
++            previous.fenceTime->getSignalTime() == Fence::SIGNAL_TIME_PENDING;
++}
++
+ size_t FrameTargeter::countPresentFencesPendingAt(TimePoint time) const {
+     size_t pendingFenceCount = 0;
+     for (ssize_t i = static_cast<ssize_t>(mPresentFences.size() - 1); i >= 0; --i) {
+diff --git a/services/surfaceflinger/Scheduler/tests/FrameTargeterTest.cpp b/services/surfaceflinger/Scheduler/tests/FrameTargeterTest.cpp
+index 427a15a7e2ebb8646b553157e268d80062405be9..b9ad52aaf986584c3a1e300cb59241eaa0e92d32 100644
+--- a/services/surfaceflinger/Scheduler/tests/FrameTargeterTest.cpp
++++ b/services/surfaceflinger/Scheduler/tests/FrameTargeterTest.cpp
+@@ -160,6 +160,52 @@ TEST_F(FrameTargeterTest, targetsFrames) {
+     }
+ }
+ 
++TEST_F(FrameTargeterTest, immediateAndNormalDispatchTargetSamePendingRefresh) {
++    TimePoint begin(1000ms);
++    Frame immediate(this, VsyncId(), begin, 9ms, 30_Hz, 144_Hz);
++    EXPECT_FALSE(target().hasPendingFrameForSameOrLaterVsync());
++    const auto fence = immediate.end();
++
++    TimePoint normalBegin(1005ms);
++    const Frame normal(this, VsyncId{42}, normalBegin, 4100us, 30_Hz, 144_Hz);
++    EXPECT_TRUE(target().hasPendingFrameForSameOrLaterVsync());
++    fence->signalForTest(normalBegin.ns());
++    EXPECT_FALSE(target().hasPendingFrameForSameOrLaterVsync());
++}
++
++TEST_F(FrameTargeterTest, distinctUpcomingRefreshIsNotADuplicate) {
++    TimePoint begin(1000ms);
++    Frame immediate(this, VsyncId(), begin, 9ms, 30_Hz, 144_Hz);
++    immediate.end();
++
++    TimePoint normalBegin(1005ms);
++    const Frame normal(this, VsyncId{42}, normalBegin, 11ms, 144_Hz, 144_Hz);
++    EXPECT_FALSE(target().hasPendingFrameForSameOrLaterVsync());
++}
++
++TEST_F(FrameTargeterTest, fasterModeCannotOvertakePendingModeset) {
++    TimePoint begin(1000ms);
++    Frame immediate(this, VsyncId(), begin, 22ms, 30_Hz, 144_Hz);
++    const auto fence = immediate.end();
++
++    // The predictor now expects a fast pulse one period before the modeset.
++    TimePoint normalBegin(1009ms);
++    const Frame normal(this, VsyncId{42}, normalBegin, 6ms, 144_Hz, 144_Hz);
++    EXPECT_TRUE(target().hasPendingFrameForSameOrLaterVsync());
++    fence->signalForTest(normalBegin.ns());
++    EXPECT_FALSE(target().hasPendingFrameForSameOrLaterVsync());
++}
++
++TEST_F(FrameTargeterTest, elapsedModesetIsHandledByRegularBackpressure) {
++    TimePoint begin(1000ms);
++    Frame immediate(this, VsyncId(), begin, 9ms, 30_Hz, 144_Hz);
++    immediate.end();
++
++    TimePoint normalBegin(1010ms);
++    const Frame normal(this, VsyncId{42}, normalBegin, 6ms, 144_Hz, 144_Hz);
++    EXPECT_FALSE(target().hasPendingFrameForSameOrLaterVsync());
++}
++
+ TEST_F(FrameTargeterTest, inflatesExpectedPresentTime) {
+     // Negative such that `expectedVsyncTime` is in the past.
+     constexpr Duration kFrameDuration = -3ms;
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 9128394aa18b24846745d673566117732774fb07..7a3a9df86d4ea4a844cd3b7efe0b9af85bdc5807 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -243,6 +243,18 @@ namespace hal = android::hardware::graphics::composer::hal;
+ 
+ namespace {
+ 
++bool isIdlePanelBoost(const display::DisplayModeRequest& request,
++                      const scheduler::FrameRateMode& active) {
++    using fps_approx_ops::operator<=;
++    using fps_approx_ops::operator>=;
++    const auto& mode = request.mode;
++    return !request.displaySynchronizationToken && mode.fps >= 60_Hz &&
++            active.modePtr->getVsyncRate() <= 30_Hz && !active.modePtr->getVrrConfig() &&
++            !mode.modePtr->getVrrConfig() &&
++            active.modePtr->getGroup() == mode.modePtr->getGroup() &&
++            active.matchesResolution(mode);
++}
++
+ static constexpr int FOUR_K_WIDTH = 3840;
+ static constexpr int FOUR_K_HEIGHT = 2160;
+ 
+@@ -1436,6 +1448,10 @@ void SurfaceFlinger::setDesiredMode(display::DisplayModeRequest desiredMode) {
+ 
+     switch (mDisplayModeController.setDesiredMode(displayId, std::move(desiredMode))) {
+         case DesiredModeAction::InitiateDisplayModeSwitch: {
++            // Protect the new period from passive resync before publishing
++            // the request to the scheduler or waking the main thread.
++            mScheduler->setModeChangePending(displayId, true);
++
+             // Schedule a new frame to initiate the display mode switch.
+             scheduleComposite(FrameHint::kNone);
+ 
+@@ -1446,7 +1462,6 @@ void SurfaceFlinger::setDesiredMode(display::DisplayModeRequest desiredMode) {
+             // As we called to set period, we will call to onRefreshRateChangeCompleted once
+             // VsyncController model is locked.
+             mScheduler->modulateVsync(displayId, &VsyncModulator::onRefreshRateChangeInitiated);
+-            mScheduler->setModeChangePending(displayId, true);
+ 
+             // The mode set to switch resolution is not initiated until the display transaction that
+             // resizes the display. DM sends this transaction in response to a mode change event, so
+@@ -1532,6 +1547,49 @@ status_t SurfaceFlinger::setActiveModeFromBackdoor(const sp<display::DisplayToke
+     return future.get();
+ }
+ 
++// VSync prediction can retain the 30 Hz model for several samples after
++// HWC has switched. Use a confirmed hardware deadline for one queued frame,
++// leaving normal fences, backpressure and the scheduled callback intact.
++void SurfaceFlinger::onIdlePanelVsync(PhysicalDisplayId id, nsecs_t timestamp, nsecs_t period) {
++    auto start = mIdlePanelBoostNs.load(std::memory_order_relaxed);
++    if (!start || timestamp < start) return;
++
++    const auto now = systemTime();
++    if (now - start > 2 * (30_Hz).getPeriodNsecs()) {
++        mIdlePanelBoostNs.compare_exchange_strong(start, 0, std::memory_order_relaxed);
++        return;
++    }
++    if (period <= 0 || period > (60_Hz).getPeriodNsecs() || timestamp > now ||
++        timestamp + period - now <= ms2ns(2) ||
++        !(mTransactionFlags.load() & eActiveFlushNeeded) || mPhysicalDisplays.size() != 1 ||
++        !mPhysicalDisplays.get(id).transform(&PhysicalDisplay::isInternal).value_or(false)) {
++        return;
++    }
++
++    const auto display = getDisplayDeviceLocked(id);
++    if (!display || display->getPowerMode() != hal::PowerMode::ON) return;
++    const auto scheduled = mScheduler->getScheduledFrameResult();
++    const auto deadline = TimePoint::fromNs(timestamp + period);
++    if (!scheduled || scheduled->vsyncTime <= deadline + 2ms) return;
++
++    if (mIdlePanelBoostNs.compare_exchange_strong(start, 0, std::memory_order_relaxed)) {
++        SFTRACE_NAME("Idle panel hardware deadline");
++        mScheduler->scheduleImmediateFrame(deadline);
++    }
++}
++
++bool SurfaceFlinger::canMergeIdleBoost(Duration untilWake, Duration untilPresent, Period oldPeriod,
++                                      Period newPeriod, uint32_t flags, bool allowLatePulse) {
++    if (flags & ~(eIdleVoteFlushNeeded | eBoostVoteFlushNeeded)) return false;
++    if (untilWake < 2 * newPeriod || untilWake > untilPresent) return false;
++    if (untilPresent <= oldPeriod) return true;
++    // If the preceding 30 Hz pulse is less than a commit away, a mode-only
++    // transaction can occupy the following pulse without displaying content.
++    // A scheduled wake before the old period expires can include the buffer.
++    return allowLatePulse && newPeriod <= 8500us && untilWake <= oldPeriod &&
++            untilPresent - oldPeriod <= 4ms;
++}
++
+ bool SurfaceFlinger::finalizeDisplayModeChange(PhysicalDisplayId displayId) {
+     SFTRACE_NAME(ftl::Concat(__func__, ' ', displayId.value).c_str());
+ 
+@@ -2564,6 +2622,7 @@ void SurfaceFlinger::onComposerHalVsync(hal::HWDisplayId hwcDisplayId, int64_t t
+             // period flushed
+             mScheduler->modulateVsync(displayIdOpt, &VsyncModulator::onRefreshRateChangeCompleted);
+         }
++        if (vsyncPeriod) onIdlePanelVsync(*displayIdOpt, timestamp, *vsyncPeriod);
+     }
+ }
+ 
+@@ -2995,7 +3054,7 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
+         mBootStage = BootStage::BOOTANIMATION;
+     }
+ 
+-    mustComposite |= (getTransactionFlags() & ~eTransactionFlushNeeded) || newDataLatched;
++    mustComposite |= (getTransactionFlags() & ~eAnyFlushNeeded) || newDataLatched;
+     if (mustComposite) {
+         commitTransactions();
+     }
+@@ -3056,8 +3115,26 @@ bool SurfaceFlinger::commit(PhysicalDisplayId pacesetterId,
+     {
+         MODE_TRANSITION_LOCK();
+ 
+-        for (const auto [displayId, _] : frameTargets) {
++        for (const auto [displayId, target] : frameTargets) {
+             if (mDisplayModeController.isModeSetPending(displayId)) {
++                // The normal callback can target the same 30 Hz pulse as an
++                // immediate boost, or an earlier predicted fast pulse. The check above looks back
++                // at elapsed deadlines, not that still-future present fence. A
++                // second submission here can block HWC for an entire old period.
++                if (frameTargets.size() == 1 && mPhysicalDisplays.size() == 1 &&
++                    target->hasPendingFrameForSameOrLaterVsync()) {
++                    const auto pending = mDisplayModeController.getPendingMode(displayId);
++                    if (pending &&
++                        isIdlePanelBoost(*pending,
++                                         mDisplayModeController.getActiveMode(displayId)) &&
++                        mPhysicalDisplays.get(displayId)
++                                .transform(&PhysicalDisplay::isInternal)
++                                .value_or(false)) {
++                        SFTRACE_NAME("Idle panel duplicate target");
++                        mScheduler->scheduleFrame();
++                        return false;
++                    }
++                }
+                 if (!finalizeDisplayModeChange(displayId)) {
+                     mScheduler->scheduleFrame();
+                     return false;
+@@ -3142,7 +3219,7 @@ bool SurfaceFlinger::commit(PhysicalDisplayId pacesetterId,
+                                     Fps::fromPeriodNsecs(vsyncPeriod.ns()),
+                                     mScheduler->getPacesetterRefreshRate(), displayState);
+ 
+-        const bool flushTransactions = clearTransactionFlags(eTransactionFlushNeeded);
++        const bool flushTransactions = clearTransactionFlags(eAnyFlushNeeded);
+         bool transactionsAreEmpty = false;
+         mustComposite |=
+                 updateLayerSnapshots(vsyncId, pacesetterFrameTargetPtr->frameBeginTime().ns(),
+@@ -3704,6 +3781,12 @@ void SurfaceFlinger::setForcedClientCompositionLayerStacks(
+         return;
+     }
+ 
++    // Runtime opt-in A/B toggle for SDM3 independent DPU composition on slower external
++    // follower displays (default false preserves AOSP safety until verified tear-free).
++    if (base::GetBoolProperty("debug.sf.allow_slower_follower_dpu", false)) {
++        return;
++    }
++
+     for (const auto& [_, display] : displays) {
+         if (display->isVirtual()) {
+             // Assume that virtual displays composite at the same rate as the pacesetter.
+@@ -5043,6 +5126,39 @@ void SurfaceFlinger::requestDisplayModes(std::vector<display::DisplayModeRequest
+ 
+         if (display->refreshRateSelector().isModeAllowed(request.mode)) {
+             setDesiredMode(request);
++            // A timer-driven boost from idle may wait almost 33 ms just to
++            // initiate the modeset. An immediate commit lets HWC use the
++            // upcoming refresh. Do not duplicate an imminent normal wakeup.
++            if (mPhysicalDisplays.size() == 1 && display->getPowerMode() == hal::PowerMode::ON &&
++                isIdlePanelBoost(request, display->refreshRateSelector().getActiveMode()) &&
++                mPhysicalDisplays.get(displayId)
++                        .transform(&PhysicalDisplay::isInternal)
++                        .value_or(false)) {
++                mIdlePanelBoostNs.store(systemTime(), std::memory_order_relaxed);
++                if (std::this_thread::get_id() == mMainThreadId) continue;
++                const auto scheduled = mScheduler->getScheduledFrameResult();
++                const auto now = TimePoint::now();
++                if (scheduled && scheduled->callbackTime - now > 2ms) {
++                    // Standalone votes can share a commit with the first frame.
++                    // Never defer an actual buffer, input or display change.
++                    const auto oldPeriod = display->refreshRateSelector()
++                                                   .getActiveMode()
++                                                   .modePtr->getVsyncRate()
++                                                   .getPeriod();
++                    const auto untilPresent = scheduled->vsyncTime - now;
++                    if (canMergeIdleBoost(scheduled->callbackTime - now, untilPresent, oldPeriod,
++                                          request.mode.fps.getPeriod(), mTransactionFlags.load(),
++                                          base::GetBoolProperty("debug.sf.idle_margin"s, true))) {
++                        if (untilPresent > oldPeriod) {
++                            SFTRACE_NAME("Idle panel imminent pulse");
++                        }
++                        SFTRACE_NAME("Idle panel coalesce");
++                        continue;
++                    }
++                    SFTRACE_NAME("Idle panel boost");
++                    mScheduler->scheduleImmediateFrame();
++                }
++            }
+         } else {
+             ALOGV("%s: Mode %d is disallowed for display %s", __func__,
+                   ftl::to_underlying(modePtr->getId()), to_string(displayId).c_str());
+@@ -5336,6 +5452,33 @@ uint32_t SurfaceFlinger::getTransactionFlags() const {
+     return mTransactionFlags;
+ }
+ 
++uint32_t SurfaceFlinger::transactionFlushFlag(const QueuedTransactionState& state) {
++    // A gesture can queue both a layer vote and a ViewRootImpl touch hint
++    // before the timer requests a faster mode. Neither has a new buffer.
++    // Check the entire change mask. isFrameActive() alone cannot exclude
++    // mixed transactions, which must retain normal ordering and callbacks.
++    if (state.states.size() != 1 || !state.displays.empty() ||
++        (state.flags & ~ISurfaceComposer::eOneWay) || !state.isAutoTimestamp ||
++        !state.inputWindowCommands.empty() || !state.transactionBarriers.empty() ||
++        !state.earlyWakeupInfos.empty() || state.hasListenerCallbacks ||
++        !state.listenerCallbacks.empty() || !state.uncacheBufferIds.empty()) {
++        return eTransactionFlushNeeded;
++    }
++    const auto& layer = state.states.front().state;
++    if (layer.what == layer_state_t::eFrameRateCategoryChanged) {
++        if (layer.frameRateCategory == ANATIVEWINDOW_FRAME_RATE_CATEGORY_NO_PREFERENCE) {
++            return eIdleVoteFlushNeeded;
++        }
++        if (layer.frameRateCategory == ANATIVEWINDOW_FRAME_RATE_CATEGORY_HIGH_HINT) {
++            return eBoostVoteFlushNeeded;
++        }
++    } else if (layer.what == layer_state_t::eFrameRateChanged && layer.frameRate >= 60.f &&
++               layer.frameRateCompatibility == ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT) {
++        return eBoostVoteFlushNeeded;
++    }
++    return eTransactionFlushNeeded;
++}
++
+ uint32_t SurfaceFlinger::clearTransactionFlags(uint32_t mask) {
+     uint32_t transactionFlags = mTransactionFlags.fetch_and(~mask);
+     SFTRACE_INT("mTransactionFlags", transactionFlags);
+@@ -5350,9 +5493,22 @@ void SurfaceFlinger::setTransactionFlags(uint32_t mask, TransactionSchedule sche
+     uint32_t transactionFlags = mTransactionFlags.fetch_or(mask);
+     SFTRACE_INT("mTransactionFlags", transactionFlags);
+ 
+-    if (const bool scheduled = transactionFlags & mask; !scheduled) {
++    const bool idleVote = mask == eIdleVoteFlushNeeded;
++    // Active votes and visual transactions share the same wakeup. An idle
++    // reset alone cannot satisfy either of them.
++    const uint32_t scheduledMask = idleVote ? eAnyFlushNeeded
++            : (mask & eActiveFlushNeeded) ? (mask | eActiveFlushNeeded)
++                                          : mask;
++    if (!(transactionFlags & scheduledMask)) {
+         mScheduler->resync(IEventThreadCallback::ResyncCaller::Transaction);
+-        scheduleCommit(frameHint);
++        if (idleVote) {
++            // This still needs a commit to apply the refresh-rate policy. There is
++            // no new buffer or visual change to pre-warm a sleeping GPU for.
++            SFTRACE_NAME("Schedule idle frame rate vote");
++            mScheduler->scheduleFrame(Duration::fromNs(0));
++        } else {
++            scheduleCommit(frameHint);
++        }
+     } else if (frameHint == FrameHint::kActive) {
+         // Even if the next frame is already scheduled, we should reset the idle timer
+         // as a new activity just happened.
+@@ -5760,6 +5916,7 @@ status_t SurfaceFlinger::setTransactionState(TransactionState&& transactionState
+     }(state.flags);
+ 
+     const auto frameHint = state.isFrameActive() ? FrameHint::kActive : FrameHint::kNone;
++    const auto flushFlag = transactionFlushFlag(state);
+     // Copy fields of |state| needed after it is moved into queueTransaction
+     {
+         // Transactions are added via a lockless queue and does not need to be added from the main
+@@ -5774,7 +5931,7 @@ status_t SurfaceFlinger::setTransactionState(TransactionState&& transactionState
+                                               VsyncId{transactionState.mFrameTimelineInfo.vsyncId});
+         }
+     }
+-    setTransactionFlags(eTransactionFlushNeeded, schedule, frameHint,
++    setTransactionFlags(flushFlag, schedule, frameHint,
+                         std::move(transactionState.mEarlyWakeupInfos));
+ 
+     // If there are frame rate changes, and SF is scheduled to wake up far away in the future due
+@@ -6457,7 +6614,8 @@ SurfaceFlinger::setPhysicalDisplayPowerModeAsync(const sp<DisplayDevice>& displa
+ 
+     applyOptimizationPolicy(__func__);
+ 
+-    if (mScheduler->setDisplayPowerMode(displayId, mode)) {
++    const bool didPacesetterChange = mScheduler->setDisplayPowerMode(displayId, mode);
++    if (didPacesetterChange) {
+         MODE_TRANSITION_LOCK();
+         onNewPacesetterDisplay();
+     }
+@@ -6530,12 +6688,17 @@ SurfaceFlinger::setPhysicalDisplayPowerModeAsync(const sp<DisplayDevice>& displa
+         // VSYNC.
+         requestHardwareVsync(displayId, false);
+         return {getHwComposer().setPowerMode(displayId, mode),
+-                ftl::Finalizer([this, displayId, mode]() FTL_FAKE_GUARD(kMainThreadContext) {
+-                    const auto _ = makePowerModeAsyncFinalizer(displayId, mode);
+-                    mVisibleRegionsDirty = true;
+-                    // from this point on, SF will stop drawing on this
+-                    // display
+-                })};
++                ftl::Finalizer([this, displayId, mode, didPacesetterChange]()
++                                       FTL_FAKE_GUARD(kMainThreadContext) {
++                                           const auto _ =
++                                                   makePowerModeAsyncFinalizer(displayId, mode);
++                                           mVisibleRegionsDirty = true;
++                                           if (didPacesetterChange) {
++                                               scheduleRepaint();
++                                           }
++                                           // from this point on, SF will stop drawing on this
++                                           // display
++                                       })};
+ 
+     } else if (mode == hal::PowerMode::DOZE || mode == hal::PowerMode::ON) {
+         // Update display while dozing
+@@ -9479,6 +9642,8 @@ void SurfaceFlinger::onNewPacesetterDisplay() {
+     getRenderEngine().onActiveDisplaySizeChanged(findLargestFramebufferSizeLocked());
+     const auto pacesetter = getPacesetterDisplayLocked();
+     applyRefreshRateSelectorPolicy(pacesetter->getPhysicalId(), pacesetter->refreshRateSelector());
++    mVisibleRegionsDirty = true;
++    mGeometryDirty = true;
+ }
+ 
+ status_t SurfaceFlinger::addWindowInfosListener(const sp<IWindowInfosListener>& windowInfosListener,
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index 9d8ef0345470fb6f9cd8b2644dcf525507f02976..1e53fc3c23fde5c7e0976612b4bffc5c34e76ca3 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -182,7 +182,13 @@ enum {
+     eTransformHintUpdateNeeded = 0x08,
+     eTransactionFlushNeeded = 0x10,
+     eInputInfoUpdateNeeded = 0x20,
+-    eTransactionMask = 0x3f,
++    // A pending idle vote must not consume the first active transaction's power hint.
++    eIdleVoteFlushNeeded = 0x40,
++    // A touch boost wakes the GPU but carries no frame to present.
++    eBoostVoteFlushNeeded = 0x80,
++    eActiveFlushNeeded = eTransactionFlushNeeded | eBoostVoteFlushNeeded,
++    eAnyFlushNeeded = eActiveFlushNeeded | eIdleVoteFlushNeeded,
++    eTransactionMask = 0xff,
+ };
+ 
+ // Latch Unsignaled buffer behaviours
+@@ -731,6 +737,9 @@ private:
+     void initiateDisplayModeChanges() REQUIRES(kMainThreadContext)
+             REQUIRES(mStateLock, mModeTransitionMutex);
+ 
++    void onIdlePanelVsync(PhysicalDisplayId, nsecs_t timestamp, nsecs_t period)
++            REQUIRES(mStateLock);
++
+     // Returns whether the commit stage should proceed. The return value is ignored when finalizing
+     // immediate mode changes, which happen toward the end of the commit stage.
+     // TODO: b/355427258 - Remove the return value once the `synced_resolution_switch` flag is live.
+@@ -852,6 +861,9 @@ private:
+                                           int64_t postTime, uint64_t transactionId)
+             REQUIRES(mStateLock, kMainThreadContext);
+     uint32_t getTransactionFlags() const;
++    static uint32_t transactionFlushFlag(const QueuedTransactionState&);
++    static bool canMergeIdleBoost(Duration untilWake, Duration untilPresent, Period oldPeriod,
++                                  Period newPeriod, uint32_t flags, bool allowLatePulse);
+ 
+     // Sets the masked bits, and schedules a commit if needed.
+     void setTransactionFlags(uint32_t mask, TransactionSchedule = TransactionSchedule::Late,
+@@ -1420,6 +1432,8 @@ private:
+     mutable Mutex mStateLock;
+     State mCurrentState;
+     std::atomic<int32_t> mTransactionFlags = 0;
++    // Mode requests and hardware VSync notifications can arrive on different threads.
++    std::atomic<nsecs_t> mIdlePanelBoostNs = 0;
+     std::atomic<uint32_t> mUniqueTransactionId = 1;
+ 
+     // Buffers that have been discarded by clients and need to be evicted from per-layer caches so
+diff --git a/services/surfaceflinger/tests/unittests/DisplayTransactionTestHelpers.h b/services/surfaceflinger/tests/unittests/DisplayTransactionTestHelpers.h
+index a7909903d49660be0e1a75b6d895078b6fceeeb1..cad54a697bc52822115bb16b0b6a24af2eeef9ab 100644
+--- a/services/surfaceflinger/tests/unittests/DisplayTransactionTestHelpers.h
++++ b/services/surfaceflinger/tests/unittests/DisplayTransactionTestHelpers.h
+@@ -130,7 +130,6 @@ public:
+     Hwc2::mock::Composer* mComposer = nullptr;
+ 
+     mock::EventThread* mEventThread = new mock::EventThread;
+-    mock::EventThread* mSFEventThread = new mock::EventThread;
+ 
+ protected:
+     DisplayTransactionTest(bool withMockScheduler = true);
+diff --git a/services/surfaceflinger/tests/unittests/FrameTimelineTest.cpp b/services/surfaceflinger/tests/unittests/FrameTimelineTest.cpp
+index 0d8f0be57059193504124e9ac68384ce97e65f1b..d9183e55cf2413c57cd614c7ac41731c28c95790 100644
+--- a/services/surfaceflinger/tests/unittests/FrameTimelineTest.cpp
++++ b/services/surfaceflinger/tests/unittests/FrameTimelineTest.cpp
+@@ -28,6 +28,7 @@
+ #include <gtest/gtest.h>
+ #include <log/log.h>
+ #include <perfetto/trace/trace.pb.h>
++#include <ui/FrameStats.h>
+ #include <cinttypes>
+ 
+ #include "com_android_graphics_surfaceflinger_flags.h"
+@@ -163,6 +164,22 @@ public:
+         mFrameTimeline->setSfPresent(2500, presentFence1);
+     }
+ 
++    std::shared_ptr<FenceTime> addStatsFrame(
++            int32_t layer, nsecs_t time, bool signal = true, bool isBuffer = true,
++            SurfaceFrame::PresentState state = SurfaceFrame::PresentState::Presented) {
++        auto frame = mFrameTimeline->createSurfaceFrameForToken({}, sPidOne, sUidOne, layer,
++                                                               sLayerNameOne, sLayerNameOne,
++                                                               isBuffer, sGameMode, sContentPriority);
++        frame->setDesiredPresentTime(time - 2);
++        frame->setAcquireFenceTime(time - 1);
++        frame->setPresentState(state);
++        mFrameTimeline->addSurfaceFrame(frame);
++        auto fence = fenceFactory.createFenceTimeForTest(Fence::NO_FENCE);
++        if (signal) fence->signalForTest(time);
++        mFrameTimeline->setSfPresent(time, fence);
++        return fence;
++    }
++
+     void flushTokens() {
+         for (size_t i = 0; i < maxTokens; i++) {
+             mTokenManager->generateTokenForPredictions({});
+@@ -4538,6 +4555,55 @@ TEST_F(FrameTimelineTest, jankClassification_presentFenceError) {
+     }
+ }
+ 
++TEST_F(FrameTimelineTest, frameStatsReturnsNewestLayerBuffersInOrder) {
++    addStatsFrame(sLayerIdOne, 10); // Before latency-clear.
++    addStatsFrame(sLayerIdTwo, 20);
++    addStatsFrame(sLayerIdOne, 30);
++    addStatsFrame(sLayerIdTwo, 40);
++    addStatsFrame(sLayerIdOne, 50);
++    addStatsFrame(sLayerIdTwo, 60);
++
++    FrameStats stats;
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 2, &stats);
++    EXPECT_THAT(stats.desiredPresentTimesNano, testing::ElementsAre(28, 48));
++    EXPECT_THAT(stats.frameReadyTimesNano, testing::ElementsAre(29, 49));
++    EXPECT_THAT(stats.actualPresentTimesNano, testing::ElementsAre(30, 50));
++}
++
++TEST_F(FrameTimelineTest, frameStatsIgnoresDroppedAndBufferlessUpdates) {
++    addStatsFrame(sLayerIdOne, 10);
++    addStatsFrame(sLayerIdOne, 20, true, true, SurfaceFrame::PresentState::Dropped);
++    addStatsFrame(sLayerIdOne, 30, true, false);
++
++    FrameStats stats;
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 3, &stats);
++    EXPECT_THAT(stats.actualPresentTimesNano, testing::ElementsAre(10));
++    FrameStats latest;
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 1, &latest);
++    EXPECT_THAT(latest.actualPresentTimesNano, testing::ElementsAre(10));
++}
++
++TEST_F(FrameTimelineTest, frameStatsPendingFenceDoesNotResurrectClearedFrames) {
++    addStatsFrame(sLayerIdOne, 10);
++    FrameStats stats;
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 0, &stats);
++    EXPECT_TRUE(stats.actualPresentTimesNano.empty());
++    auto pending = addStatsFrame(sLayerIdOne, 20, false);
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 1, &stats);
++    EXPECT_TRUE(stats.actualPresentTimesNano.empty());
++
++    pending->signalForTest(20);
++    addStatsFrame(sLayerIdTwo, 30);
++    mFrameTimeline->generateFrameStats(sLayerIdOne, 1, &stats);
++    EXPECT_THAT(stats.actualPresentTimesNano, testing::ElementsAre(20));
++}
++
++TEST_F(FrameTimelineTest, timelineItemEqualityIncludesDesiredTime) {
++    const TimelineItem item(1, 2, 3, 4);
++    EXPECT_EQ(item, TimelineItem(1, 2, 3, 4));
++    EXPECT_NE(item, TimelineItem(1, 2, 3, 5));
++}
++
+ TEST_F(FrameTimelineTest, computeFps_noLayerIds_returnsZero) {
+     EXPECT_EQ(mFrameTimeline->computeFps({}), 0.0f);
+ }
+diff --git a/services/surfaceflinger/tests/unittests/MessageQueueTest.cpp b/services/surfaceflinger/tests/unittests/MessageQueueTest.cpp
+index 5710e63b28e6b39939457f8a5dbf94430db9d197..6cee1f000f95e2f8f5c7e2f76466b058738fe7aa 100644
+--- a/services/surfaceflinger/tests/unittests/MessageQueueTest.cpp
++++ b/services/surfaceflinger/tests/unittests/MessageQueueTest.cpp
+@@ -93,6 +93,12 @@ struct MessageQueueTest : testing::Test {
+ 
+ namespace {
+ 
++TEST_F(MessageQueueTest, immediateFrameKeepsConfirmedHardwareDeadline) {
++    const TimePoint deadline = TimePoint::now() + 7ms;
++    EXPECT_CALL(*mEventQueue.mHandler, dispatchFrame(VsyncId(), deadline)).Times(1);
++    mEventQueue.scheduleImmediateFrame(deadline);
++}
++
+ TEST_F(MessageQueueTest, commit) {
+     const auto timing = scheduler::VSyncDispatch::ScheduleTiming{.workDuration = kDuration.ns(),
+                                                                  .readyDuration = 0,
+@@ -158,9 +164,10 @@ TEST_F(MessageQueueTest, commitTwiceWithCallback) {
+     constexpr TimePoint kPresentTime = TimePoint::fromNs(500);
+     constexpr VsyncId vsyncId{42};
+ 
++    // A VSync prediction has an expected presentation time. The producer's
++    // desiredPresentTime is only known when the layer submits its buffer.
+     EXPECT_CALL(mTokenManager,
+                 generateTokenForPredictions(scheduler::TimelineItem(kStartTime.ns(), kEndTime.ns(),
+-                                                                    kPresentTime.ns(),
+                                                                     kPresentTime.ns())))
+             .WillOnce(Return(ftl::to_underlying(vsyncId)));
+     EXPECT_CALL(*mEventQueue.mHandler, dispatchFrame(vsyncId, kPresentTime)).Times(1);
+diff --git a/services/surfaceflinger/tests/unittests/PowerAdvisorTest.cpp b/services/surfaceflinger/tests/unittests/PowerAdvisorTest.cpp
+index c57cc8af9043266e3f938c4068fff1ecb91263a0..7ad9a6dca9ba592d189e2f908de3e45e58390c46 100644
+--- a/services/surfaceflinger/tests/unittests/PowerAdvisorTest.cpp
++++ b/services/surfaceflinger/tests/unittests/PowerAdvisorTest.cpp
+@@ -161,6 +161,7 @@ void PowerAdvisorTest::startPowerHintSession(bool returnValidSession) {
+     }
+     mPowerAdvisor->enablePowerHintSession(true);
+     mPowerAdvisor->startPowerHintSession({1, 2, 3});
++    ON_CALL(*mMockPowerHintSession, sendHint).WillByDefault([] { return HalResult<void>::ok(); });
+     ON_CALL(*mMockPowerHintSession, updateTargetWorkDuration)
+             .WillByDefault(Return(testing::ByMove(HalResult<void>::ok())));
+ }
+@@ -872,6 +873,103 @@ TEST_F(PowerAdvisorTest, trackQueuedWorkloads) {
+     ASSERT_EQ(getQueuedWorkload(), ftl::Flags<Workload>());
+ }
+ 
++TEST_F(PowerAdvisorTest, clientEffectFallbackNeedsActualComposition) {
++    mPowerAdvisor->onBootFinished();
++    startPowerHintSession();
++    std::vector<DisplayId> displays{PhysicalDisplayId::fromPort(1), GpuVirtualDisplayId(0)};
++    mPowerAdvisor->setDisplays(displays);
++    mPowerAdvisor->setRequiresRenderEngine(displays[1], true);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(SessionHint::CPU_LOAD_UP))
++            .WillOnce(testing::Return(testing::ByMove(HalResult<void>::ok())));
++    mPowerAdvisor->setCommittedWorkload({});
++    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mMockPowerHintSession.get()));
++
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(_)).Times(0);
++    // No fallback while the transaction is still covered by the queue.
++    mPowerAdvisor->setQueuedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCommittedWorkload({});
++    mPowerAdvisor->setQueuedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCommittedWorkload(Workload::VISIBLE_REGION);
++    // The old client target is cached, the effect disappears, or the active
++    // display set changes. A disconnected display can still have timing data.
++    mPowerAdvisor->setRequiresRenderEngine(displays[1], false);
++    mPowerAdvisor->setCommittedWorkload({});
++    mPowerAdvisor->setRequiresRenderEngine(displays[1], true);
++    mPowerAdvisor->setCompositedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCommittedWorkload({});
++    displays.pop_back();
++    mPowerAdvisor->setDisplays(displays);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCommittedWorkload({});
++}
++
++TEST_F(PowerAdvisorTest, deferredClientRepaintNeedsOneHint) {
++    mPowerAdvisor->onBootFinished();
++    startPowerHintSession();
++    std::vector<DisplayId> displays{PhysicalDisplayId::fromPort(1)};
++    mPowerAdvisor->setDisplays(displays);
++    mPowerAdvisor->setRequiresRenderEngine(displays[0], true);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setQueuedWorkload(Workload::VISIBLE_REGION);
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(_)).Times(0);
++    mPowerAdvisor->setCommittedWorkload({});
++    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mMockPowerHintSession.get()));
++
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(SessionHint::CPU_LOAD_UP)).Times(1);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCommittedWorkload(Workload::VISIBLE_REGION);
++    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mMockPowerHintSession.get()));
++
++    // A newly added effect and a client repaint must not issue two hints.
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(SessionHint::CPU_LOAD_UP)).Times(1);
++    mPowerAdvisor->setCompositedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCommittedWorkload(Workload::EFFECTS);
++}
++
++TEST_F(PowerAdvisorTest, unchangedEffectsDoNotRaiseCpuLoad) {
++    mPowerAdvisor->onBootFinished();
++    startPowerHintSession();
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(_)).Times(0);
++
++    // A static effect can be present for every buffer update. Neither a
++    // buffer nor a geometry change adds that effect to the previous frame.
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCommittedWorkload({});
++    mPowerAdvisor->setCommittedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCommittedWorkload(Workload::EFFECTS);
++}
++
++TEST_F(PowerAdvisorTest, hintOnceWhenQueuedEffectActuallyCommits) {
++    mPowerAdvisor->onBootFinished();
++    startPowerHintSession();
++    mPowerAdvisor->setQueuedWorkload(Workload::EFFECTS);
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(SessionHint::CPU_LOAD_UP))
++            .WillOnce(testing::Return(testing::ByMove(HalResult<void>::ok())));
++    mPowerAdvisor->setCommittedWorkload(Workload::EFFECTS);
++    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mMockPowerHintSession.get()));
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(_)).Times(0);
++    mPowerAdvisor->setCommittedWorkload(Workload::EFFECTS);
++}
++
++TEST_F(PowerAdvisorTest, deferredAndReintroducedEffectsRaiseCpuLoad) {
++    mPowerAdvisor->onBootFinished();
++    startPowerHintSession();
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(_)).Times(0);
++    mPowerAdvisor->setQueuedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCommittedWorkload({});
++    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mMockPowerHintSession.get()));
++
++    EXPECT_CALL(*mMockPowerHintSession, sendHint(SessionHint::CPU_LOAD_UP))
++            .WillOnce(testing::Return(testing::ByMove(HalResult<void>::ok())))
++            .WillOnce(testing::Return(testing::ByMove(HalResult<void>::ok())));
++    mPowerAdvisor->setCommittedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCompositedWorkload(Workload::EFFECTS);
++    mPowerAdvisor->setCompositedWorkload(Workload::VISIBLE_REGION);
++    mPowerAdvisor->setCommittedWorkload(Workload::VISIBLE_REGION | Workload::EFFECTS);
++}
++
+ TEST_F(PowerAdvisorTest, trackCommittedWorkloads) {
+     // verify queued workloads are cleared after commit
+     mPowerAdvisor->setCommittedWorkload(Workload::SCREENSHOT | Workload::VISIBLE_REGION);
+diff --git a/services/surfaceflinger/tests/unittests/SchedulerTest.cpp b/services/surfaceflinger/tests/unittests/SchedulerTest.cpp
+index 6c9abe5c555ae3404cd40f2ccbd28bbd80befc01..64ee58061cd1d7e34cb48a38d7f57a5445eb252f 100644
+--- a/services/surfaceflinger/tests/unittests/SchedulerTest.cpp
++++ b/services/surfaceflinger/tests/unittests/SchedulerTest.cpp
+@@ -1498,6 +1498,34 @@ TEST_F(SchedulerTest, resyncAllDoNotAllow) FTL_FAKE_GUARD(kMainThreadContext) {
+     mScheduler->resyncAllToHardwareVsync(kAllowToEnable);
+ }
+ 
++TEST_F(SchedulerTest, passiveResyncPreservesPendingMode) FTL_FAKE_GUARD(kMainThreadContext) {
++    auto controller = std::make_unique<android::mock::VsyncController>();
++    auto& pending = *controller;
++    mScheduler->registerDisplay(kDisplayId2, ui::DisplayConnectionType::Internal,
++                                std::make_shared<RefreshRateSelector>(kDisplay2Modes,
++                                                                      kDisplay2Mode60->getId()),
++                                std::move(controller),
++                                std::make_shared<android::mock::VSyncTracker>());
++    mScheduler->setDisplayPowerMode(kDisplayId1, hal::PowerMode::ON);
++    mScheduler->setDisplayPowerMode(kDisplayId2, hal::PowerMode::ON);
++
++    // A transaction or Choreographer request after idle must not resync the
++    // controller back to the active mode while HWC is switching to the new one.
++    mScheduler->setModeChangePending(kDisplayId2, true);
++    EXPECT_CALL(pending, onDisplayModeChanged(kDisplay2Mode120, false)).Times(1);
++    mScheduler->resyncToHardwareVsync(kDisplayId2, true, kDisplay2Mode120.get());
++    mScheduler->disableHardwareVsync(kDisplayId1, false);
++    EXPECT_CALL(mScheduler->mockRequestHardwareVsync, Call(kDisplayId1, true)).Times(1);
++    mScheduler->resyncAllToHardwareVsync(false);
++    testing::Mock::VerifyAndClearExpectations(&pending);
++
++    // Forced recovery still runs. A dropped switch re-enables normal resync.
++    EXPECT_CALL(pending, onDisplayModeChanged(kDisplay2Mode60, false)).Times(2);
++    mScheduler->resyncAllToHardwareVsync(true);
++    mScheduler->setModeChangePending(kDisplayId2, false);
++    mScheduler->resyncAllToHardwareVsync(false);
++}
++
+ TEST_F(SchedulerTest, resyncAllSkipsOffDisplays) FTL_FAKE_GUARD(kMainThreadContext) {
+     // resyncAllToHardwareVsync will result in requesting hardware VSYNC on display 1, which is on,
+     // but not on display 2, which is off.
+diff --git a/services/surfaceflinger/tests/unittests/SurfaceFlinger_DisplayTransactionCommitTest.cpp b/services/surfaceflinger/tests/unittests/SurfaceFlinger_DisplayTransactionCommitTest.cpp
+index ffad4630672e8006a5fc3ee5972fab0dd1a24b65..a9b10557460e99688695a6694e28b8982eff37f6 100644
+--- a/services/surfaceflinger/tests/unittests/SurfaceFlinger_DisplayTransactionCommitTest.cpp
++++ b/services/surfaceflinger/tests/unittests/SurfaceFlinger_DisplayTransactionCommitTest.cpp
+@@ -91,13 +91,11 @@ void DisplayTransactionCommitTest::setupCommonCallExpectationsForConnectProcessi
+     Case::PerFrameMetadataSupport::setupComposerCallExpectations(this);
+ 
+     expectHotplugReceived<Case, true>(mEventThread);
+-    expectHotplugReceived<Case, true>(mSFEventThread);
+ }
+ 
+ template <typename Case>
+ void DisplayTransactionCommitTest::setupCommonCallExpectationsForDisconnectProcessing() {
+     expectHotplugReceived<Case, false>(mEventThread);
+-    expectHotplugReceived<Case, false>(mSFEventThread);
+ }
+ 
+ template <typename Case>
+diff --git a/services/surfaceflinger/tests/unittests/TestableSurfaceFlinger.h b/services/surfaceflinger/tests/unittests/TestableSurfaceFlinger.h
+index d84271630c56cc03cec1579f8d5ee77e1b0d33e0..cf2e9164ea2ba32d2c050511c153b2ad0b5bc742 100644
+--- a/services/surfaceflinger/tests/unittests/TestableSurfaceFlinger.h
++++ b/services/surfaceflinger/tests/unittests/TestableSurfaceFlinger.h
+@@ -140,6 +140,16 @@ struct MockSchedulerOptions {
+ 
+ class TestableSurfaceFlinger {
+ public:
++    static uint32_t transactionFlushFlag(const QueuedTransactionState& state) {
++        return SurfaceFlinger::transactionFlushFlag(state);
++    }
++
++    static bool canMergeIdleBoost(Duration wake, Duration present, Period oldPeriod,
++                                  Period newPeriod, uint32_t flags, bool allowLatePulse) {
++        return SurfaceFlinger::canMergeIdleBoost(wake, present, oldPeriod, newPeriod, flags,
++                                                allowLatePulse);
++    }
++
+     using HotplugEvent = SurfaceFlinger::HotplugEvent;
+ 
+     TestableSurfaceFlinger(sp<SurfaceFlinger> flinger = nullptr) : mFlinger(flinger) {
+@@ -387,7 +397,8 @@ public:
+                                const std::string& uniqueId,
+                                compositionengine::DisplayCreationArgsBuilder& builder) {
+         ftl::FakeGuard guard(mFlinger->mStateLock);
+-        return mFlinger->acquireVirtualDisplay(resolution, format, uniqueId, builder);
++        return mFlinger->acquireVirtualDisplay(resolution, format, uniqueId, builder,
++                                               /*canAllocateHwcForVDS=*/true);
+     }
+ 
+     auto destroyVirtualDisplay(const sp<IBinder>& displayToken) {
+@@ -517,6 +528,10 @@ public:
+         return FTL_FAKE_GUARD(kMainThreadContext, mFlinger->flushTransactionQueues());
+     }
+ 
++    void discardQueuedFrames() {
++        FTL_FAKE_GUARD(kMainThreadContext, mFlinger->mLayersWithQueuedFrames.clear());
++    }
++
+     auto onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) {
+         return mFlinger->onTransact(code, data, reply, flags);
+     }
+diff --git a/services/surfaceflinger/tests/unittests/TransactionApplicationTest.cpp b/services/surfaceflinger/tests/unittests/TransactionApplicationTest.cpp
+index 168f6573a667597bc2ff6f2dfa186960f72125c6..cf34cb7b56b9bb1a0bac08b34dc9bba55ee87b55 100644
+--- a/services/surfaceflinger/tests/unittests/TransactionApplicationTest.cpp
++++ b/services/surfaceflinger/tests/unittests/TransactionApplicationTest.cpp
+@@ -32,6 +32,7 @@
+ #include <renderengine/mock/RenderEngine.h>
+ #include <ui/MockFence.h>
+ #include <utils/String8.h>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "FrontEnd/TransactionHandler.h"
+@@ -48,6 +49,87 @@ using testing::Return;
+ 
+ using frontend::TransactionHandler;
+ 
++TEST(IdleBoostTest, leavesRoomForFirstFrameWithoutDelayingAnActiveTransaction) {
++    using namespace std::chrono_literals;
++    auto merge = TestableSurfaceFlinger::canMergeIdleBoost;
++    constexpr uint32_t votes = eIdleVoteFlushNeeded | eBoostVoteFlushNeeded;
++    EXPECT_TRUE(merge(14ms, 20ms, 33ms, 7ms, votes, false));
++    EXPECT_FALSE(merge(14ms - 1ns, 20ms, 33ms, 7ms, votes, true));
++    EXPECT_FALSE(merge(21ms, 20ms, 33ms, 7ms, votes, true));
++    for (uint32_t flag : {eTransactionNeeded, eTraversalNeeded, eDisplayTransactionNeeded,
++                          eTransformHintUpdateNeeded, eTransactionFlushNeeded, eInputInfoUpdateNeeded}) {
++        EXPECT_FALSE(merge(17ms, 24ms, 33ms, 7ms, votes | flag, true));
++        EXPECT_FALSE(merge(30ms, 36ms, 33ms, 7ms, votes | flag, true));
++    }
++}
++
++TEST(IdleBoostTest, limitsLatePulseToImminentHighRefreshTransitions) {
++    using namespace std::chrono_literals;
++    auto merge = TestableSurfaceFlinger::canMergeIdleBoost;
++    EXPECT_FALSE(merge(30ms, 37ms, 33ms, 7ms, 0, false));
++    EXPECT_TRUE(merge(30ms, 37ms, 33ms, 7ms, 0, true));
++    EXPECT_TRUE(merge(30ms, 36ms, 33ms, 8333333ns, eBoostVoteFlushNeeded, true));
++    EXPECT_FALSE(merge(30ms, 37ms + 1ns, 33ms, 7ms, 0, true));
++    EXPECT_FALSE(merge(33ms + 1ns, 36ms, 33ms, 7ms, 0, true));
++    EXPECT_FALSE(merge(30ms, 36ms, 33ms, 11ms, 0, true));
++}
++
++TEST(TransactionFlushFlagTest, distinguishesActiveAndIdleStandaloneVotes) {
++    QueuedTransactionState tx{};
++    tx.isAutoTimestamp = true;
++    tx.flags = ISurfaceComposer::eOneWay;
++    auto& layer = tx.states.emplace_back().state;
++    layer.what = layer_state_t::eFrameRateCategoryChanged;
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_NO_PREFERENCE;
++    EXPECT_EQ(eIdleVoteFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    EXPECT_FALSE(tx.isFrameActive());
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_HIGH_HINT;
++    EXPECT_EQ(eBoostVoteFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    EXPECT_TRUE(tx.isFrameActive());
++    layer.what = layer_state_t::eFrameRateChanged;
++    layer.frameRate = 144.f;
++    layer.frameRateCompatibility = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
++    EXPECT_EQ(eBoostVoteFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    EXPECT_TRUE(tx.isFrameActive());
++    layer.frameRate = 30.f;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    layer.frameRate = 60.f;
++    layer.frameRateCompatibility = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++}
++
++TEST(TransactionFlushFlagTest, preservesMixedAndOrderedTransactions) {
++    QueuedTransactionState tx{};
++    tx.isAutoTimestamp = true;
++    auto& layer = tx.states.emplace_back().state;
++    layer.what = layer_state_t::eFrameRateCategoryChanged;
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_HIGH_HINT;
++    EXPECT_EQ(eBoostVoteFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    layer.what |= layer_state_t::eBufferChanged;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_NO_PREFERENCE;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    layer.what = layer_state_t::eFrameRateCategoryChanged;
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_HIGH_HINT;
++    tx.isAutoTimestamp = false;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    tx.isAutoTimestamp = true;
++    tx.flags = ISurfaceComposer::eEarlyWakeupStart;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    tx.flags = 0;
++    tx.hasListenerCallbacks = true;
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    tx.hasListenerCallbacks = false;
++    tx.uncacheBufferIds.push_back(1);
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    tx.uncacheBufferIds.clear();
++    tx.displays.emplace_back();
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++    tx.displays.clear();
++    tx.states.emplace_back();
++    EXPECT_EQ(eTransactionFlushNeeded, TestableSurfaceFlinger::transactionFlushFlag(tx));
++}
++
+ constexpr nsecs_t TRANSACTION_TIMEOUT = s2ns(5);
+ class TransactionApplicationTest : public testing::Test {
+ public:
+@@ -204,6 +286,48 @@ public:
+     int mTransactionNumber = 0;
+ };
+ 
++static TransactionState idleFrameRateVote() {
++    TransactionState state;
++    state.mFlags = ISurfaceComposer::eOneWay;
++    auto& layer = state.mComposerStates.emplace_back().state;
++    layer.what = layer_state_t::eFrameRateCategoryChanged;
++    layer.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_NO_PREFERENCE;
++    return state;
++}
++
++TEST_F(TransactionApplicationTest, IdleFrameRateVoteStillSchedulesButDoesNotBoost) {
++    const auto token = sp<BBinder>::make();
++    auto advisor = std::make_unique<testing::NiceMock<adpf::mock::PowerAdvisor>>();
++    auto& power = *advisor;
++    mFlinger.setupPowerAdvisor(std::move(advisor));
++    EXPECT_CALL(power, notifyDisplayUpdateImminentAndCpuReset()).Times(0);
++    EXPECT_CALL(*mFlinger.scheduler(), scheduleFrame(_)).Times(1);
++    mFlinger.setTransactionState(idleFrameRateVote(), token);
++    mFlinger.setTransactionState(idleFrameRateVote(), token);
++    EXPECT_FALSE(mFlinger.getTransactionQueue().isEmpty());
++    testing::Mock::VerifyAndClearExpectations(&power);
++    testing::Mock::VerifyAndClearExpectations(mFlinger.scheduler());
++
++    // Activity arriving before the idle vote is consumed must still get
++    // a boost, even if subsequent transactions collapse into this frame.
++    EXPECT_CALL(power, notifyDisplayUpdateImminentAndCpuReset()).Times(1);
++    EXPECT_CALL(*mFlinger.scheduler(), scheduleFrame(_)).Times(testing::AtMost(1));
++    auto active = idleFrameRateVote();
++    active.mComposerStates.front().state.frameRateCategory = ANATIVEWINDOW_FRAME_RATE_CATEGORY_HIGH;
++    mFlinger.setTransactionState(std::move(active), token);
++    mFlinger.setTransactionState(idleFrameRateVote(), token);
++}
++
++TEST_F(TransactionApplicationTest, MixedIdleVoteAndVisibleChangeBoosts) {
++    auto advisor = std::make_unique<testing::NiceMock<adpf::mock::PowerAdvisor>>();
++    EXPECT_CALL(*advisor, notifyDisplayUpdateImminentAndCpuReset()).Times(1);
++    mFlinger.setupPowerAdvisor(std::move(advisor));
++    EXPECT_CALL(*mFlinger.scheduler(), scheduleFrame(_)).Times(1);
++    auto mixed = idleFrameRateVote();
++    mixed.mComposerStates.front().state.what |= layer_state_t::ePositionChanged;
++    mFlinger.setTransactionState(std::move(mixed), sp<BBinder>::make());
++}
++
+ TEST_F(TransactionApplicationTest, WaitForTransactionBarrierSignal) {
+     ASSERT_TRUE(mFlinger.getTransactionQueue().isEmpty());
+     EXPECT_CALL(*mFlinger.scheduler(), scheduleFrame(_)).Times(1);
+@@ -362,6 +486,10 @@ TEST_F(TransactionApplicationTest, ApplyTokensUseDifferentQueues) {
+     EXPECT_EQ(transactionQueues.at(applyToken1).size(), 1u);
+     // Transaction 2 has been dequeued.
+     EXPECT_FALSE(transactionQueues.contains(applyToken2));
++
++    // Release the pending handle and consume its destruction on the main thread.
++    mFlinger.getPendingTransactionQueue().clear();
++    mFlinger.updateLayerSnapshots(VsyncId{2}, 0, 0, /*transactionsFlushed=*/true, out);
+ }
+ 
+ class LatchUnsignaledTest : public TransactionApplicationTest {
+@@ -374,7 +502,13 @@ public:
+         }
+         mFlinger.getPendingTransactionQueue().clear();
+         mFlinger.commitTransactionsLocked(eTransactionMask);
+-        mFlinger.destroyAllLayerHandles();
++        // These tests exercise apply without composite, which normally
++        // drains mLayersWithQueuedFrames.
++        mFlinger.discardQueuedFrames();
++        // The last LayerHandle already queued onHandleDestroyed(). Consume it
++        // to release the legacy Layer and any buffer it holds before teardown.
++        bool unused;
++        mFlinger.updateLayerSnapshots(VsyncId{2}, 0, 0, /*transactionsFlushed=*/true, unused);
+     }
+ 
+     static sp<Fence> fence(Fence::Status status) {
+@@ -427,20 +561,23 @@ public:
+                               size_t expectedTransactionsPending) {
+         EXPECT_TRUE(mFlinger.getTransactionQueue().isEmpty());
+         EXPECT_EQ(0u, mFlinger.getPendingTransactionQueue().size());
+-        std::unordered_set<uint32_t> createdLayers;
+-        for (auto transaction : transactions) {
+-            for (auto& state : transaction.transactionState.mComposerStates) {
++        std::unordered_map<uint32_t, sp<IBinder>> handles;
++        for (const auto& transaction : transactions) {
++            for (const auto& state : transaction.transactionState.mComposerStates) {
+                 auto layerId = static_cast<uint32_t>(state.state.layerId);
+-                if (createdLayers.find(layerId) == createdLayers.end()) {
++                if (handles.try_emplace(layerId).second) {
+                     mFlinger.addLayer(layerId);
+-                    createdLayers.insert(layerId);
+                 }
+             }
+         }
+         bool unused;
+-        bool mustComposite = mFlinger.updateLayerSnapshots(VsyncId{1}, /*frameTimeNs=*/0,
+-                                                           /*expectedPresentTimeNs=*/0,
+-                                                           /*transactionsFlushed=*/true, unused);
++        mFlinger.updateLayerSnapshots(VsyncId{1}, 0, 0, /*transactionsFlushed=*/true, unused);
++        // Layer::getHandle() is single-use. Multiple transactions for a layer
++        // must refer to the same handle, including when flushed separately.
++        for (auto& [layerId, handle] : handles) {
++            handle = mFlinger.getLegacyLayer(layerId)->getHandle();
++            ASSERT_NE(nullptr, handle);
++        }
+ 
+         for (auto transaction : transactions) {
+             std::vector<ResolvedComposerState> resolvedStates;
+@@ -450,9 +587,8 @@ public:
+                 resolvedState.state = std::move(state.state);
+                 resolvedState.externalTexture =
+                         std::make_shared<FakeExternalTexture>(*resolvedState.state.bufferData);
+-                resolvedState.layerId = static_cast<uint32_t>(state.state.layerId);
+-                resolvedState.state.surface =
+-                        mFlinger.getLegacyLayer(resolvedState.layerId)->getHandle();
++                resolvedState.layerId = static_cast<uint32_t>(resolvedState.state.layerId);
++                resolvedState.state.surface = handles.at(resolvedState.layerId);
+                 resolvedStates.emplace_back(resolvedState);
+             }
+ 
+diff --git a/services/surfaceflinger/tests/unittests/VSyncPredictorTest.cpp b/services/surfaceflinger/tests/unittests/VSyncPredictorTest.cpp
+index 2082de5f17692902afb8ca8052db19e3dc605491..2810337c330ca5f06f0c9c9e126bc19d2c3ad0c2 100644
+--- a/services/surfaceflinger/tests/unittests/VSyncPredictorTest.cpp
++++ b/services/surfaceflinger/tests/unittests/VSyncPredictorTest.cpp
+@@ -148,6 +148,114 @@ struct VSyncPredictorTest : testing::Test {
+                            kMinimumSamplesForPrediction, kOutlierTolerancePercent};
+ };
+ 
++TEST_F(VSyncPredictorTest, sameModeWithFittedClockSkew) {
++    const auto measuredPeriod = mPeriod - 1;
++    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
++        ASSERT_TRUE(tracker.addVsyncTimestamp(mNow += measuredPeriod));
++    }
++    ASSERT_NE(tracker.currentPeriod(), mPeriod);
++    EXPECT_TRUE(tracker.isCurrentMode(displayMode(mPeriod)));
++}
++
++TEST_F(VSyncPredictorTest, modeIdentityIncludesNominalRateAndDisplay) {
++    ASSERT_TRUE(tracker.isCurrentMode(mMode));
++    EXPECT_FALSE(tracker.isCurrentMode(displayMode(mPeriod * 2)));
++    auto other = createDisplayMode(DisplayModeId(0), Fps::fromPeriodNsecs(mPeriod),
++                                   /*group=*/0, ui::Size(1920, 1080),
++                                   PhysicalDisplayId::fromPort(43u));
++    EXPECT_FALSE(tracker.isCurrentMode(ftl::as_non_null(other)));
++}
++
++TEST_F(VSyncPredictorTest, stableFixedClockAnchorsSyntheticVsyncUntilFirstNewSample) {
++    constexpr nsecs_t nominal = 10'000'000;
++    constexpr nsecs_t measured = nominal + 9'000;
++    tracker.setDisplayModePtr(displayMode(nominal));
++    // The first interval at the mode switch is longer than subsequent intervals.
++    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
++        ASSERT_TRUE(tracker.addVsyncTimestamp(mNow += measured + (i == 1 ? 45'000 : 0)));
++    }
++    const auto pulse = mNow + 640 * measured;
++    mClock->setNow(pulse - measured / 2);
++    tracker.resetModel();
++    ASSERT_TRUE(tracker.needsMoreSamples());
++    EXPECT_EQ(nominal, tracker.currentPeriod());
++    EXPECT_EQ(0, tracker.getModelAccuracy(pulse).modelErrorNs);
++    EXPECT_EQ(pulse, tracker.nextAnticipatedVSyncTimeFrom(mClock->now()));
++
++    // The first new signal supersedes the synthetic phase immediately.
++    ASSERT_TRUE(tracker.addVsyncTimestamp(pulse + 1'000'000));
++    EXPECT_EQ(0, tracker.getModelAccuracy(pulse + 1'000'000 + nominal).modelErrorNs);
++}
++
++TEST_F(VSyncPredictorTest, unstableOrStaleClockUsesNominalTimebaseAfterReset) {
++    constexpr nsecs_t nominal = 10'000'000;
++    constexpr nsecs_t measured = nominal + 8'000;
++    for (int scenario = 0; scenario < 6; ++scenario) {
++        SCOPED_TRACE(scenario);
++        tracker.setDisplayModePtr(displayMode(nominal));
++        const size_t n = scenario == 0 ? 4 : kHistorySize + 3;
++        for (size_t i = 0; i < n; ++i) {
++            const nsecs_t step = scenario == 1 && i == n - 2 ? measured + 75'000
++                    : scenario == 2 ? nominal + 200'000 : measured;
++            ASSERT_TRUE(tracker.addVsyncTimestamp(mNow += step));
++        }
++        if (scenario == 3) {
++            ASSERT_FALSE(tracker.addVsyncTimestamp(mNow += nominal / 2));
++        }
++        const auto pulses = scenario == 4 ? 2'500 : scenario == 5 ? 2 : 512;
++        const auto pulse = mNow + pulses * nominal;
++        mClock->setNow(pulse - nominal / 2);
++        tracker.resetModel();
++        EXPECT_EQ(0, tracker.getModelAccuracy(pulse).modelErrorNs);
++        mNow = pulse;
++    }
++}
++
++TEST_F(VSyncPredictorTest, wrappedHistoryUsesNewestIntervalsAndModeSwitchClearsPhase) {
++    constexpr nsecs_t nominal = 10'000'000;
++    constexpr nsecs_t measured = nominal - 6'000;
++    tracker.setDisplayModePtr(displayMode(nominal));
++    for (size_t i = 0; i < kHistorySize + 2; ++i) {
++        ASSERT_TRUE(tracker.addVsyncTimestamp(mNow += i < 5 ? nominal : measured));
++    }
++    mClock->setNow(mNow + 300 * measured);
++    tracker.resetModel();
++    EXPECT_EQ(0, tracker.getModelAccuracy(mNow + 301 * measured).modelErrorNs);
++    tracker.setDisplayModePtr(displayMode(2 * nominal));
++    EXPECT_EQ(0, tracker.getModelAccuracy(mNow + 151 * 2 * nominal).modelErrorNs);
++}
++
++TEST_F(VSyncPredictorTest, variableRefreshDoesNotProjectOldCadenceAcrossIdle) {
++    constexpr nsecs_t nominal = 10'000'000;
++    constexpr nsecs_t measured = nominal + 8'000;
++    hal::VrrConfig vrrConfig{.minFrameIntervalNs = 2 * nominal};
++    auto mode = ftl::as_non_null(createVrrDisplayMode(DisplayModeId(0),
++                                                     Fps::fromPeriodNsecs(nominal), vrrConfig));
++    VSyncPredictor vrr{std::make_unique<ClockWrapper>(mClock), mode, kHistorySize,
++                       kMinimumSamplesForPrediction, kOutlierTolerancePercent};
++    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
++        ASSERT_TRUE(vrr.addVsyncTimestamp(mNow += measured));
++    }
++    const auto pulse = mNow + 480 * nominal;
++    mClock->setNow(pulse - nominal / 2);
++    vrr.resetModel();
++    EXPECT_TRUE(vrr.needsMoreSamples());
++    EXPECT_EQ(0, vrr.getModelAccuracy(pulse).modelErrorNs);
++}
++
++TEST_F(VSyncPredictorTest, skippedHardwarePulseInvalidatesSyntheticCadence) {
++    constexpr nsecs_t nominal = 10'000'000;
++    constexpr nsecs_t measured = nominal - 7'000;
++    tracker.setDisplayModePtr(displayMode(nominal));
++    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
++        ASSERT_TRUE(tracker.addVsyncTimestamp(mNow += i == 3 ? 2 * measured : measured));
++    }
++    const auto pulse = mNow + 480 * nominal;
++    mClock->setNow(pulse - nominal / 2);
++    tracker.resetModel();
++    EXPECT_EQ(0, tracker.getModelAccuracy(pulse).modelErrorNs);
++}
++
+ TEST_F(VSyncPredictorTest, reportsAnticipatedPeriod) {
+     auto model = tracker.getVSyncPredictionModel();
+ 
+diff --git a/services/surfaceflinger/tests/unittests/VSyncReactorTest.cpp b/services/surfaceflinger/tests/unittests/VSyncReactorTest.cpp
+index 5c2b24135b06c9c27272b5191b204437f1b20264..c6d80b3a35b3cedd4afaf2440a554d14cde053ae 100644
+--- a/services/surfaceflinger/tests/unittests/VSyncReactorTest.cpp
++++ b/services/surfaceflinger/tests/unittests/VSyncReactorTest.cpp
+@@ -135,6 +135,44 @@ protected:
+     VSyncReactor mReactor;
+ };
+ 
++TEST_F(VSyncReactorTest, pendingFenceCannotStopResyncBeforeFirstHardwarePulse) {
++    EXPECT_CALL(*mMockTracker, resetModel());
++    ON_CALL(*mMockTracker, needsMoreSamples()).WillByDefault(Return(true));
++    mReactor.resetModel();
++    EXPECT_TRUE(mReactor.addPresentFence(generatePendingFence()));
++
++    bool flushed = false;
++    ON_CALL(*mMockTracker, needsMoreSamples()).WillByDefault(Return(false));
++    EXPECT_FALSE(mReactor.addHwVsyncTimestamp(period, std::nullopt, &flushed,
++                                              VsyncTimeSource::HwVsyncCallback));
++    EXPECT_FALSE(mReactor.addPresentFence(generatePendingFence()));
++}
++
++TEST_F(VSyncReactorTest, sameModeResyncKeepsSamplingUntilTrackerHasEnoughPulses) {
++    auto mode = displayMode(period);
++    ON_CALL(*mMockTracker, isCurrentMode(mode)).WillByDefault(Return(true));
++    ON_CALL(*mMockTracker, needsMoreSamples()).WillByDefault(Return(true));
++    bool flushed = false;
++    ASSERT_TRUE(mReactor.addHwVsyncTimestamp(period, std::nullopt, &flushed,
++                                             VsyncTimeSource::HwVsyncCallback));
++
++    // A second transaction asks for a resync while the first one is learning.
++    mReactor.onDisplayModeChanged(mode, /*force=*/false);
++    EXPECT_TRUE(mReactor.addPresentFence(generatePendingFence()));
++    ON_CALL(*mMockTracker, needsMoreSamples()).WillByDefault(Return(false));
++    EXPECT_FALSE(mReactor.addHwVsyncTimestamp(2 * period, std::nullopt, &flushed,
++                                              VsyncTimeSource::HwVsyncCallback));
++    EXPECT_FALSE(mReactor.addPresentFence(generatePendingFence()));
++}
++
++TEST_F(VSyncReactorTest, sameCalibratedModeDoesNotKeepHardwareVsyncOn) {
++    auto mode = displayMode(period);
++    ON_CALL(*mMockTracker, isCurrentMode(mode)).WillByDefault(Return(true));
++    ON_CALL(*mMockTracker, needsMoreSamples()).WillByDefault(Return(false));
++    mReactor.onDisplayModeChanged(mode, /*force=*/false);
++    EXPECT_FALSE(mReactor.addPresentFence(generatePendingFence()));
++}
++
+ TEST_F(VSyncReactorTest, addingNullFenceCheck) {
+     EXPECT_FALSE(mReactor.addPresentFence(nullptr));
+ }
+@@ -525,6 +563,73 @@ TEST_F(VSyncReactorTest, periodChangeWithGivenVsyncPeriod) {
+     EXPECT_FALSE(mReactor.addPresentFence(generateSignalledFenceWithTime(0)));
+ }
+ 
++TEST_F(VSyncReactorTest, idleTimerRequiresAPreviousTimestampEvenWithAComposerPeriod) {
++    VSyncReactor reactor(DEFAULT_DISPLAY_ID, std::make_unique<ClockWrapper>(mMockClock),
++                         *mMockTracker, kPendingLimit, true /* supportKernelIdleTimer */);
++    bool flushed = true;
++    reactor.onDisplayModeChanged(displayMode(period), false);
++    EXPECT_TRUE(reactor.addHwVsyncTimestamp(period, period, &flushed,
++                                            VsyncTimeSource::HwVsyncCallback));
++    EXPECT_FALSE(flushed);
++    EXPECT_FALSE(reactor.addHwVsyncTimestamp(2 * period, period, &flushed,
++                                             VsyncTimeSource::HwVsyncCallback));
++    EXPECT_TRUE(flushed);
++}
++
++TEST_F(VSyncReactorTest, fixedRateBoostCanUseTwoPulsesWhileComposerStillReportsIdle) {
++    constexpr nsecs_t idle = 33'333'333;
++    constexpr nsecs_t fast = 6'944'444;
++    ON_CALL(*mMockTracker, currentPeriod()).WillByDefault(Return(idle));
++    const auto mode = displayMode(fast);
++    mReactor.onDisplayModeChanged(mode, false);
++    bool flushed = true;
++    EXPECT_CALL(*mMockTracker, setDisplayModePtr(DisplayModeMatcher(mode))).Times(1);
++    EXPECT_TRUE(
++            mReactor.addHwVsyncTimestamp(idle, idle, &flushed, VsyncTimeSource::HwVsyncCallback));
++    EXPECT_FALSE(flushed);
++    EXPECT_FALSE(mReactor.addHwVsyncTimestamp(idle + fast - 60'000, idle, &flushed,
++                                              VsyncTimeSource::HwVsyncCallback));
++    EXPECT_TRUE(flushed);
++}
++
++TEST_F(VSyncReactorTest, queriesUnrelatedPeriodsAndMissingPulsesCannotConfirmIdleBoost) {
++    constexpr nsecs_t idle = 33'333'333;
++    constexpr nsecs_t fast = 6'944'444;
++    ON_CALL(*mMockTracker, currentPeriod()).WillByDefault(Return(idle));
++    mReactor.onDisplayModeChanged(displayMode(fast), false);
++    bool flushed = true;
++    EXPECT_CALL(*mMockTracker, setDisplayModePtr(_)).Times(0);
++    const auto check = [&](nsecs_t time, nsecs_t reported, VsyncTimeSource source) {
++        EXPECT_TRUE(mReactor.addHwVsyncTimestamp(time, reported, &flushed, source));
++        EXPECT_FALSE(flushed);
++    };
++    check(idle, idle, VsyncTimeSource::HwVsyncCallback);
++    check(idle + fast, idle, VsyncTimeSource::HwVsyncQuery);
++    check(idle + 2 * fast, idle, VsyncTimeSource::HwVsyncCallback);
++    check(idle + 4 * fast, idle, VsyncTimeSource::HwVsyncCallback);
++    check(idle + 5 * fast, 16'666'666, VsyncTimeSource::HwVsyncCallback);
++    check(idle + 6 * fast + 500'000, idle, VsyncTimeSource::HwVsyncCallback);
++}
++
++TEST_F(VSyncReactorTest, idleBoostDoesNotInferVrrPeriod) {
++    constexpr nsecs_t idle = 33'333'333;
++    constexpr nsecs_t fast = 6'944'444;
++    ON_CALL(*mMockTracker, currentPeriod()).WillByDefault(Return(idle));
++    hal::VrrConfig config;
++    config.minFrameIntervalNs = fast;
++    const auto mode = ftl::as_non_null(
++            mock::createVrrDisplayMode(DisplayModeId(0), Fps::fromPeriodNsecs(fast), config, 0,
++                                       mock::kResolution1080p, DEFAULT_DISPLAY_ID));
++    mReactor.onDisplayModeChanged(mode, false);
++    bool flushed = true;
++    EXPECT_CALL(*mMockTracker, setDisplayModePtr(_)).Times(0);
++    EXPECT_TRUE(
++            mReactor.addHwVsyncTimestamp(idle, idle, &flushed, VsyncTimeSource::HwVsyncCallback));
++    EXPECT_TRUE(mReactor.addHwVsyncTimestamp(idle + fast, idle, &flushed,
++                                             VsyncTimeSource::HwVsyncCallback));
++    EXPECT_FALSE(flushed);
++}
++
+ TEST_F(VSyncReactorTest, periodIsMeasuredIfIgnoringComposer) {
+     // Create a reactor which supports the kernel idle timer
+     auto idleReactor =

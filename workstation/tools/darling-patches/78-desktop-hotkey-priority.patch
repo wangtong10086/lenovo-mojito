@@ -1,0 +1,179 @@
+diff --git a/AppKit/NSMenu.subproj/NSMenuItem.m b/AppKit/NSMenu.subproj/NSMenuItem.m
+--- a/AppKit/NSMenu.subproj/NSMenuItem.m
++++ b/AppKit/NSMenu.subproj/NSMenuItem.m
+@@ -640,6 +640,27 @@
+     if (![lower isEqualToString:key]) flags |= NSShiftKeyMask;
+     unsigned chord = MojitoResolve(table, action ? sel_getName(action) : NULL,
+                                   (flags >> 17) & 15, key.length ? [lower characterAtIndex:0] : 0);
++    // Resolve explicit sibling shortcuts ahead of translated fallbacks.
++    // Avoid recursion into the display title or the menu's action dispatch.
++    unsigned rank = MojitoBindingRank((flags >> 17) & 15);
++    if (chord && rank && (chord >> 16) == (MojitoCtrl | MojitoAlt | ((flags >> 17) & MojitoShift))) {
++        for (NSMenuItem *other in [[self menu] itemArray]) {
++            if (other == self || [other isHidden]) continue;
++            NSString *equivalent = [other keyEquivalent];
++            if ([equivalent length] != 1) continue;
++            NSString *candidate = [equivalent lowercaseString];
++            if (![candidate isEqualToString:lower]) continue;
++            unsigned mods = ([other keyEquivalentModifierMask] >> 17) & 15;
++            if (![equivalent isEqualToString:candidate]) mods |= MojitoShift;
++            if (MojitoBindingRank(mods) >= rank) continue;
++            SEL otherAction = [other action];
++            if (MojitoResolve(table, otherAction ? sel_getName(otherAction) : NULL, mods,
++                              [candidate characterAtIndex:0]) == chord) {
++                chord = 0;
++                break;
++            }
++        }
++    }
+     *mask = (NSUInteger)(chord >> 16) << 17;
+     unichar c = chord & 0xffff;
+     return c ? [NSString stringWithCharacters:&c length:1] : @"";
+diff --git a/CoreGraphics/Wayland.backend/CGSConnectionWayland.m b/CoreGraphics/Wayland.backend/CGSConnectionWayland.m
+--- a/CoreGraphics/Wayland.backend/CGSConnectionWayland.m
++++ b/CoreGraphics/Wayland.backend/CGSConnectionWayland.m
+@@ -2257,6 +2257,36 @@
+ 
+ #pragma mark - Hot keys
+ 
++#include "../../MojitoShortcuts.h"
++
++static CGEventFlags translatedHotkeyFlags(CGEventFlags flags) {
++    unsigned mods = (unsigned)((flags & kHotKeyModifierMask) >> 17);
++    return (flags & ~kHotKeyModifierMask) | ((CGEventFlags)MojitoDesktopModifiers(mods) << 17);
++}
++
++static CGEventFlags desktopHotkeyFlags(CGEventFlags flags) {
++    return (flags & kCGEventFlagMaskCommand) && MojitoShortcuts() ? translatedHotkeyFlags(flags) : flags;
++}
++
++// Resolve the winner before updating the portal. This also removes a stale
++// translated binding when a client subsequently registers the exact chord.
++// The caller owns the registration lock.
++static CGSWaylandHotKeyEntry *desktopHotkeyWinner(NSArray *entries, CGKeyCode key, CGEventFlags flags) {
++    CGSWaylandHotKeyEntry *best = nil;
++    unsigned rank = 3;
++    for (CGSWaylandHotKeyEntry *entry in entries) {
++        if (!entry->enabled || key != entry->virtualKey || translatedHotkeyFlags(entry->flags) != flags)
++            continue;
++        unsigned priority = MojitoBindingRank((unsigned)(entry->flags >> 17));
++        if (priority < rank) {
++            best = entry;
++            rank = priority;
++            if (!rank) break;
++        }
++    }
++    return best;
++}
++
+ // Wayland has no request to grab a key for the whole session. Each registered hot key is therefore
+ // offered to the xdg-desktop-portal GlobalShortcuts interface (CGSWaylandPortalShortcuts), which lets
+ // the desktop bind it globally after the user confirms it. While a portal session has not bound a
+@@ -2355,6 +2385,12 @@
+     if (atomic_load(&_hotKeyOperatingMode) != 0)
+         return nil;
+     @synchronized(self) {
++        if ([_hotKeys count] && MojitoShortcuts()) {
++            CGSWaylandHotKeyEntry *winner = desktopHotkeyWinner(_hotKeys, keyCode, flags & kHotKeyModifierMask);
++            if (!winner || [self isHotKeyBoundToPortalWithUID: winner->uid])
++                return nil;
++            return [NSArray arrayWithObject: [NSNumber numberWithInt: winner->uid]];
++        }
+         for (CGSWaylandHotKeyEntry *entry in _hotKeys) {
+             if (entry->enabled && entry->virtualKey == keyCode && entry->flags == (flags & kHotKeyModifierMask)
+                     && ![self isHotKeyBoundToPortalWithUID: entry->uid]) {
+@@ -2412,8 +2448,11 @@
+     if (atomic_load(&_hotKeyOperatingMode) != 0)
+         return result;
+     @synchronized(self) {
++        BOOL desktop = [_hotKeys count] && MojitoShortcuts() != NULL;
+         for (CGSWaylandHotKeyEntry *entry in _hotKeys) {
+             if (!entry->enabled)
++                continue;
++            if (desktop && desktopHotkeyWinner(_hotKeys, entry->virtualKey, translatedHotkeyFlags(entry->flags)) != entry)
+                 continue;
+             [result addObject: [NSDictionary dictionaryWithObjectsAndKeys:
+                                 [NSNumber numberWithInt: entry->uid], @"uid",
+@@ -2441,14 +2480,6 @@
+     }
+     [self postHotKeyEventForUID: uid pressed: pressed flags: flags location: CGPointZero
+                            time: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
+-}
+-
+-#include "../../MojitoShortcuts.h"
+-
+-static CGEventFlags desktopHotkeyFlags(CGEventFlags flags) {
+-    if ((flags & kCGEventFlagMaskCommand) && !(flags & kCGEventFlagMaskControl) && MojitoShortcuts())
+-        return (flags & ~kCGEventFlagMaskCommand) | kCGEventFlagMaskControl;
+-    return flags;
+ }
+ 
+ - (NSString *) portalTriggerForKeyCode: (CGKeyCode) keyCode flags: (CGEventFlags) flags {
+diff --git a/CoreGraphics/Wayland.backend/CGSWaylandKeyboard.m b/CoreGraphics/Wayland.backend/CGSWaylandKeyboard.m
+--- a/CoreGraphics/Wayland.backend/CGSWaylandKeyboard.m
++++ b/CoreGraphics/Wayland.backend/CGSWaylandKeyboard.m
+@@ -437,12 +437,22 @@
+ - (void) postHotKeyEventForUIDs: (NSArray *) uids pressed: (BOOL) pressed {
+     // The pointer is not known to a Wayland client outside its own surfaces (see -[CGSConnectionWayland
+     // mouseLocation]), so the event has no useful location.
+-    for (NSNumber *uid in uids)
++    for (NSNumber *uid in uids) {
++        // The application registered Carbon modifiers. Mirror the portal's
++        // event even when global registration is unavailable or disabled.
++        CGEventFlags flags = (CGEventFlags)([self modifierFlags] & kHotKeyEventFlagsMask);
++        CGEventFlags original = 0;
++        if ([_connection getHotKeyWithUID: [uid intValue] keyCode: NULL flags: &original]) {
++            const CGEventFlags mask = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
++                    kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
++            flags = (flags & ~mask) | (original & mask);
++        }
+         [_connection postHotKeyEventForUID: [uid intValue]
+                                    pressed: pressed
+-                                     flags: (CGEventFlags) ([self modifierFlags] & kHotKeyEventFlagsMask)
++                                     flags: flags
+                                   location: CGPointZero
+                                       time: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
++    }
+ }
+ 
+ // A key that selected hot keys when it went down is not delivered as a key: its release is reported to
+diff --git a/MojitoShortcuts.h b/MojitoShortcuts.h
+--- a/MojitoShortcuts.h
++++ b/MojitoShortcuts.h
+@@ -80,6 +80,24 @@
+     }
+ }
+ 
++// Keep the physical event and Carbon registration untouched. Translate only
++// the chord used for desktop dispatch. A fourth modifier cannot replace Alt.
++static inline unsigned MojitoDesktopModifiers(unsigned mods)
++{
++    if (!(mods & MojitoMeta)) return mods;
++    if (!(mods & MojitoCtrl)) return (mods & ~MojitoMeta) | MojitoCtrl;
++    if (!(mods & MojitoAlt)) return (mods & ~MojitoMeta) | MojitoAlt;
++    return mods;
++}
++
++// An explicit Linux binding wins over a translated one. A standard Command
++// conversion has precedence over the Control + Command fallback.
++static inline unsigned MojitoBindingRank(unsigned mods)
++{
++    if (mods == MojitoDesktopModifiers(mods)) return 0;
++    return (mods & MojitoCtrl) ? 2 : 1;
++}
++
+ // Zero means unbound. Preserve custom Ctrl chords unless they collide with
+ // a standard action. Never collapse a two-modifier Cmd+Ctrl chord to Ctrl.
+ static inline unsigned MojitoResolve(const struct MojitoBindings *table, const char *selector,
+@@ -99,9 +117,8 @@
+     if (standard) {
+         flags = standard->mods;
+         key = standard->key;
+-    } else if (flags & MojitoMeta) {
+-        if (flags & MojitoCtrl) return 0;
+-        flags = (flags & ~MojitoMeta) | MojitoCtrl;
++    } else {
++        flags = MojitoDesktopModifiers(flags);
+     }
+     if (!key) return 0;
+     for (int i = 0; i < table->n; ++i) {

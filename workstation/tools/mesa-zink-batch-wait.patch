@@ -1,0 +1,723 @@
+Synchronize shared batch waits across GL contexts and OpenCL queues. (Mesa MIT)
+Publish recording, submission and retirement through one atomic value.
+Never interpret retirement of a foreign batch as a local flush request.
+
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -587,7 +587,9 @@
+  * - when tracking is removed (IFF: BO usage == tracking, i.e., this is the last batch that a BO was active on)
+  */
+ struct zink_batch_usage {
+-   uint32_t usage;
++   /* 0 = retired, ZINK_BATCH_RECORDING = pending, otherwise a timeline ID.
++    * Read this as one value: the fence thread can retire it during a map. */
++   uint64_t timeline;
+     /* this is a monotonic int used to disambiguate internal fences from their tc fence references AND
+      * to disambiguate zink_bo usage when batches are reused
+      *
+@@ -596,10 +598,10 @@
+    uint32_t submit_count;
+    cnd_t flush;
+    mtx_t mtx;
+-   bool unflushed;
+ };
+
+ struct zink_bo_usage {
++   uint32_t sequence;
+    uint32_t submit_count;
+    struct zink_batch_usage *u;
+ };
+--- a/src/gallium/drivers/zink/zink_batch.h
++++ b/src/gallium/drivers/zink/zink_batch.h
+@@ -83,22 +83,38 @@
+ void
+ debug_describe_zink_batch_state(char *buf, const struct zink_batch_state *ptr);
+
++/* Batch IDs are nonzero uint32_t values, including UINT32_MAX. */
++#define ZINK_BATCH_RECORDING UINT64_MAX
++
++static ALWAYS_INLINE uint64_t
++zink_batch_usage_value(const struct zink_batch_usage *u)
++{
++   return u ? __atomic_load_n(&u->timeline, __ATOMIC_ACQUIRE) : 0;
++}
++
++static ALWAYS_INLINE uint32_t
++zink_batch_generation(const struct zink_batch_usage *u)
++{
++   return __atomic_load_n(&u->submit_count, __ATOMIC_ACQUIRE);
++}
++
+ static ALWAYS_INLINE bool
+ zink_batch_usage_is_unflushed(const struct zink_batch_usage *u)
+ {
+-   return u && u->unflushed;
++   return zink_batch_usage_value(u) == ZINK_BATCH_RECORDING;
+ }
+
+ static ALWAYS_INLINE void
+ zink_batch_usage_unset(struct zink_batch_usage **u, struct zink_batch_state *bs)
+ {
+-   (void)p_atomic_cmpxchg((uintptr_t *)u, (uintptr_t)&bs->usage, (uintptr_t)NULL);
++   struct zink_batch_usage *expected = &bs->usage;
++   __atomic_compare_exchange_n(u, &expected, NULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+ }
+
+ static ALWAYS_INLINE void
+ zink_batch_usage_set(struct zink_batch_usage **u, struct zink_batch_state *bs)
+ {
+-   *u = &bs->usage;
++   __atomic_store_n(u, &bs->usage, __ATOMIC_RELEASE);
+ }
+
+ static ALWAYS_INLINE bool
+@@ -110,7 +126,7 @@
+ static ALWAYS_INLINE bool
+ zink_batch_usage_exists(const struct zink_batch_usage *u)
+ {
+-   return u && (u->usage || u->unflushed);
++   return zink_batch_usage_value(u) != 0;
+ }
+
+ static ALWAYS_INLINE void
+@@ -132,7 +148,7 @@
+ bool
+ zink_batch_usage_check_completion(struct zink_context *ctx, const struct zink_batch_usage *u);
+
+-bool
++uint64_t
+ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usage *u, unsigned submit_count, bool trywait);
+
+ void
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -143,15 +143,25 @@
+
+    /* only increment batch generation if previously in-use to avoid false detection of batch completion */
+    if (bs->fence.submitted)
+-      bs->usage.submit_count++;
++      __atomic_add_fetch(&bs->usage.submit_count, 1, __ATOMIC_RELEASE);
+    /* only reset submitted here so that tc fence desync can pick up the 'completed' flag
+     * before the state is reused
+     */
+-   bs->fence.submitted = false;
++   p_atomic_set(&bs->fence.submitted, false);
+    if (bs->fence.batch_id)
+       zink_screen_update_last_finished(screen, bs->fence.batch_id);
+    bs->fence.batch_id = 0;
+-   bs->usage.usage = 0;
++   if (unlikely(zink_batch_usage_is_unflushed(&bs->usage))) {
++      /* A context may discard an empty recording without queueing it.
++       * Retire both generation steps and release foreign waiters. */
++      mtx_lock(&bs->usage.mtx);
++      __atomic_store_n(&bs->usage.timeline, 0, __ATOMIC_RELEASE);
++      __atomic_add_fetch(&bs->usage.submit_count, 2, __ATOMIC_RELEASE);
++      cnd_broadcast(&bs->usage.flush);
++      mtx_unlock(&bs->usage.mtx);
++   } else {
++      __atomic_store_n(&bs->usage.timeline, 0, __ATOMIC_RELEASE);
++   }
+    bs->next = NULL;
+    bs->last_added_obj = NULL;
+
+@@ -545,7 +555,7 @@
+    struct zink_batch_state *bs = ctx->bs;
+
+    bs->ctx = ctx;
+-   bs->usage.unflushed = true;
++   __atomic_store_n(&bs->usage.timeline, ZINK_BATCH_RECORDING, __ATOMIC_RELEASE);
+
+    VkCommandBufferBeginInfo cbbi = {0};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+@@ -623,9 +633,9 @@
+    } else if (bs->ctx->batch_states_count > 5000) {
+       /* throttle in case something crazy is happening */
+       zink_screen_timeline_wait(screen, bs->fence.batch_id - 2500, OS_TIMEOUT_INFINITE);
+-   } else if (screen->curr_batch - screen->last_finished > 5) {
++   } else if (p_atomic_read(&screen->curr_batch) - zink_screen_last_finished(screen) > 5) {
+       /* try to avoid ooming by regularly checking for batch completion */
+-      zink_screen_timeline_wait(screen, screen->last_finished + 1, 0);
++      zink_screen_timeline_wait(screen, zink_screen_last_finished(screen) + 1, 0);
+    }
+ }
+
+@@ -650,13 +660,7 @@
+    VkSubmitInfo si[ZINK_SUBMIT_MAX] = {0};
+    VkSubmitInfo *submit = si;
+    int num_si = ZINK_SUBMIT_MAX;
+-   while (!bs->fence.batch_id)
+-      bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+-   bs->usage.usage = bs->fence.batch_id;
+-   assert(bs->usage.usage);
+-   bs->usage.unflushed = false;
+-
+-   uint64_t batch_id = bs->fence.batch_id;
++   uint64_t batch_id = 0;
+    /* first submit is just for acquire waits since they have a separate array */
+    for (unsigned i = 0; i < ARRAY_SIZE(si); i++)
+       si[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+@@ -742,7 +746,7 @@
+    tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    si[ZINK_SUBMIT_SIGNAL_INTERNAL].pNext = &tsi;
+    tsi.pSignalSemaphoreValues = signal_values;
+-   signal_values[si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount] = batch_id;
++   const unsigned timeline_index = si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount;
+    signals[si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount++] = screen->sem;
+    tsi.signalSemaphoreValueCount = si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount;
+
+@@ -815,6 +819,12 @@
+    }
+
+    simple_mtx_lock(screen->queue_lock);
++   /* For direct submission multiple contexts can reach this point in
++    * parallel. Assign timeline values in actual queue order. */
++   while (!batch_id)
++      batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
++   bs->fence.batch_id = batch_id;
++   signal_values[timeline_index] = batch_id;
+    VRAM_ALLOC_LOOP(result,
+       VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE),
+       if (result != VK_SUCCESS) {
+@@ -841,9 +851,14 @@
+    if (bs->sparse_semaphore)
+       (void)util_dynarray_pop(&bs->acquires, VkSemaphore);
+
+-   bs->usage.submit_count++;
+ end:
++   /* Only expose a timeline value after vkQueueSubmit. Use the same
++    * mutex as the predicate loop so a reader cannot miss publication. */
++   mtx_lock(&bs->usage.mtx);
++   __atomic_store_n(&bs->usage.timeline, bs->is_device_lost ? 0 : batch_id, __ATOMIC_RELEASE);
++   __atomic_add_fetch(&bs->usage.submit_count, 1, __ATOMIC_RELEASE);
+    cnd_broadcast(&bs->usage.flush);
++   mtx_unlock(&bs->usage.mtx);
+
+    post_submit(bs, screen);
+
+@@ -1161,73 +1176,65 @@
+ bool
+ zink_screen_usage_check_completion(struct zink_screen *screen, const struct zink_batch_usage *u)
+ {
+-   if (!zink_batch_usage_exists(u))
+-      return true;
+-   if (zink_batch_usage_is_unflushed(u))
+-      return false;
+-
+-   return zink_screen_timeline_wait(screen, u->usage, 0);
++   const uint64_t id = zink_batch_usage_value(u);
++   return !id || (id != ZINK_BATCH_RECORDING && zink_screen_timeline_wait(screen, id, 0));
+ }
+
+ /* an even faster check that doesn't ioctl */
+ bool
+ zink_screen_usage_check_completion_fast(struct zink_screen *screen, const struct zink_batch_usage *u)
+ {
+-   if (!zink_batch_usage_exists(u))
+-      return true;
+-   if (zink_batch_usage_is_unflushed(u))
+-      return false;
+-
+-   return zink_screen_check_last_finished(screen, u->usage);
++   const uint64_t id = zink_batch_usage_value(u);
++   return !id || (id != ZINK_BATCH_RECORDING && zink_screen_check_last_finished(screen, id));
+ }
+
+ bool
+ zink_batch_usage_check_completion(struct zink_context *ctx, const struct zink_batch_usage *u)
+ {
+-   if (!zink_batch_usage_exists(u))
+-      return true;
+-   if (zink_batch_usage_is_unflushed(u))
+-      return false;
+-   return zink_check_batch_completion(ctx, u->usage);
+-}
+-
+-bool
++   const uint64_t id = zink_batch_usage_value(u);
++   return !id || (id != ZINK_BATCH_RECORDING && zink_check_batch_completion(ctx, id));
++}
++
++/* Snapshot the timeline ID instead of returning a flag and reloading it
++ * after another queue has completed the batch. A zero value is final. */
++uint64_t
+ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usage *u, unsigned submit_count, bool trywait)
+ {
+    MESA_TRACE_FUNC();
+-   if (!zink_batch_usage_exists(u))
+-      return true;
+-   /* this batch state was already completed and reset */
+-   if (u->submit_count - submit_count > 1)
+-      return true;
+-   if (zink_batch_usage_is_unflushed(u)) {
++   uint64_t id = zink_batch_usage_value(u);
++   if (!id || zink_batch_generation(u) - submit_count > 1)
++      return 0;
++
++   if (id == ZINK_BATCH_RECORDING) {
+       if (likely(u == &ctx->bs->usage)) {
+          ctx->base.flush(&ctx->base, NULL, PIPE_FLUSH_HINT_FINISH);
+-         return true;
+-      } else { //multi-context
+-         mtx_lock(&u->mtx);
+-         if (trywait) {
+-            struct timespec ts = {0, 10000};
+-            cnd_timedwait(&u->flush, &u->mtx, &ts);
+-         } else
+-            cnd_wait(&u->flush, &u->mtx);
+-         mtx_unlock(&u->mtx);
+-      }
+-   }
+-   return !u->unflushed;
++         /* An empty local batch needs no timeline wait. */
++         if (u == &ctx->bs->usage)
++            return 0;
++      } else if (trywait) {
++         return 0;
++      }
++
++      mtx_lock(&u->mtx);
++      while ((id = zink_batch_usage_value(u)) == ZINK_BATCH_RECORDING &&
++             zink_batch_generation(u) == submit_count)
++         cnd_wait(&u->flush, &u->mtx);
++      mtx_unlock(&u->mtx);
++
++      /* A reset and reuse can race the wakeup. Never wait for a new
++       * recording belonging to a different submission. */
++      if (id == ZINK_BATCH_RECORDING || zink_batch_generation(u) - submit_count > 1)
++         return 0;
++   }
++   return id;
+ }
+
+ static void
+ batch_usage_wait(struct zink_context *ctx, struct zink_batch_usage *u, unsigned submit_count, bool trywait)
+ {
+-   MESA_TRACE_FUNC();
+-   if (!zink_batch_usage_exists(u))
+-      return;
+-   /* this batch state was already completed and reset */
+-   if (u->submit_count - submit_count > 1)
+-      return;
+-   if (zink_batch_usage_unflushed_wait(ctx, u, submit_count, trywait))
+-      zink_wait_on_batch(ctx, u->usage);
++   const uint64_t id = zink_batch_usage_unflushed_wait(ctx, u, submit_count, trywait);
++   if (id)
++      zink_wait_on_batch(ctx, id);
+ }
+
+ void
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -101,7 +101,7 @@
+        * TODO: somehow fix this for perf because it's an extra hash lookup
+        */
+       if (!res->obj->dt && zink_resource_has_usage(res))
+-         zink_batch_reference_resource_rw(ctx, res, !!res->obj->bo->writes.u);
++         zink_batch_reference_resource_rw(ctx, res, !!zink_bo_usage_load(&res->obj->bo->writes));
+       else
+          zink_batch_reference_resource(ctx, res);
+    }
+@@ -4383,7 +4383,7 @@
+       mfence->fence = &bs->fence;
+       mfence->sem = export_sem;
+       if (bs) {
+-         mfence->submit_count = bs->usage.submit_count;
++         mfence->submit_count = zink_batch_generation(&bs->usage);
+          util_dynarray_append(&bs->fence.mfences, mfence);
+       }
+       if (export_sem) {
+@@ -4423,15 +4423,8 @@
+ void
+ zink_wait_on_batch(struct zink_context *ctx, uint64_t batch_id)
+ {
+-   struct zink_batch_state *bs;
+-   if (!batch_id) {
+-      /* not submitted yet */
+-      flush_batch(ctx, true);
+-      bs = ctx->last_batch_state;
+-      assert(bs);
+-      batch_id = bs->fence.batch_id;
+-   }
+-   assert(batch_id);
++   /* Flushing a recording belongs to its owner, never the mapping context. */
++   assert(batch_id && batch_id != ZINK_BATCH_RECORDING);
+    if (!zink_screen_timeline_wait(zink_screen(ctx->base.screen), batch_id, UINT64_MAX))
+       check_device_lost(ctx);
+ }
+--- a/src/gallium/drivers/zink/zink_screen.h
++++ b/src/gallium/drivers/zink/zink_screen.h
+@@ -37,43 +37,30 @@
+ zink_init_screen_pipeline_libs(struct zink_screen *screen);
+
+
+-/* update last_finished to account for batch_id wrapping */
++static inline uint32_t
++zink_screen_last_finished(struct zink_screen *screen)
++{
++   return __atomic_load_n(&screen->last_finished, __ATOMIC_ACQUIRE);
++}
++
++/* All outstanding batch ids are within half the 32-bit range. Only
++ * advance the cursor: a late CPU waiter must not move it backwards. */
+ static inline void
+ zink_screen_update_last_finished(struct zink_screen *screen, uint64_t batch_id)
+ {
+-   const uint32_t check_id = (uint32_t)batch_id;
+-   /* last_finished may have wrapped */
+-   if (screen->last_finished < UINT_MAX / 2) {
+-      /* last_finished has wrapped, batch_id has not */
+-      if (check_id > UINT_MAX / 2)
++   uint32_t last = zink_screen_last_finished(screen);
++   const uint32_t id = (uint32_t)batch_id;
++   while (id && (int32_t)(id - last) > 0) {
++      if (__atomic_compare_exchange_n(&screen->last_finished, &last, id, false,
++                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+          return;
+-   } else if (check_id < UINT_MAX / 2) {
+-      /* batch_id has wrapped, last_finished has not */
+-      screen->last_finished = check_id;
+-      return;
+    }
+-   /* neither have wrapped */
+-   screen->last_finished = MAX2(check_id, screen->last_finished);
+-}
+-
+-/* check a batch_id against last_finished while accounting for wrapping */
++}
++
+ static inline bool
+ zink_screen_check_last_finished(struct zink_screen *screen, uint32_t batch_id)
+ {
+-   const uint32_t check_id = (uint32_t)batch_id;
+-   /* 0 means an in-flight batch */
+-   if (check_id == 0)
+-      return false;
+-   /* last_finished may have wrapped */
+-   if (screen->last_finished < UINT_MAX / 2) {
+-      /* last_finished has wrapped, batch_id has not */
+-      if (check_id > UINT_MAX / 2)
+-         return true;
+-   } else if (check_id < UINT_MAX / 2) {
+-      /* batch_id has wrapped, last_finished has not */
+-      return false;
+-   }
+-   return screen->last_finished >= check_id;
++   return batch_id && (int32_t)(zink_screen_last_finished(screen) - batch_id) >= 0;
+ }
+
+ bool
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -127,12 +127,10 @@
+ }
+
+ static bool
+-fence_wait(struct zink_screen *screen, struct zink_fence *fence, uint64_t timeout_ns)
++fence_wait(struct zink_screen *screen, struct zink_fence *fence, uint32_t generation, uint64_t timeout_ns)
+ {
+    struct zink_batch_state *bs = zink_batch_state(fence);
+    if (screen->device_lost)
+-      return true;
+-   if (fence->completed)
+       return true;
+
+    if (screen->threaded_submit) {
+@@ -141,15 +139,20 @@
+          return false;
+    }
+
+-   assert(fence->batch_id);
+-   assert(fence->submitted);
+-
+-   bool success = zink_screen_timeline_wait(screen, fence->batch_id, timeout_ns);
++   /* The context can reset the batch state while we wait for submission.
++    * Never wait on the next recording or set its completed flag. */
++   const uint64_t batch_id = zink_batch_usage_value(&bs->usage);
++   if (!batch_id || zink_batch_generation(&bs->usage) - generation > 1)
++      return true;
++   if (batch_id == ZINK_BATCH_RECORDING)
++      return false;
++   bool success = zink_screen_timeline_wait(screen, batch_id, timeout_ns);
+
+    if (success) {
+-      fence->completed = true;
+-      bs->usage.usage = 0;
+-      zink_screen_update_last_finished(screen, fence->batch_id);
++      /* Never retire the next recording when two waiters finish together. */
++      uint64_t expected = batch_id;
++      __atomic_compare_exchange_n(&bs->usage.timeline, &expected, 0, false,
++                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return success;
+ }
+@@ -185,7 +188,7 @@
+
+    struct zink_fence *fence = mfence->fence;
+
+-   unsigned submit_diff = zink_batch_state(mfence->fence)->usage.submit_count - mfence->submit_count;
++   unsigned submit_diff = zink_batch_generation(&zink_batch_state(mfence->fence)->usage) - mfence->submit_count;
+    /* this batch is known to have finished because it has been submitted more than 1 time
+     * since the tc fence last saw it
+     */
+@@ -194,15 +197,7 @@
+    if (!pctx && mfence->deferred_ctx && !submit_diff && !p_atomic_read(&fence->submitted))
+       return false;
+
+-   /* - if fence is submitted, batch_id is nonzero and can be checked
+-    * - if fence is not submitted here, it must be reset; batch_id will be 0 and submitted is false
+-    * in either case, the fence has finished
+-    */
+-   if ((fence->submitted && zink_screen_check_last_finished(screen, fence->batch_id)) ||
+-       (!fence->submitted && submit_diff))
+-      return true;
+-
+-   return fence_wait(screen, fence, timeout_ns);
++   return fence_wait(screen, fence, mfence->submit_count, timeout_ns);
+ }
+
+ static bool
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -199,8 +199,10 @@
+       if (!zink_screen_usage_check_completion(screen, u)) {
+          /* these can't ever be pruned */
+-         if (!wait || zink_batch_usage_is_unflushed(u))
++         const uint64_t id = zink_batch_usage_value(u);
++         if (!wait || id == ZINK_BATCH_RECORDING)
+             return;
+
+-         zink_screen_timeline_wait(screen, u->usage, UINT64_MAX);
++         if (id)
++            zink_screen_timeline_wait(screen, id, UINT64_MAX);
+          cswap->batch_uses = NULL;
+       }
+--- a/src/gallium/drivers/zink/zink_bo.h
++++ b/src/gallium/drivers/zink/zink_bo.h
+@@ -142,37 +142,75 @@
+ bool
+ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned level, struct pipe_box *box, bool commit, VkSemaphore *sem);
+
++static ALWAYS_INLINE struct zink_batch_usage *
++zink_bo_usage_load(const struct zink_bo_usage *record)
++{
++   /* reset_obj() clears this pointer concurrently. Never test a pointer
++    * for NULL and then reload it to dereference the generation. */
++   return __atomic_load_n(&record->u, __ATOMIC_ACQUIRE);
++}
++
++/* The BO may change owners while we are about to wait. Sample the
++ * pointer and its generation as a pair, without holding a lock across
++ * flush, Vulkan calls, or a condition wait. */
++static ALWAYS_INLINE struct zink_bo_usage
++zink_bo_snapshot(const struct zink_bo_usage *record)
++{
++   struct zink_bo_usage snapshot;
++   for (;;) {
++      snapshot.sequence = __atomic_load_n(&record->sequence, __ATOMIC_ACQUIRE);
++      if (unlikely(snapshot.sequence & 1))
++         continue;
++      snapshot.u = zink_bo_usage_load(record);
++      snapshot.submit_count = __atomic_load_n(&record->submit_count, __ATOMIC_RELAXED);
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      if (likely(snapshot.sequence == __atomic_load_n(&record->sequence, __ATOMIC_RELAXED)))
++         return snapshot;
++   }
++}
++
++static ALWAYS_INLINE bool
++zink_bo_record_unflushed(const struct zink_bo_usage *record)
++{
++   const struct zink_bo_usage r = zink_bo_snapshot(record);
++   return zink_batch_usage_is_unflushed(r.u) && zink_batch_generation(r.u) == r.submit_count;
++}
++
+ static ALWAYS_INLINE bool
+ zink_bo_has_unflushed_usage(const struct zink_bo *bo)
+ {
+-   /* submit_count always matches for unflushed usage */
+-   return (bo->reads.u && bo->reads.submit_count == bo->reads.u->submit_count && zink_batch_usage_is_unflushed(bo->reads.u)) ||
+-          (bo->writes.u && bo->writes.submit_count == bo->writes.u->submit_count && zink_batch_usage_is_unflushed(bo->writes.u));
++   return zink_bo_record_unflushed(&bo->reads) || zink_bo_record_unflushed(&bo->writes);
++}
++
++static ALWAYS_INLINE bool
++zink_bo_record_active(const struct zink_bo_usage *record)
++{
++   const struct zink_bo_usage r = zink_bo_snapshot(record);
++   return zink_batch_usage_exists(r.u) && zink_batch_generation(r.u) - r.submit_count <= 1;
+ }
+
+ static ALWAYS_INLINE bool
+ zink_bo_has_usage(const struct zink_bo *bo)
+ {
+-   return zink_bo_has_unflushed_usage(bo) ||
+-          /* submit_count increments on batch submit and reset, so diff<=1 means same batch submission */
+-          (zink_batch_usage_exists(bo->reads.u) && bo->reads.u->submit_count - bo->reads.submit_count <= 1) ||
+-          (zink_batch_usage_exists(bo->writes.u) && bo->writes.u->submit_count - bo->writes.submit_count <= 1);
++   return zink_bo_record_active(&bo->reads) || zink_bo_record_active(&bo->writes);
+ }
+
+ static ALWAYS_INLINE bool
+ zink_bo_usage_matches(const struct zink_bo *bo, const struct zink_batch_state *bs)
+ {
+-   /* submit_count increments on batch submit and reset, so diff<=1 means same batch submission */
+-   return (zink_batch_usage_matches(bo->reads.u, bs) && bo->reads.u->submit_count - bo->reads.submit_count <= 1) ||
+-          (zink_batch_usage_matches(bo->writes.u, bs) && bo->writes.u->submit_count - bo->writes.submit_count <= 1);
++   const struct zink_bo_usage reads = zink_bo_snapshot(&bo->reads);
++   if (zink_batch_usage_matches(reads.u, bs) && zink_batch_generation(&bs->usage) - reads.submit_count <= 1)
++      return true;
++   const struct zink_bo_usage writes = zink_bo_snapshot(&bo->writes);
++   return zink_batch_usage_matches(writes.u, bs) && zink_batch_generation(&bs->usage) - writes.submit_count <= 1;
+ }
+
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion(screen, bo->reads.u))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion(screen, zink_bo_usage_load(&bo->reads)))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion(screen, bo->writes.u))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion(screen, zink_bo_usage_load(&bo->writes)))
+       return false;
+    return true;
+ }
+@@ -180,9 +218,9 @@
+ static ALWAYS_INLINE bool
+ zink_bo_usage_check_completion_fast(struct zink_screen *screen, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion_fast(screen, bo->reads.u))
++   if (access & ZINK_RESOURCE_ACCESS_READ && !zink_screen_usage_check_completion_fast(screen, zink_bo_usage_load(&bo->reads)))
+       return false;
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion_fast(screen, bo->writes.u))
++   if (access & ZINK_RESOURCE_ACCESS_WRITE && !zink_screen_usage_check_completion_fast(screen, zink_bo_usage_load(&bo->writes)))
+       return false;
+    return true;
+ }
+@@ -190,40 +228,62 @@
+ static ALWAYS_INLINE void
+ zink_bo_usage_unflushed_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_unflushed_wait(ctx, bo->reads.u, bo->reads.submit_count, false);
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_unflushed_wait(ctx, bo->writes.u, bo->writes.submit_count, false);
++   if (access & ZINK_RESOURCE_ACCESS_READ) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->reads);
++      zink_batch_usage_unflushed_wait(ctx, r.u, r.submit_count, false);
++   }
++   if (access & ZINK_RESOURCE_ACCESS_WRITE) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->writes);
++      zink_batch_usage_unflushed_wait(ctx, r.u, r.submit_count, false);
++   }
+ }
+
+ static ALWAYS_INLINE void
+ zink_bo_usage_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_wait(ctx, bo->reads.u, bo->reads.submit_count);
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_wait(ctx, bo->writes.u, bo->writes.submit_count);
++   if (access & ZINK_RESOURCE_ACCESS_READ) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->reads);
++      zink_batch_usage_wait(ctx, r.u, r.submit_count);
++   }
++   if (access & ZINK_RESOURCE_ACCESS_WRITE) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->writes);
++      zink_batch_usage_wait(ctx, r.u, r.submit_count);
++   }
+ }
+
+ static ALWAYS_INLINE void
+ zink_bo_usage_try_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_resource_access access)
+ {
+-   if (access & ZINK_RESOURCE_ACCESS_READ)
+-      zink_batch_usage_try_wait(ctx, bo->reads.u, bo->reads.submit_count);
+-   if (access & ZINK_RESOURCE_ACCESS_WRITE)
+-      zink_batch_usage_try_wait(ctx, bo->writes.u, bo->writes.submit_count);
++   if (access & ZINK_RESOURCE_ACCESS_READ) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->reads);
++      zink_batch_usage_try_wait(ctx, r.u, r.submit_count);
++   }
++   if (access & ZINK_RESOURCE_ACCESS_WRITE) {
++      const struct zink_bo_usage r = zink_bo_snapshot(&bo->writes);
++      zink_batch_usage_try_wait(ctx, r.u, r.submit_count);
++   }
+ }
+
+ static ALWAYS_INLINE void
+ zink_bo_usage_set(struct zink_bo *bo, struct zink_batch_state *bs, bool write)
+ {
+-   if (write) {
+-      zink_batch_usage_set(&bo->writes.u, bs);
+-      bo->writes.submit_count = bs->usage.submit_count;
+-   } else {
+-      zink_batch_usage_set(&bo->reads.u, bs);
+-      bo->reads.submit_count = bs->usage.submit_count;
+-   }
++   struct zink_bo_usage *record = write ? &bo->writes : &bo->reads;
++   const uint32_t count = zink_batch_generation(&bs->usage);
++   /* The same batch often reuses a descriptor many times. */
++   const struct zink_bo_usage old = zink_bo_snapshot(record);
++   if (old.u == &bs->usage && old.submit_count == count)
++      return;
++
++   uint32_t seq = old.sequence;
++   for (;;) {
++      if (!(seq & 1) && __atomic_compare_exchange_n(&record->sequence, &seq, seq + 1, false,
++                                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++         break;
++      seq = __atomic_load_n(&record->sequence, __ATOMIC_RELAXED);
++   }
++   __atomic_store_n(&record->submit_count, count, __ATOMIC_RELAXED);
++   zink_batch_usage_set(&record->u, bs);
++   __atomic_store_n(&record->sequence, seq + 2, __ATOMIC_RELEASE);
+ }
+
+ static ALWAYS_INLINE bool
+@@ -231,7 +291,7 @@
+ {
+    zink_batch_usage_unset(&bo->reads.u, bs);
+    zink_batch_usage_unset(&bo->writes.u, bs);
+-   return bo->reads.u || bo->writes.u;
++   return zink_bo_usage_load(&bo->reads) || zink_bo_usage_load(&bo->writes);
+ }
+
+
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -156,7 +156,7 @@
+ {
+    struct zink_bo *bo = zink_bo(pbuf);
+
+-   return zink_screen_usage_check_completion(screen, bo->reads.u) && zink_screen_usage_check_completion(screen, bo->writes.u);
++   return zink_bo_usage_check_completion(screen, bo, ZINK_RESOURCE_ACCESS_RW);
+ }
+
+ static bool
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -116,7 +116,7 @@
+ static ALWAYS_INLINE bool
+ zink_resource_usage_is_unflushed_write(const struct zink_resource *res)
+ {
+-   return zink_batch_usage_is_unflushed(res->obj->bo->writes.u);
++   return zink_bo_record_unflushed(&res->obj->bo->writes);
+ }
+
+
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -118,10 +118,10 @@
+    if (res->obj->unordered_read && res->obj->unordered_write)
+       return true;
+    /* if testing write access but have any ordered read access, cannot promote */
+-   if (is_write && zink_batch_usage_matches(res->obj->bo->reads.u, ctx->bs) && !res->obj->unordered_read)
++   if (is_write && zink_batch_usage_matches(zink_bo_usage_load(&res->obj->bo->reads), ctx->bs) && !res->obj->unordered_read)
+       return false;
+    /* if write access is unordered or nonexistent, always promote */
+-   return res->obj->unordered_write || !zink_batch_usage_matches(res->obj->bo->writes.u, ctx->bs);
++   return res->obj->unordered_write || !zink_batch_usage_matches(zink_bo_usage_load(&res->obj->bo->writes), ctx->bs);
+ }
+
+ static ALWAYS_INLINE bool

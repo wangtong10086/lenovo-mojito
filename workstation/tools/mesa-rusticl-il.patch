@@ -1,0 +1,167 @@
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -1696,8 +1696,12 @@
+                     .resource_create_buffer(printf_size, ResourceType::Staging, PIPE_BIND_GLOBAL, 0)
+                     .unwrap();
+
+-                let init_data: [u8; 1] = [4];
+-                ctx.buffer_subdata(&buf, 0, init_data.as_ptr().cast(), init_data.len() as u32);
++                // NIR reserves complete records using a 32-bit atomic byte cursor.
++                // Reused staging storage can contain high cursor bytes and stale
++                // format IDs. A zero ID terminates u_printf at the first rejected
++                // reservation when the output exceeds the device limit.
++                ctx.clear_buffer(&buf, &4u32.to_ne_bytes(), 0, 4);
++                ctx.clear_buffer(&buf, &[0; 4], 4, printf_size - 4);
+
+                 printf_buf = Some(buf);
+             }
+@@ -1960,8 +1964,10 @@
+                     unsafe { slice::from_raw_parts(tx.ptr().cast(), printf_size as usize) };
+                 let length = u32::from_ne_bytes(*extract(&mut buf));
+
+-                // update our slice to make sure we don't go out of bounds
+-                buf = &buf[0..(length - 4) as usize];
++                // nir_lower_printf increments before checking capacity. Limit the
++                // payload to whole words in the mapped allocation.
++                let used = (length.min(printf_size) & !3).saturating_sub(4);
++                buf = &buf[..used as usize];
+                 if let Some(pf) = &nir_kernel_build.printf_info {
+                     pf.u_printf(buf)
+                 }
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -636,16 +636,14 @@
+         headers: &[HeaderProgram],
+         build_info: &mut MutexGuard<ProgramBuild>,
+     ) -> bool {
+-        let device_build = build_info.dev_build_mut(device);
+-
+         let val_options = clc_validator_options(device);
+         let (spirv, log) = match &self.src {
+             ProgramSourceType::Il(spirv) => {
+-                if Platform::dbg().allow_invalid_spirv {
+-                    (Some(spirv.clone()), String::new())
+-                } else {
+-                    spirv.clone_on_validate(&val_options)
+-                }
++                spirv.compile_il(
++                    &val_options,
++                    &build_info.spec_constants,
++                    Platform::dbg().allow_invalid_spirv,
++                )
+             }
+             ProgramSourceType::Src(src) => {
+                 let args = prepare_options(options, device);
+@@ -702,6 +700,7 @@
+             }
+         };
+
++        let device_build = build_info.dev_build_mut(device);
+         device_build.spirv = spirv;
+         device_build.log = log;
+         options.clone_into(&mut device_build.options);
+@@ -931,7 +930,14 @@
+         let mut val = nir_const_value::default();
+
+         match data.len() {
+-            1 => val.u8_ = u8::from_ne_bytes(data.try_into().unwrap()),
++            1 => {
++                let boolean = matches!(
++                    &self.src,
++                    ProgramSourceType::Il(s)
++                        if s.spec_constant(spec_id) == Some(clc_spec_constant_type::CLC_SPEC_CONSTANT_BOOL)
++                );
++                val.u8_ = if boolean { u8::from(data[0] != 0) } else { data[0] };
++            }
+             2 => val.u16_ = u16::from_ne_bytes(data.try_into().unwrap()),
+             4 => val.u32_ = u32::from_ne_bytes(data.try_into().unwrap()),
+             8 => val.u64_ = u64::from_ne_bytes(data.try_into().unwrap()),
+--- a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+@@ -10,6 +10,7 @@
+ use mesa_rust_util::serialize::*;
+ use mesa_rust_util::string::*;
+
++use std::collections::HashMap;
+ use std::ffi::CStr;
+ use std::ffi::CString;
+ use std::fmt::Debug;
+@@ -223,9 +224,50 @@
+         (res, msgs.join(""))
+     }
+
+-    pub fn clone_on_validate(&self, options: &clc_validator_options) -> (Option<Self>, String) {
+-        let (res, msgs) = self.validate(options);
+-        (res.then(|| self.clone()), msgs)
++    // A compiled object owns its specialization values. Two objects may
++    // use the same SpecId, and changing an input after clCompileProgram
++    // must have no effect on a later link. Preserve the original IL.
++    pub fn compile_il(
++        &self,
++        options: &clc_validator_options,
++        constants: &HashMap<u32, nir_const_value>,
++        allow_invalid: bool,
++    ) -> (Option<Self>, String) {
++        let mut msgs = String::new();
++        if !allow_invalid {
++            let (ok, log) = self.validate(options);
++            if !ok {
++                return (None, log);
++            }
++            msgs = log;
++        }
++        if constants.is_empty() {
++            return (Some(self.clone()), msgs);
++        }
++
++        let Some(info) = &self.info else {
++            return (None, "Missing SPIR-V metadata".into());
++        };
++        let mut values = Vec::with_capacity(constants.len());
++        for (&id, v) in constants {
++            // set_spec_constant validates the SpecId and initializes the
++            // whole union. Preserve all bits, including floating-point NaNs.
++            values.push(clc_spirv_specialization {
++                id,
++                value: clc_spirv_const_value { u64_: unsafe { v.u64_ } },
++                defined_on_module: true,
++            });
++        }
++        let spec = clc_spirv_specialization_consts {
++            specializations: values.as_ptr(),
++            num_specializations: values.len() as u32,
++        };
++        let mut spirv = clc_binary::default();
++        if !unsafe { clc_specialize_spirv(&self.spirv, info, &spec, &mut spirv) } {
++            return (None, format!("{}Failed to specialize SPIR-V", msgs));
++        }
++        // The linker parses the output module when building an executable.
++        (Some(Self { spirv, info: None }), msgs)
+     }
+
+     fn kernel_infos(&self) -> &[clc_kernel_info] {
+--- a/src/compiler/clc/clc.c
++++ b/src/compiler/clc/clc.c
+@@ -174,6 +174,7 @@
+ void clc_free_parsed_spirv(struct clc_parsed_spirv *data)
+ {
+    clc_free_kernels_info(data->kernels, data->num_kernels);
++   free((void *)data->spec_constants);
+ }
+
+ bool
+--- a/src/gallium/frontends/rusticl/api/program.rs
++++ b/src/gallium/frontends/rusticl/api/program.rs
+@@ -488,7 +488,11 @@
+         return Err(CL_INVALID_PROGRAM);
+     }
+
+-    if spec_size != program.get_spec_constant_size(spec_id).into() {
++    let size = program.get_spec_constant_size(spec_id);
++    if size == 0 {
++        return Err(CL_INVALID_SPEC_ID);
++    }
++    if spec_size != size.into() {
+         // CL_INVALID_VALUE if spec_size does not match the size of the specialization constant in
+         // the module,
+         return Err(CL_INVALID_VALUE);

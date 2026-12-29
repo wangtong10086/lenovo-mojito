@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow system_server (KeyboardLedController / PhoneWindowManager) to sync
+# Pogo keyboard Volume Mute & Mic Mute LEDs via /sys/devices/platform/soc/soc:lenovo_kb/keyboard_status.
+allow system_server vendor_sysfs_kb:dir r_dir_perms;
+allow system_server vendor_sysfs_kb:file rw_file_perms;

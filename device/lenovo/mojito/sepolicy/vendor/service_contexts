@@ -1,0 +1,18 @@
+# 11 Lenovo vendor AIDL HALs (verified live on TB522FU)
+lenovo.hardware.ai.IDevice/default                       u:object_r:hal_lenovoai_service:s0
+vendor.lenovo.hardware.battery.IBattery/default          u:object_r:hal_lenovobattery_service:s0
+vendor.lenovo.hardware.display.IDisplay/default          u:object_r:hal_lenovodisplay_service:s0
+vendor.lenovo.hardware.factory.IFactory/default          u:object_r:hal_lenovofactory_service:s0
+vendor.lenovo.hardware.hyperschedule.IHyperschedule/default u:object_r:hal_lenovohyperschedule_service:s0
+vendor.lenovo.hardware.keyboard.IKeyboard/default        u:object_r:hal_lenovokeyboard_service:s0
+vendor.lenovo.hardware.led.ILed/default                  u:object_r:hal_lenovoled_service:s0
+vendor.lenovo.hardware.performance.IPerformance/default  u:object_r:hal_lenovoperformance_service:s0
+vendor.lenovo.hardware.touchscreen.ITouchscreen/default  u:object_r:hal_lenovotouchscreen_service:s0
+vendor.lenovo.hardware.ufs.IUfs/default                  u:object_r:hal_lenovoufs_service:s0
+vendor.lenovo.hardware.usb.IUsb/default                  u:object_r:hal_lenovousb_service:s0
+
+# Dolby Vision & Dolby Atmos AIDL HALs (verified live on TB522FU)
+vendor.dolby.dms.IDms/default                            u:object_r:hal_aidl_dms_service:s0
+vendor.dolby.dvs.IDvs/default                            u:object_r:dvs_aidl_service:s0
+android.hardware.media.c2.IComponentStore/default8       u:object_r:hal_codec2_service:s0
+android.hardware.media.c2.IComponentStore/default9       u:object_r:hal_codec2_service:s0

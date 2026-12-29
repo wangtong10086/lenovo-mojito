@@ -1,0 +1,96 @@
+diff --git a/AppKit/NSScrollView.m b/AppKit/NSScrollView.m
+index 4efe2bf..d2aa980 100644
+--- a/AppKit/NSScrollView.m
++++ b/AppKit/NSScrollView.m
+@@ -24,6 +24,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSCursor.h>
+ #import <AppKit/NSEvent.h>
+ #import "private-include/AppKit/NSEventTime.h"
++#import "private-include/AppKit/NSWheelPixels.h"
+ #import <AppKit/NSGraphics.h>
+ #import <AppKit/NSGraphicsStyle.h>
+ #import <AppKit/NSRaise.h>
+@@ -1841,8 +1842,9 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     NSRect visible = [documentView visibleRect];
+     NSRect bounds = [documentView bounds];
+     NSPoint start = motion->position;
++    BOOL wheelStep = motion->mode == 1;
+ 
+-    if (motion->mode == 1) {
++    if (wheelStep) {
+         // A resize or data reload can remove the destination between ticks.
+         // Clamping just the output leaves the timer chasing an unreachable row.
+         motion->target = NSScrollViewClampedOrigin(motion->target, visible, bounds);
+@@ -1875,18 +1877,31 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect
+     }
+     motion->position = clamped;
+     if (!NSEqualPoints(start, clamped)) {
+-        // Align only the intermediate wheel image. Keep position and target
+-        // exact, including the final easing, trackpad motion and scroll limits.
+-        // A slow tail otherwise pauses for several ticks on a single pixel.
++        // This is the displayed point only. Trackpad motion, clamping,
++        // acceleration and the next wheel step still use the exact point.
+         NSPoint display = clamped;
+-        if (motion->mode == 1 && clamped.x == start.x && fabs(clamped.y - motion->target.y) > 2 &&
++        static int pixelTail = -1;
++        if (pixelTail < 0) {
++            const char *flag = getenv("DARLING_APPKIT_PIXEL_TAIL");
++            pixelTail = flag && !strcmp(flag, "1");
++        }
++        BOOL align = fabs(clamped.y - motion->target.y) > 2;
++        BOOL tail = pixelTail && wheelStep && clamped.x == motion->target.x &&
++                    fabs(clamped.y - motion->target.y) <= 4;
++        if (wheelStep && clamped.x == start.x && (align || tail) &&
+             [_clipView copiesOnScroll] && [_clipView layer] == nil && [documentView isOpaque] &&
+             NSEqualSizes([documentView frame].size, bounds.size)) {
+             CGFloat scale = [[self window] backingScaleFactor];
+-            if (isfinite(scale) && scale >= 1 && scale == floor(scale))
+-                display.y = round(display.y * scale) / scale;
++            if (isfinite(scale) && scale >= 1 && scale == floor(scale)) {
++                if (tail && NSWheelCanAlign(motion->target.y, scale))
++                    display.y = NSWheelDisplayY(clamped.y, motion->target.y, scale,
++                                                NSScrollViewTuningInUse()->wheelTau);
++                else if (align)
++                    display.y = round(display.y * scale) / scale;
++            }
+         }
+-        [self _motionMoveTo: display];
++        if (!tail || !NSEqualPoints(visible.origin, display))
++            [self _motionMoveTo: display];
+         // Once the actual viewport has moved, use a fast wheel step to
+         // prepare at most one row. Leave the last quarter viewport of
+         // easing free of extra work. The timer, position and target keep
+diff --git a/AppKit/private-include/AppKit/NSWheelPixels.h b/AppKit/private-include/AppKit/NSWheelPixels.h
+new file mode 100644
+index 0000000..db4e01b
+--- /dev/null
++++ b/AppKit/private-include/AppKit/NSWheelPixels.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <math.h>
++
++// A sequence of accelerated notches can land a few ulps off an exact
++// pixel, including just above zero after reversing. Keep the exact target.
++static inline int NSWheelCanAlign(double target, double scale) {
++    double end = target * scale;
++    return isfinite(end) && scale >= 1 && scale == floor(scale) &&
++           fabs(end - round(end)) <= 1e-6;
++}
++
++// The ideal remaining distance is r(t) = r0 exp(-t/tau). When the
++// exponential falls below one backing pixel per 1/60 s, follow its
++// tangent to the destination for the final few pixels. Match both speed
++// and position at the join. This is a rendering choice only. Neither the
++// integrator nor the destination is advanced when a pixel repeats.
++static inline double NSWheelDisplayY(double y, double target, double scale, double tau) {
++    double r = fabs(y - target) * scale;
++    if (!NSWheelCanAlign(target, scale) || !isfinite(r) || !(tau > 0))
++        return y;
++    double join = fmin(4.0, 60.0 * tau);
++    if (r > 0 && r < join)
++        r = fmax(0.0, join * (1.0 + log(r / join)));
++    // Only the displayed origin is canonicalized. A residual ulp here
++    // would disable NSClipView's pixel move on the next wheel gesture.
++    return (round(target * scale) + copysign(round(r), y - target)) / scale;
++}

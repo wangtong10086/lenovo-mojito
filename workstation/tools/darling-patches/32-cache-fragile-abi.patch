@@ -1,0 +1,74 @@
+diff --git a/NSCache.m b/NSCache.m
+index c7d2ffc..b57b038 100644
+--- a/NSCache.m
++++ b/NSCache.m
+@@ -75,9 +75,25 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+ static pthread_mutex_t sLiveCachesLock = PTHREAD_MUTEX_INITIALIZER;
+ static CFMutableDictionaryRef sLiveCaches = NULL;
+
+-@interface NSCache () {
++#if !defined(__OBJC2__)
++// Fragile Objective-C clients have compiled in the existing NSCache layout.
++// Keep the cursor private without extending that layout on i386.
++static const char kNSCacheCursorKey;
++@interface _NSCacheCursor : NSObject {
++@public
++    CFIndex index;
++}
++@end
++@implementation _NSCacheCursor
++@end
++#endif
++
++@interface NSCache ()
++#if defined(__OBJC2__)
++{
+     CFIndex _evictionCursor;
+ }
++#endif
+ - (BOOL)evictsObjectsWhenApplicationEntersBackground;
+ - (void)setEvictsObjectsWhenApplicationEntersBackground:(BOOL)evicts;
+ - (void)_didEnterBackgroundNotification:(NSNotification *)note;
+@@ -101,6 +117,11 @@ static CFMutableDictionaryRef sLiveCaches = NULL;
+         _discardableObjects = [[NSMutableSet alloc] init];
+         _objects = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+         _delegateHas.willEvictObject = 0;
++#if !defined(__OBJC2__)
++        _NSCacheCursor *cursor = [[_NSCacheCursor alloc] init];
++        objc_setAssociatedObject(self, &kNSCacheCursorKey, cursor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        [cursor release];
++#endif
+         id *weakSlot = (id *)calloc(1, sizeof(id));
+         if (weakSlot != NULL) {
+             objc_storeWeak(weakSlot, self);
+@@ -340,8 +361,15 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+     CFIndex capacity = CFBasicHashGetNumBuckets(table);
+     BOOL secondChance = countToRemove == 1 && costToRemove == 0;
+     CFIndex remaining = capacity;
+-    if (_evictionCursor >= capacity)
+-        _evictionCursor = 0;
++#if defined(__OBJC2__)
++    CFIndex *cursor = &_evictionCursor;
++#else
++    _NSCacheCursor *state = objc_getAssociatedObject(self, &kNSCacheCursorKey);
++    CFIndex local = 0;
++    CFIndex *cursor = state ? &state->index : &local;
++#endif
++    if (*cursor >= capacity)
++        *cursor = 0;
+     while (countToRemove > 0 || costToRemove > 0) {
+         if (remaining == 0) {
+             if (!secondChance)
+@@ -350,9 +378,9 @@ static void didEnterBackground(CFNotificationCenterRef center, void *observer, C
+             secondChance = NO;
+         }
+         --remaining;
+-        CFBasicHashBucket bucket = CFBasicHashGetBucket(table, _evictionCursor);
+-        if (++_evictionCursor == capacity)
+-            _evictionCursor = 0;
++        CFBasicHashBucket bucket = CFBasicHashGetBucket(table, *cursor);
++        if (++*cursor == capacity)
++            *cursor = 0;
+         if (!bucket.count)
+             continue;
+         _NSCacheObject *entry = (_NSCacheObject *)bucket.weak_value;

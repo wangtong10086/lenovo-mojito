@@ -1,0 +1,18 @@
+;; Lenovo mojito public SELinux types introduced after the 202404 GRF vendor API.
+(type new_objects)
+(typeattribute new_objects)
+(typeattributeset new_objects
+  ( new_objects
+    proc_pen
+    sysfs_aw22xxx
+    sysfs_battery_maintenance
+    sysfs_pen_battery
+    sysfs_thermal_control
+    sysfs_dp_display
+    sysfs_drm_dp
+    sysfs_mojito_gpu_stats
+    vendor_battery_debug_prop
+    lenovo_pen_high_touch_polling_prop
+    lenovo_camera_prop
+    lenovo_lgsi_common_prop
+  ))

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+umask 077
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if [[ -n ${MOJITO_HOST_TOOLS:-} ]]; then
+    [[ ${MOJITO_HOST_TOOLS} == /* && -x ${MOJITO_HOST_TOOLS}/bin/patchelf && -x ${MOJITO_HOST_TOOLS}/lib/7zip/7z ]] || { echo "Invalid host tools path" >&2; exit 2; }
+    export PATH="${MOJITO_HOST_TOOLS}/lib/7zip:${MOJITO_HOST_TOOLS}/bin:$PATH"
+fi
+exec /usr/bin/python3 -IB "$root/tools/rom/client.py" "$@"

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Allow stock QTI Bluetooth HAL to read Lenovo region and hardware config properties.
+get_prop(hal_bluetooth_default, vendor_lenovotb_init_prop)
+get_prop(hal_bluetooth_default, lenovo_lgsi_common_prop)

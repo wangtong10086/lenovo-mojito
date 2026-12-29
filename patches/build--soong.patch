@@ -1,0 +1,32 @@
+diff --git a/android/rule_builder.go b/android/rule_builder.go
+index fec46caa8899064c4e4dddeb8e0cd2e8fb0a506e..e452ccc97d8879ea702c6131b8472e10d1f2cd04 100644
+--- a/android/rule_builder.go
++++ b/android/rule_builder.go
+@@ -945,8 +945,8 @@ func (r *RuleBuilder) Build(name string, desc string) {
+ 	if !ok {
+ 		panic("Could not get caller of rulebuilder")
+ 	}
+-	// absSrcDir is "" in tests
+-	if absSrcDir != "" {
++	// Paths from Go tools built with -trimpath are already checkout-relative.
++	if absSrcDir != "" && filepath.IsAbs(file) {
+ 		var err error
+ 		file, err = filepath.Rel(absSrcDir, file)
+ 		if err != nil {
+diff --git a/ui/build/soong.go b/ui/build/soong.go
+index 4521b4abef559c568e568dc6c113d385339d14fd..f5ca93be5388aad44dd517d98c0b84f7a9d68e93 100644
+--- a/ui/build/soong.go
++++ b/ui/build/soong.go
+@@ -215,6 +215,12 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
+ 
+ 	commonArgs = append(commonArgs, "-l", filepath.Join(pb.config.FileListDir(), "Android.bp.list"))
+ 	invocationEnv := make(map[string]string)
++	if v := os.Getenv("SOONG_GOMEMLIMIT"); v != "" {
++		invocationEnv["GOMEMLIMIT"] = v
++	}
++	if v := os.Getenv("SOONG_GOGC"); v != "" {
++		invocationEnv["GOGC"] = v
++	}
+ 	if pb.debugPort != "" {
+ 		//debug mode
+ 		commonArgs = append(commonArgs, "--delve_listen", pb.debugPort,

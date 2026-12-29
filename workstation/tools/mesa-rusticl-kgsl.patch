@@ -1,0 +1,516 @@
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader.c
+@@ -56,6 +56,11 @@
+ pipe_loader_probe(struct pipe_loader_device **devs, int ndev, bool with_zink)
+ {
+    int i, n = 0;
++
++   /* Private headless Rusticl target. Vulkan handles adapter discovery.
++    * Never probe the Android display controller or its render nodes. */
++   if (with_zink)
++      return pipe_loader_sw_probe(devs, ndev);
+
+    for (i = 0; i < ARRAY_SIZE(backends); i++)
+       n += backends[i](&devs[n], MAX2(0, ndev - n));
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c
+@@ -60,7 +60,7 @@
+ #endif
+
+ static const struct sw_driver_descriptor driver_descriptors = {
+-   .create_screen = sw_screen_create_vk,
++   .create_screen = sw_screen_create_zink,
+    .winsys = {
+ #ifdef HAVE_DRI
+       {
+@@ -120,8 +120,10 @@
+ static bool
+ pipe_loader_sw_probe_init_common(struct pipe_loader_sw_device *sdev)
+ {
+-   sdev->base.type = PIPE_LOADER_DEVICE_SOFTWARE;
+-   sdev->base.driver_name = "swrast";
++   /* The null winsys supplies no presentation surfaces. The Vulkan
++    * platform device must independently report hardware acceleration. */
++   sdev->base.type = PIPE_LOADER_DEVICE_PLATFORM;
++   sdev->base.driver_name = "zink";
+    sdev->base.ops = &pipe_loader_sw_ops;
+    sdev->fd = -1;
+
+--- a/src/gallium/frontends/rusticl/mesa/pipe/device.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/device.rs
+@@ -132,4 +132,5 @@
+         }
+     })
+     .filter_map(PipeLoaderDevice::load_screen)
++    .filter(|screen| screen.caps().accelerated > 0)
+ }
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -1564,7 +1564,19 @@
+         self.optimize_local_size(q.device, work_dim, &mut grid, &mut block);
+
+         Ok(Box::new(move |cl_ctx, ctx| {
+-            let hw_max_grid = ctx.dev.max_grid_size();
++            // KGSL schedules whole submissions alongside the display. Bound
++            // both workgroup and work-item counts for large or thin grids.
++            // Use Rusticl's existing group-ID offset lowering so global IDs,
++            // offsets and get_num_groups() keep their original NDRange values.
++            let mut hw_max_grid = ctx.dev.max_grid_size();
++            let local_size: usize = block.iter().map(|&v| v as usize).product();
++            let mut remaining = (1 << 18).min((1 << 23) / local_size.max(1)).max(1);
++            let mut split = false;
++            for i in 0..3 {
++                hw_max_grid[i] = hw_max_grid[i].min(remaining).max(1);
++                split |= grid[i] > hw_max_grid[i];
++                remaining /= grid[i].min(hw_max_grid[i]).max(1);
++            }
+
+             let variant = if offsets == [0; 3]
+                 && grid[0] <= hw_max_grid[0]
+@@ -1811,6 +1823,7 @@
+             ctx.bind_shader_images(iviews);
+             ctx.set_global_binding(resources, &mut globals);
+
++            let mut outstanding = None;
+             for z in 0..grid[2].div_ceil(hw_max_grid[2]) {
+                 for y in 0..grid[1].div_ceil(hw_max_grid[1]) {
+                     for x in 0..grid[0].div_ceil(hw_max_grid[0]) {
+@@ -1837,6 +1850,14 @@
+
+                         if Platform::dbg().sync_every_event {
+                             ctx.flush().wait();
++                        } else if split && (0..3).any(|i| {
++                            this_offsets[i] + (this_grid[i] as usize) < grid[i]
++                        }) {
++                            // Limit queue depth to two batches. The final
++                            // submission stays attached to the normal event.
++                            if let Some(previous) = outstanding.replace(ctx.flush()) {
++                                previous.wait();
++                            }
+                         }
+                     }
+                 }
+@@ -1963,7 +1984,8 @@
+     }
+
+     pub fn max_threads_per_block(&self, dev: &Device) -> usize {
+-        self.compute_state_object_info(dev).max_threads as usize
++        cmp::min(self.compute_state_object_info(dev).max_threads as usize,
++                 dev.max_threads_per_block())
+     }
+
+     pub fn preferred_simd_size(&self, dev: &Device) -> usize {
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -5231,6 +5231,17 @@
+          emit_image(&ctx, var, get_bare_image_type(&ctx, var, false));
+    }
+
++   /* The KGSL Rusticl target advertises CL_FP_ROUND_TO_NEAREST.
++    * Turnip lowers even integer-only division to FP32 reciprocal
++    * estimates. Truncating integer denominators to float can make
++    * those estimates overshoot for divisors just above powers of two. */
++   spirv_builder_emit_cap(&ctx.builder, SpvCapabilityRoundingModeRTE);
++   spirv_builder_emit_exec_mode_literal(&ctx.builder, entry_point,
++                                        SpvExecutionModeRoundingModeRTE, 32);
++   if (s->info.bit_sizes_float & 16)
++      spirv_builder_emit_exec_mode_literal(&ctx.builder, entry_point,
++                                           SpvExecutionModeRoundingModeRTE, 16);
++
+    if (sinfo->float_controls.flush_denorms ||
+        sinfo->float_controls.preserve_denorms) {
+       unsigned execution_mode = s->info.float_controls_execution_mode;
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2712,10 +2712,12 @@
+       else
+          trans->base.b.layer_stride = srl.arrayPitch;
+       trans->offset = srl.offset;
+-      trans->depthPitch = srl.depthPitch;
++      /* Array layers use arrayPitch. depthPitch is undefined for
++       * non-3D images, including the linear 1-D array representation. */
++      trans->depthPitch = trans->base.b.layer_stride;
+       const struct util_format_description *desc = util_format_description(res->base.b.format);
+-      unsigned offset = srl.offset +
+-                        box->z * srl.depthPitch +
++      VkDeviceSize offset = srl.offset +
++                        box->z * trans->base.b.layer_stride +
+                         (box->y / desc->block.height) * srl.rowPitch +
+                         (box->x / desc->block.width) * (desc->block.bits / 8);
+       if (!res->obj->coherent) {
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -1004,9 +1004,11 @@
+             } else {
+                 memory_info.total_staging_memory.into()
+             };
+-            memory * 1024
++            // KGSL shares RAM with Android and the workstation. Budget
++            // room for a matching host copy and a transient staging copy.
++            memory * 1024 / 3
+         } else {
+-            self.screen.compute_caps().max_global_size
++            self.screen.compute_caps().max_global_size / 3
+         }
+     }
+
+@@ -1082,7 +1084,7 @@
+         self.screen
+             .compute_caps()
+             .max_block_size
+-            .map(|value| value as usize)
++            .map(|value| min(value as usize, self.max_threads_per_block()))
+     }
+
+     pub fn max_grid_size(&self) -> [usize; 3] {
+@@ -1121,7 +1123,7 @@
+         // mapping API.
+         min(
+             self.screen.compute_caps().max_mem_alloc_size,
+-            i32::MAX as cl_ulong,
++            min(i32::MAX as cl_ulong, self.global_mem_size() / 4),
+         )
+     }
+
+@@ -1130,7 +1132,9 @@
+     }
+
+     pub fn max_threads_per_block(&self) -> usize {
+-        self.screen.compute_caps().max_threads_per_block as usize
++        // The Vulkan limit is not safe for all OpenCL kernels on A830.
++        // Avoid GPU hangs with barriers and dynamically sized local storage.
++        min(self.screen.compute_caps().max_threads_per_block as usize, 256)
+     }
+
+     pub fn param_max_size(&self) -> usize {
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -81,6 +81,11 @@
+     flags: cl_mem_flags,
+     validation: MemFlagValidationType,
+ ) -> CLResult<()> {
++    // A valid query flag for clGetSupportedImageFormats, not a
++    // creation flag for a memory object.
++    if flags & cl_bitfield::from(CL_MEM_KERNEL_READ_AND_WRITE) != 0 {
++        return Err(CL_INVALID_VALUE);
++    }
+     let read_write_group =
+         cl_bitfield::from(CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY | CL_MEM_READ_ONLY);
+
+@@ -841,7 +846,8 @@
+             CL_IMAGE_NUM_MIP_LEVELS => v.write::<cl_uint>(mem.image_desc.num_mip_levels),
+             CL_IMAGE_NUM_SAMPLES => v.write::<cl_uint>(mem.image_desc.num_samples),
+             CL_IMAGE_ROW_PITCH => v.write::<usize>(mem.image_desc.image_row_pitch),
+-            CL_IMAGE_SLICE_PITCH => v.write::<usize>(if mem.image_desc.dims() == 1 {
++            // Layer strides are defined for arrays and 3-D images only.
++            CL_IMAGE_SLICE_PITCH => v.write::<usize>(if !mem.image_desc.has_slice() {
+                 0
+             } else {
+                 mem.image_desc.image_slice_pitch
+--- a/src/gallium/frontends/rusticl/api/kernel.rs
++++ b/src/gallium/frontends/rusticl/api/kernel.rs
+@@ -724,7 +724,11 @@
+
+     // we assume the application gets it right and doesn't pass shorter arrays then actually needed.
+     let global_work_size = unsafe { kernel_work_arr_or_default(global_work_size, work_dim) };
++    let auto_local_size = local_work_size.is_null();
+     let local_work_size = unsafe { kernel_work_arr_or_default(local_work_size, work_dim) };
++    if !auto_local_size && local_work_size.contains(&0) {
++        return Err(CL_INVALID_WORK_GROUP_SIZE);
++    }
+     let global_work_offset = unsafe { kernel_work_arr_or_default(global_work_offset, work_dim) };
+
+     let device_bits = q.device.address_bits();
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -109,6 +109,9 @@
+         let mut kernels: Vec<_> = self
+             .builds_by_device
+             .values()
++            // Compiled objects and libraries still need a link step.
++            // Translating them to NIR here encounters unresolved calls.
++            .filter(|b| b.bin_type == CL_PROGRAM_BINARY_TYPE_EXECUTABLE)
+             .filter_map(|b| b.spirv.as_ref())
+             .flat_map(|s| s.kernels())
+             .collect();
+@@ -133,7 +136,7 @@
+                     continue;
+                 };
+
+-                if !build.is_success() {
++                if !build.is_success() || build.bin_type != CL_PROGRAM_BINARY_TYPE_EXECUTABLE {
+                     continue;
+                 }
+
+--- a/src/compiler/clc/clc_helpers.cpp
++++ b/src/compiler/clc/clc_helpers.cpp
+@@ -1144,6 +1144,59 @@
+    }
+ }
+
++/* OpenCL C 6.4.3: rounding affects conversions involving floating
++ * point. LLVM-SPIRV 19 can emit unresolved imports for explicit modes
++ * between integers. Use the equivalent integer overload before translation.
++ * Keep vector widths, signedness and any saturating modifier intact.
++ */
++static void
++canonicalize_integer_conversions(::llvm::Module &mod)
++{
++   for (auto it = mod.begin(); it != mod.end();) {
++      auto &fn = *it++;
++      if (!fn.isDeclaration() || fn.isVarArg() || fn.arg_size() != 1 ||
++          fn.getCallingConv() != ::llvm::CallingConv::SPIR_FUNC ||
++          !fn.getReturnType()->isIntOrIntVectorTy() ||
++          !fn.getFunctionType()->getParamType(0)->isIntOrIntVectorTy())
++         continue;
++
++      /* Parse the length-prefixed Itanium identifier, not the argument.
++       * Limit rewriting to the reserved OpenCL scalar/vector builtins.
++       */
++      ::llvm::StringRef name = fn.getName();
++      unsigned len;
++      if (!name.consume_front("_Z") || name.consumeInteger(10, len) ||
++          len < 15 || len >= name.size())
++         continue;
++      auto id = name.take_front(len);
++      auto type = id.drop_back(4);
++      auto mode = id.take_back(4);
++      if (!type.consume_front("convert_") ||
++          (mode != "_rte" && mode != "_rtz" && mode != "_rtp" && mode != "_rtn"))
++         continue;
++      type.consume_back("_sat");
++      type.consume_front("u");
++      if (!type.consume_front("char") && !type.consume_front("short") &&
++          !type.consume_front("int") && !type.consume_front("long"))
++         continue;
++      if (!type.empty() && type != "2" && type != "3" && type != "4" &&
++          type != "8" && type != "16")
++         continue;
++
++      auto target = "_Z" + std::to_string(len - 4) + id.drop_back(4).str() +
++                    name.drop_front(len).str();
++      if (auto *base = mod.getFunction(target)) {
++         if (base->isDeclaration() && base->getFunctionType() == fn.getFunctionType() &&
++             base->getCallingConv() == fn.getCallingConv()) {
++            fn.replaceAllUsesWith(base);
++            fn.eraseFromParent();
++         }
++      } else if (!mod.getNamedValue(target)) {
++         fn.setName(target);
++      }
++   }
++}
++
+ static int
+ llvm_mod_to_spirv(std::unique_ptr<::llvm::Module> mod,
+                   LLVMContext &context,
+@@ -1152,6 +1205,8 @@
+                   struct clc_binary *out_spirv)
+ {
+    std::string log;
++
++   canonicalize_integer_conversions(*mod);
+
+    SPIRV::VersionNumber version =
+       spirv_version_to_llvm_spirv_translator_version(args->spirv_version);
+--- a/src/compiler/spirv/vtn_opencl.c
++++ b/src/compiler/spirv/vtn_opencl.c
+@@ -592,6 +592,124 @@
+    return ret_deref ? nir_load_deref(&b->nb, ret_deref) : NULL;
+ }
+
++/* Binary16 products are exact in binary32. Recover the discarded sum
++ * with FastTwoSum, then round to odd before narrowing. A tie created by
++ * an intermediate float rounding cannot change which half is nearest.
++ */
++static nir_def *
++cl_half_fma(nir_builder *b, nir_def **src)
++{
++   nir_def *p = nir_fmul(b, nir_f2f32(b, src[0]), nir_f2f32(b, src[1]));
++   nir_def *c = nir_f2f32(b, src[2]);
++   nir_def *larger = nir_fge(b, nir_fabs(b, p), nir_fabs(b, c));
++   nir_def *hi = nir_bcsel(b, larger, p, c);
++   nir_def *lo = nir_bcsel(b, larger, c, p);
++   nir_def *s = nir_fadd(b, p, c);
++   nir_def *err = nir_fsub(b, lo, nir_fsub(b, s, hi));
++   nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, s, 1), 0);
++   nir_def *adjust = nir_iand(b, even, nir_fgt_imm(b, nir_fabs(b, err), 0));
++   nir_def *same = nir_ige_imm(b, nir_ixor(b, s, err), 0);
++   nir_def *odd = nir_bcsel(b, same, nir_iadd_imm(b, s, 1), nir_iadd_imm(b, s, -1));
++   return nir_f2f16(b, nir_bcsel(b, adjust, odd, s));
++}
++
++/* libclc 19 loses signed zero on quadrant changes and near the pole
++ * of gamma. Keep its regular range reduction for the other inputs.
++ */
++static nir_def *
++cl_fix_pi_zero(nir_builder *b, unsigned op, nir_def *x, nir_def *val)
++{
++   nir_def *zero = nir_imm_floatN_t(b, 0, val->bit_size);
++   nir_def *sign = op == OpenCLstd_Cospi ? zero : x;
++   if (op == OpenCLstd_Tanpi) {
++      nir_def *half = nir_fmul_imm(b, x, 0.5);
++      nir_def *odd = nir_fneu(b, half, nir_ftrunc(b, half));
++      sign = nir_bcsel(b, odd, nir_fneg(b, x), x);
++   }
++   return nir_bcsel(b, nir_feq(b, val, zero), nir_copysign(b, zero, sign), val);
++}
++
++/* Range reduce with Gamma(x+1) = x*Gamma(x). In libclc 19 the trip via
++ * exp(lgamma(x)) loses precision near zero, overflows for negative arguments,
++ * and can return positive infinity after the reciprocal has underflowed.
++ * The degree-12 interpolant of Gamma(1.5+t) at the 13 Chebyshev roots
++ * t=cos((2k+1)*pi/26)/2 only needs to cover [-0.5, 0.5].
++ */
++static nir_def *
++cl_gamma(nir_builder *b, nir_def *input)
++{
++   const float coeff[] = {
++      0.00748471720726f, -0.0112188668863f, 0.0107319028612f, -0.0160368285506f,
++      0.0259603296035f, -0.0381859736863f, 0.0586011874866f, -0.0775093815496f,
++      0.144645646771f, -0.107295236053f, 0.414813451109f, 0.0323384013168f, 0.886226925453f,
++   };
++   nir_def *x = nir_f2f32(b, input);
++   nir_def *a = nir_fabs(b, x);
++   nir_def *n = nir_ftrunc(b, a);
++   nir_def *f = nir_fsub(b, a, n);
++   nir_def *negative = nir_flt_imm(b, x, 0);
++   nir_def *t = nir_fadd_imm(b, f, -0.5);
++   t = nir_bcsel(b, negative, nir_fneg(b, t), t);
++   nir_def *poly = nir_imm_float(b, coeff[0]);
++   for (unsigned j = 1; j < ARRAY_SIZE(coeff); ++j)
++      poly = nir_ffma_imm2(b, poly, t, coeff[j]);
++
++   /* The positive multiplier is (a-1)...(f+1). For negative inputs
++    * include the smallest factors in the denominator first to avoid
++    * premature overflow near poles. Keep four independent products.
++    */
++   nir_def *one = nir_imm_float(b, 1.0f);
++   nir_def *frac = nir_fmul(b, f, nir_fsub_imm(b, 1, f));
++   /* Include poly before multiplying the positive terms. Their product
++    * alone overflows just below the binary32 overflow point of Gamma. */
++   nir_def *prod[] = {nir_bcsel(b, negative, frac, poly), one, one, one};
++   for (unsigned j = 1; j <= 37; ++j) {
++      nir_def *term = nir_fmax(b, one, nir_fadd_imm(b, a, -(float)j));
++      prod[j % 4] = nir_fmul(b, prod[j % 4], term);
++   }
++   nir_def *q = nir_fmul(b, nir_fmul(b, prod[0], prod[1]),
++                         nir_fmul(b, prod[2], prod[3]));
++   nir_def *p = nir_bcsel(b, nir_flt_imm(b, a, 1), nir_fmul(b, poly, nir_frcp(b, a)), q);
++   nir_def *den = nir_fmul(b, q, nir_fmax(b, a, one));
++   nir_def *half = nir_fmul_imm(b, n, 0.5);
++   nir_def *even = nir_feq(b, half, nir_ftrunc(b, half));
++   nir_def *neg = nir_frcp(b, den);
++   neg = nir_bcsel(b, even, nir_fneg(b, neg), neg);
++   nir_def *res = nir_bcsel(b, negative, nir_fmul(b, poly, neg), p);
++   nir_def *inf = nir_imm_float(b, INFINITY);
++   res = nir_bcsel(b, nir_fge_imm(b, x, 36), inf, res);
++   nir_def *pole = nir_iand(b, negative, nir_feq(b, a, n));
++   res = nir_bcsel(b, pole, nir_imm_float(b, NAN), res);
++   res = nir_bcsel(b, nir_feq_imm(b, x, 0), nir_copysign(b, inf, x), res);
++   return input->bit_size == 16 ? nir_f2f16(b, res) : res;
++}
++
++/* The erfc tail loses precision in exp(-x*x) when fma is lowered
++ * to separate fmul and fadd. Split x so hi*hi is exact, reduce the
++ * exponent modulo log(2) with a split constant, then evaluate the
++ * Laplace continued fraction for the scaled complementary error.
++ */
++static nir_def *
++cl_fix_erfc_tail(nir_builder *b, nir_def *x, nir_def *val)
++{
++   const float log2e = 0x1.715476p+0f;
++   const float ln2_hi = 0x1.62e400p-1f;
++   nir_def *hi = nir_iand_imm(b, x, 0xfffff000);
++   nir_def *sq = nir_fmul(b, hi, hi);
++   nir_def *n = nir_ftrunc(b, nir_fmul_imm(b, sq, log2e));
++   nir_def *r = nir_fsub(b, nir_fmul_imm(b, n, ln2_hi), sq);
++   r = nir_ffma_imm1(b, n, 0.6931471805599453 - ln2_hi, r);
++   r = nir_ffma(b, nir_fsub(b, hi, x), nir_fadd(b, hi, x), r);
++   nir_def *y = nir_fmul(b, nir_fexp2(b, nir_fneg(b, n)),
++                         nir_fexp2(b, nir_fmul_imm(b, r, log2e)));
++   nir_def *z = x;
++   for (unsigned k = 12; k > 0; k--)
++      z = nir_ffma_imm1(b, nir_frcp(b, z), k * 0.5, x);
++   y = nir_fmul(b, nir_fmul_imm(b, y, 0.56418958355), nir_frcp(b, z));
++   y = nir_bcsel(b, nir_fgt_imm(b, x, 10), nir_imm_float(b, 0), y);
++   return nir_bcsel(b, nir_fgt_imm(b, x, 3.0), y, val);
++}
++
+ static nir_def *
+ handle_special(struct vtn_builder *b, uint32_t opcode,
+                unsigned num_srcs, nir_def **srcs, struct vtn_type **src_types,
+@@ -696,14 +814,14 @@
+       return nir_ldexp(nb, srcs[0], srcs[1]);
+    case OpenCLstd_Fma: {
+       /* FIXME: the software implementation only supports fp32 for now. */
+-      if ((nb->shader->options->lower_ffma32 && srcs[0]->bit_size == 32) ||
+-          (nb->shader->options->lower_ffma16 && srcs[0]->bit_size == 16))
++      if (nb->shader->options->lower_ffma32 && srcs[0]->bit_size == 32)
+          break;
+
+       /* OpenCL FMA is not allowed to be split. */
+-      const bool save_math_ctrl = nb->fp_math_ctrl;
++      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+       nb->fp_math_ctrl |= nir_fp_exact;
+-      nir_def *res = nir_ffma(nb, srcs[0], srcs[1], srcs[2]);
++      nir_def *res = srcs[0]->bit_size == 16 ? cl_half_fma(nb, srcs) :
++                     nir_ffma(nb, srcs[0], srcs[1], srcs[2]);
+       nb->fp_math_ctrl = save_math_ctrl;
+       return res;
+    }
+@@ -716,6 +834,18 @@
+    nir_def *ret = handle_clc_fn(b, opcode, num_srcs, srcs, src_types, dest_type);
+    if (!ret)
+       vtn_fail("No NIR equivalent");
++
++   if (ret->bit_size == 32 || ret->bit_size == 16) {
++      const unsigned saved = nb->fp_math_ctrl;
++      nb->fp_math_ctrl |= nir_fp_exact;
++      if (opcode == OpenCLstd_Sinpi || opcode == OpenCLstd_Cospi || opcode == OpenCLstd_Tanpi)
++         ret = cl_fix_pi_zero(nb, opcode, srcs[0], ret);
++      else if (opcode == OpenCLstd_Tgamma)
++         ret = cl_gamma(nb, srcs[0]);
++      else if (opcode == OpenCLstd_Erfc && ret->bit_size == 32)
++         ret = cl_fix_erfc_tail(nb, srcs[0], ret);
++      nb->fp_math_ctrl = saved;
++   }
+
+    /* libclc's cbrt() implementation fails to flush subnormal numbers to zero
+     * even when flush-to-zero is required. Manually flush its output.
+--- a/src/util/u_printf.c
++++ b/src/util/u_printf.c
+@@ -215,15 +215,24 @@
+
+             int component_count = 1;
+             if (vec_pos != NULL) {
+-               /* non vector part of the format */
+-               size_t base = mod_pos ? mod_pos - print_str : spec_pos;
+-               size_t l = base - (vec_pos - print_str) - 1;
+-               char *vec = strndup(&vec_pos[1], l);
+-               component_count = atoi(vec);
+-               free(vec);
+-
+-               /* remove the vector and precision stuff */
+-               memmove(&print_str[vec_pos - print_str], &print_str[spec_pos], 2);
++               char *end = NULL;
++               long count = strtol(vec_pos + 1, &end, 10);
++               if (end != (mod_pos ? mod_pos : print_str + spec_pos) ||
++                   (count != 2 && count != 3 && count != 4 &&
++                    count != 8 && count != 16)) {
++                  free(print_str);
++                  return;
++               }
++               component_count = count;
++
++               /* Drop the OpenCL vector width. For integers, h/hh carry
++                * signedness through vararg promotion, and l must survive
++                * for 64-bit elements on Linux. hl is OpenCL-only. */
++               const char *spec = &print_str[spec_pos];
++               if (mod_pos && strncmp(mod_pos, "hl", 2) &&
++                   strchr("diouxX", *spec))
++                  spec = mod_pos;
++               memmove(vec_pos, spec, strlen(spec) + 1);
+             }
+
+             /* in fact vec3 are vec4 */

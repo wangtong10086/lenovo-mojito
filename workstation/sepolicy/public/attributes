@@ -1,0 +1,15 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public SELinux attributes exported from system_ext to vendor sepolicy.
+# Allows private core domains declared in system/sepolicy/private/ (such as
+# mojito_linux_mgr) to receive strictly scoped vendor sysfs permissions without
+# modifying frozen system/sepolicy/public/ APIs.
+#
+
+attribute mojito_usb_sysfs_reader;
+
+attribute mojito_gpu_counter_controller;
+
+attribute mojito_connector_reader;

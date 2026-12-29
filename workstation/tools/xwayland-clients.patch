@@ -1,0 +1,33 @@
+--- a/os/connection.c
++++ b/os/connection.c
+@@ -83,6 +83,7 @@
+
+ #ifndef WIN32
+ #include <sys/socket.h>
++#include "mojito_display_peers.h"
+
+ #if defined(TCPCONN)
+ #include <netinet/in.h>
+@@ -630,6 +631,14 @@
+         return NullClient;
+     }
+     client->local = ComputeLocalClient(client);
++    if (!mojito_peers) {
++        static Bool attempted = FALSE;
++        if (!attempted) {
++            attempted = TRUE;
++            mojito_peers_init("mojito-display-v1-x11");
++        }
++    }
++    mojito_peer_open(fd);
+     ospoll_add(server_poll, fd,
+                ospoll_trigger_edge,
+                ClientReady,
+@@ -759,6 +768,7 @@
+ #ifdef XDMCP
+         XdmcpCloseDisplay(connection);
+ #endif
++        mojito_peer_close(connection);
+         ospoll_remove(server_poll, connection);
+         _XSERVTransDisconnect(oc->trans_conn);
+         _XSERVTransClose(oc->trans_conn);

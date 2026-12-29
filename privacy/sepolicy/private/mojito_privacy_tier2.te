@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tier-2 SELinux additions for native camera/microphone privacy mediators (TB522FU / mojito).
+# Strict Enforcing; zero permissive domains; zero neverallow violations.
+allow {
+    cameraserver
+    audioserver
+} mojito_app_environment_service:service_manager find;

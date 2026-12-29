@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+/vendor/bin/hw/mojito-display-hint u:object_r:vendor_mojito_display_hint_exec:s0
+/sys/devices/platform/soc/3d00000\.qcom,kgsl-3d0/kgsl/kgsl-3d0/(gpu_busy_percentage|gpu_clock_stats|clock_mhz|temp) u:object_r:sysfs_mojito_gpu_stats:s0
+/sys/kernel/mojito_video_busy u:object_r:sysfs_mojito_gpu_stats:s0
+
+# Keep ueventd restorecon consistent with the kernel labels.
+/sys/devices/platform/soc/ae00000\.qcom,mdss_mdp/drm/card0/card0-DSI-1/status u:object_r:vendor_mojito_connector_state:s0
+/sys/devices/platform/soc/ae00000\.qcom,mdss_mdp/drm/card0/card0-DP-1/enabled u:object_r:vendor_mojito_connector_state:s0
+/sys/devices/platform/soc/ae00000\.qcom,mdss_mdp/drm/card0/card0-DSI-1/enabled u:object_r:vendor_mojito_panel_info:s0
+/sys/devices/platform/soc/ae00000\.qcom,mdss_mdp/drm/card0/card0-DSI-1/edid u:object_r:vendor_mojito_panel_info:s0

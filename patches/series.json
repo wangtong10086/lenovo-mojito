@@ -1,0 +1,170 @@
+[
+  {
+    "project": "build/blueprint",
+    "revision": "7f2058de8155b05ea3c3f8317d33bfe732cacf8b",
+    "file": "build--blueprint.patch",
+    "sha256": "3cac95edf4405ccf7811d92a56921eea50a05b7232929a67bd61a979bcb373f1"
+  },
+  {
+    "project": "build/make",
+    "revision": "90d006387398ae6899145e6531a304500cfa0f70",
+    "file": "build--make.patch",
+    "sha256": "47af945b3fb12eb98ce93a40d2c23cc3eedf09a0a120dbb39cc8609c9f90fa25"
+  },
+  {
+    "project": "build/soong",
+    "revision": "e25cd8c9937ec7a739a209a310986064d4785dce",
+    "file": "build--soong.patch",
+    "sha256": "72ceb3526892b1fe12a69da8cf081c8b418b83f4c45f7177c96b5fcb2e34a867"
+  },
+  {
+    "project": "device/lineage/sepolicy",
+    "revision": "d6071a6cf321eb14fbab96b9c2910ea5eccb5baa",
+    "file": "device--lineage--sepolicy.patch",
+    "sha256": "9fd6d144f43cea9fb38f7d8459f8cf68a8b7b0702661cfa5cb71f98a3f21fbaf"
+  },
+  {
+    "project": "device/qcom/sepolicy",
+    "revision": "a8385f33b31aac5ba7f001413f4d67c7c9bf632e",
+    "file": "device--qcom--sepolicy.patch",
+    "sha256": "eb9027ca1ddbbced7754ce5a2df94941386128d4e1bd3eee1f5b8b5e075692a3"
+  },
+  {
+    "project": "device/qcom/sepolicy_vndr/sm8750",
+    "revision": "7b795876df6895b0792710829ec772613f8c83da",
+    "file": "device--qcom--sepolicy_vndr--sm8750.patch",
+    "sha256": "38d976cefe3903ab301eb9e594c719572e757d318620c1cb929e50ad23b8ff38"
+  },
+  {
+    "project": "external/libchrome-gestures",
+    "revision": "6c2310952338e9f094a1aeb6a83f7356ff5d6042",
+    "file": "external--libchrome-gestures.patch",
+    "sha256": "fc151b58212b466438d881145801c180a8726a08fc99083c6d949a8d19b809fa"
+  },
+  {
+    "project": "external/zstd",
+    "revision": "1bfdf8aef6bdec0e817c1f75aeaf382db22de668",
+    "file": "external--zstd.patch",
+    "sha256": "aecd18660829682a73f8373a831d6ec9c307099323e40756a9db4e39c4a6aedd"
+  },
+  {
+    "project": "frameworks/av",
+    "revision": "a4cbc7eac824fcf845a8115d23b76807e94fa8d3",
+    "file": "frameworks--av.patch",
+    "sha256": "d4b312aa740d62ec1394985df7844e46542b20f6eba374516a9e7cf7a0359bd2"
+  },
+  {
+    "project": "frameworks/base",
+    "revision": "ebdd8c50862877076b93c717e824c29318ea2d6d",
+    "file": "frameworks--base.patch",
+    "sha256": "4485d04a35b539c742491a47d014c9b0a7add7b9bb655e41dee457b7c41e0221"
+  },
+  {
+    "project": "frameworks/libs/systemui",
+    "revision": "0e181d3d5dd8456ee158d9ac8725d9cd59fecd28",
+    "file": "frameworks--libs--systemui.patch",
+    "sha256": "49d3bf4eb5d4c0cbfe771d041da57d1baba0507e55e6ce6f3e90faf6227c6661"
+  },
+  {
+    "project": "frameworks/native",
+    "revision": "2366c0f273df2d37a667e96c1c267d3459bf4568",
+    "file": "frameworks--native.patch",
+    "sha256": "0a2aeaebe4cc2485d992501bb7e2bfd0aa89f6f83f8541c4b137bc61c8e1c890"
+  },
+  {
+    "project": "hardware/lenovo",
+    "revision": "181641b790173defb1770c2f8d7b10a2a751639d",
+    "file": "hardware--lenovo.patch",
+    "sha256": "a1eac09bc5efd6077d09c851a9f738bb3d044b271002741620dce3509f392f18"
+  },
+  {
+    "project": "hardware/qcom-caf/sm8750/audio/pal",
+    "revision": "03fc7466c474263f01277f2cf8ef6413abf55ede",
+    "file": "hardware--qcom-caf--sm8750--audio--pal.patch",
+    "sha256": "e45d43d5516f545bfdf49b6d46437a8614b5fc7cf31d47fd8ff8874b18d22441"
+  },
+  {
+    "project": "hardware/qcom-caf/sm8750/display/hal",
+    "revision": "d25bacb3eeef27893673c7cbdb3dfacf2ad9949a",
+    "file": "hardware--qcom-caf--sm8750--display--hal.patch",
+    "sha256": "153b24cb591f08942f6f15052bdd9436cde465e905bddce9ee47e32144e504dd"
+  },
+  {
+    "project": "packages/apps/Launcher3",
+    "revision": "cdbaf5ab58de2cd776730e69ce782831026eaf3d",
+    "file": "packages--apps--Launcher3.patch",
+    "sha256": "7e8a93959da244c8dbb3db3cb8cd834999f95fc0d06443e06357c16d58b1ceec"
+  },
+  {
+    "project": "packages/apps/Settings",
+    "revision": "9f6fb1c1bd1d0a586eae0831c59b8539aaf6177c",
+    "file": "packages--apps--Settings.patch",
+    "sha256": "76e66b648466ede9bcef4f8c0f36051a7075193c8bd154915a363007668bd5b8"
+  },
+  {
+    "project": "packages/modules/Bluetooth",
+    "revision": "c5517a65a822b6ae525bcac632d1c5e7085bec26",
+    "file": "packages--modules--Bluetooth.patch",
+    "sha256": "f167a1e0d20400a34b5cc4a677946ede38bb37961f0f36f77a5b4eb9ec21f401"
+  },
+  {
+    "project": "packages/modules/Connectivity",
+    "revision": "7c04d866538e6f689823b769fb5c1e614ca0e295",
+    "file": "packages--modules--Connectivity.patch",
+    "sha256": "f93e6a8f627db42b02b89cfb75c39e143b6bed0c92acd6e978944e65f4599eeb"
+  },
+  {
+    "project": "packages/modules/Virtualization",
+    "revision": "22f1c9ee92b146e10c8f5e71338618f77ab1631e",
+    "file": "packages--modules--Virtualization.patch",
+    "sha256": "c58e70446f0f48351352fb86db994b66de3327ea8444294bf11c5db9dd4e743b"
+  },
+  {
+    "project": "packages/modules/Wifi",
+    "revision": "a037b186db71f3a2de964875925f026842c24d6f",
+    "file": "packages--modules--Wifi.patch",
+    "sha256": "6b1e60cb746f21df8106ddf7ef3bbf56c5191a708600e277cf3a9b3482ea8ae3"
+  },
+  {
+    "project": "packages/providers/CalendarProvider",
+    "revision": "8636011ebbb6f25cf45edd914700811275c1b0ba",
+    "file": "packages--providers--CalendarProvider.patch",
+    "sha256": "5709f5d3e76a5dcf2ae67b3bcb632f85ffd23c3796f3ac57c9572707e68b049d"
+  },
+  {
+    "project": "packages/providers/ContactsProvider",
+    "revision": "48149493947b89699c4e158a22739b5182136b57",
+    "file": "packages--providers--ContactsProvider.patch",
+    "sha256": "e6177df263c41b6096c49a09dfc0e80be7608677e0f523d1d0d14fa98d4f9f31"
+  },
+  {
+    "project": "packages/providers/MediaProvider",
+    "revision": "61d7a059854cf2f96b67227917ae54cb1332fce9",
+    "file": "packages--providers--MediaProvider.patch",
+    "sha256": "5f6034851060cfc77165d108a187e822d6cf4e8b8b1ee4f4e5b9d99dc4a86f98"
+  },
+  {
+    "project": "system/sepolicy",
+    "revision": "50f04a0f2c10954c74fb4df1947db338332430d8",
+    "file": "system--sepolicy.patch",
+    "sha256": "0b7ef37dc1952f0f9dd6f9bb3eac655b449d0f5345d73f6d7856170c947d6077"
+  },
+  {
+    "project": "system/update_engine",
+    "revision": "b12fb307bb2f96c06370d143e38c3630f14044e0",
+    "file": "system--update_engine.patch",
+    "sha256": "be827927764107353de33b8d4c4646c84b94bb541286f218c93bb1e0b6b56259"
+  },
+  {
+    "project": "vendor/lineage",
+    "revision": "be774b63454706df377dffaeaa2f55a06a4ecb72",
+    "file": "vendor--lineage.patch",
+    "sha256": "fae7b9deee4bf9a866ad928b7a671fe0d921afaf36d091f6cc89ecf560aff6e7"
+  },
+  {
+    "project": "vendor/qcom/opensource/power",
+    "revision": "a6984e1ec7774cbd1956346b1f74d8b578138729",
+    "file": "vendor--qcom--opensource--power.patch",
+    "sha256": "a8c9322a9bd5c2116bae6c03e213136b991babb3eb1be8a8130b179ab9d063d6"
+  }
+]

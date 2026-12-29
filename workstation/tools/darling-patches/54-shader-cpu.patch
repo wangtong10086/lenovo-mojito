@@ -1,0 +1,122 @@
+diff --git a/private-include/indium/shader-cpu.private.hpp b/private-include/indium/shader-cpu.private.hpp
+new file mode 100644
+index 0000000..dac2e14
+--- /dev/null
++++ b/private-include/indium/shader-cpu.private.hpp
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: MPL-2.0
++#pragma once
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <sys/resource.h>
++#include <time.h>
++
++namespace Indium {
++// Report CPU charged to the *calling* threads only. A Vulkan driver
++// may also have worker threads. The process total includes those, other
++// application work and startup. Neither field measures GPU execution.
++struct ShaderCPU {
++	enum Stage { AIR, Graphics, Compute };
++	std::atomic<unsigned long long> nanos[3] {}, calls[3] {}, invalid {};
++
++	static ShaderCPU* get() {
++		static auto* stats = []() -> ShaderCPU* {
++			auto flag = std::getenv("INDIUM_CACHE_STATS");
++			if (!flag || std::strcmp(flag, "1")) return nullptr;
++			auto* made = new ShaderCPU;
++			std::atexit([] {
++				auto* s = get();
++				struct rusage usage {};
++				auto rc = getrusage(RUSAGE_SELF, &usage);
++				unsigned long long total = rc == 0 ?
++					(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000ULL +
++					usage.ru_utime.tv_usec + usage.ru_stime.tv_usec : 0;
++				std::fprintf(stderr, "INDIUM_CPU process_us=%llu air_ns=%llu graphics_ns=%llu compute_ns=%llu "
++					"translations=%llu graphics=%llu compute=%llu invalid=%llu\n",
++					total, s->nanos[AIR].load(), s->nanos[Graphics].load(), s->nanos[Compute].load(),
++					s->calls[AIR].load(), s->calls[Graphics].load(), s->calls[Compute].load(),
++					s->invalid.load() + (rc != 0));
++			});
++			return made;
++		}();
++		return stats;
++	}
++
++	static unsigned long long threadTime() {
++		struct timespec t {};
++		if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
++		return t.tv_sec * 1000000000ULL + t.tv_nsec;
++	}
++
++	template<class F>
++	static auto measure(Stage stage, F work) {
++		auto* s = get();
++		if (!s) return work();
++		auto start = threadTime();
++		auto result = work();
++		auto end = threadTime();
++		++s->calls[stage];
++		if (start && end >= start) s->nanos[stage] += end - start;
++		else ++s->invalid;
++		return result;
++	}
++};
++}
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 557b430..155a2b4 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -1,4 +1,5 @@
+ #include <indium/device.private.hpp>
++#include <indium/shader-cpu.private.hpp>
+ #include <indium/counter.private.hpp>
+ #include <ctime>
+ #include <indium/memory-type.private.hpp>
+@@ -1298,7 +1299,9 @@ std::shared_ptr<Indium::CommandQueue> Indium::PrivateDevice::newCommandQueue() {
+ };
+ 
+ VkResult Indium::PrivateDevice::createGraphicsPipeline(const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline) {
+-	VkResult result = DynamicVK::vkCreateGraphicsPipelines(_device, _pipelineCache->handle(), 1, &info, nullptr, pipeline);
++	VkResult result = ShaderCPU::measure(ShaderCPU::Graphics, [&] {
++		return DynamicVK::vkCreateGraphicsPipelines(_device, _pipelineCache->handle(), 1, &info, nullptr, pipeline);
++	});
+ 	if (result == VK_SUCCESS) {
+ 		_pipelineCache->noteChanged();
+ 	}
+@@ -1306,7 +1309,9 @@ VkResult Indium::PrivateDevice::createGraphicsPipeline(const VkGraphicsPipelineC
+ };
+ 
+ VkResult Indium::PrivateDevice::createComputePipeline(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
+-	VkResult result = DynamicVK::vkCreateComputePipelines(_device, _pipelineCache->handle(), 1, &info, nullptr, pipeline);
++	VkResult result = ShaderCPU::measure(ShaderCPU::Compute, [&] {
++		return DynamicVK::vkCreateComputePipelines(_device, _pipelineCache->handle(), 1, &info, nullptr, pipeline);
++	});
+ 	if (result == VK_SUCCESS) {
+ 		_pipelineCache->noteChanged();
+ 	}
+diff --git a/src/indium/translation-store.cpp b/src/indium/translation-store.cpp
+index a7b51de..0ff7b75 100644
+--- a/src/indium/translation-store.cpp
++++ b/src/indium/translation-store.cpp
+@@ -1,6 +1,7 @@
+ // Copyright (C) 2026 Lubos Dolezel
+ 
+ #include <indium/translation-store.private.hpp>
++#include <indium/shader-cpu.private.hpp>
+ #include <indium/cache-files.private.hpp>
+ #include <indium/pipeline-cache.private.hpp>
+ #include <record-id.hpp>
+@@ -249,7 +250,9 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
+ 	auto start = std::chrono::steady_clock::now();
+ 	size_t translatedSize = 0;
+ 	auto fresh = std::make_shared<TranslationCache::Entry>();
+-	void* translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
++	void* translatedData = ShaderCPU::measure(ShaderCPU::AIR, [&] {
++		return Iridium::translate(data, length, translatedSize, fresh->outputInfo);
++	});
+ 
+ 	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
+ 	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer

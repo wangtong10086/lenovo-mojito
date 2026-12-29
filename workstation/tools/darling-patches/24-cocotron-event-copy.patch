@@ -1,0 +1,30 @@
+diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+index fe33104..56e1c50 100644
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -101,6 +101,12 @@ NSEvent *NSEventApplyLocalMonitors(NSEvent *event) {
+
+ @implementation NSEvent
+
++// Dispatched events are immutable. Retaining the concrete event also keeps
++// its subclass data and any originating CGEvent and Carbon EventRef alive.
++- (id) copyWithZone: (NSZone *) zone {
++    return [self retain];
++}
++
+ // The mouse motion is coalesced in HIToolbox's event queue, which holds AppKit's events
+ + (void) setMouseCoalescingEnabled: (BOOL) flag {
+     SetMouseCoalescingEnabled(flag, NULL);
+diff --git a/AppKit/include/AppKit/NSEvent.h b/AppKit/include/AppKit/NSEvent.h
+index e2e7636..63c82f5 100644
+--- a/AppKit/include/AppKit/NSEvent.h
++++ b/AppKit/include/AppKit/NSEvent.h
+@@ -357,7 +357,7 @@ typedef NS_OPTIONS(NSUInteger, NSEventSwipeTrackingOptions) {
+ // Legacy ObjC ABI (i386): instance size must stay 0x3c, Apple's; an
+ // application's subclass is laid out right after it. New state goes to a
+ // side structure, never to a larger ivar block.
+-@interface NSEvent : NSObject {
++@interface NSEvent : NSObject <NSCopying> {
+     NSEventType _type;
+     NSPoint _locationInWindow;
+     NSEventModifierFlags _modifierFlags;

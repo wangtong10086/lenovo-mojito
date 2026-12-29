@@ -1,0 +1,155 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -46,6 +46,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_upload_mgr.h"
+ #include "util/os_file.h"
++#include <sys/stat.h>
+ #include "frontend/winsys_handle.h"
+
+ #if !defined(__APPLE__)
+@@ -1332,6 +1333,18 @@
+       .depthPitch = 0,
+    };
+
++   /* Rusticl imports GL objects from this GPU only. Mesa GL interop
++    * carries a row stride but no layer stride. Recreate the exporting
++    * Zink/Turnip layout for single-plane linear arrays and volumes,
++    * and validate it before binding any external memory.
++    */
++   bool native_layers = alloc_info->whandle &&
++                        ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++                        (ici.arrayLayers > 1 || ici.extent.depth > 1) &&
++                        ici.mipLevels == 1 && ici.samples == VK_SAMPLE_COUNT_1_BIT &&
++                        modifiers_count == 1 && modifiers[0] == DRM_FORMAT_MOD_LINEAR &&
++                        !plane_layout.offset && num_planes == 1 && !obj->is_aux;
++
+    obj->render_target = (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+
+    if (ici.tiling == VK_IMAGE_TILING_OPTIMAL) {
+@@ -1347,7 +1360,8 @@
+       ici.pNext = &emici;
+
+       assert(ici.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || mod != DRM_FORMAT_MOD_INVALID);
+-      if (alloc_info->whandle && ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      if (alloc_info->whandle && ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          !native_layers) {
+          assert(mod == alloc_info->whandle->modifier || !winsys_modifier);
+          idfmeci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+          idfmeci.pNext = ici.pNext;
+@@ -1446,6 +1460,17 @@
+    }
+
+    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
++   if (native_layers) {
++      VkImageSubresource plane = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
++      VkSubresourceLayout layout;
++      struct stat st;
++      VKSCR(GetImageSubresourceLayout)(screen->dev, obj->image, &plane, &layout);
++      if (obj->modifier != DRM_FORMAT_MOD_LINEAR || layout.offset ||
++          layout.rowPitch != plane_layout.rowPitch ||
++          fstat(alloc_info->whandle->handle, &st) || st.st_size <= 0 ||
++          reqs.size > (VkDeviceSize)st.st_size)
++         return roc_fail_and_cleanup_object;
++   }
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    else
+--- a/src/gallium/frontends/rusticl/core/gl.rs
++++ b/src/gallium/frontends/rusticl/core/gl.rs
+@@ -10,7 +10,7 @@
+ use crate::core::queue::*;
+ use crate::core::util::*;
+
+-use libc_rust_gen::{close, dlsym};
++use libc_rust_gen::{close, dlclose, dlopen, dlsym, RTLD_LAZY, RTLD_NOLOAD};
+ use mesa_rust::pipe::context::RWFlags;
+ use mesa_rust_gen::pipe_fd_type;
+ use rusticl_opencl_gen::*;
+@@ -30,30 +30,44 @@
+ type CLGLMappings = Option<HashMap<PipeResourceOwned, PipeResourceOwned>>;
+
+ pub struct XPlatManager {
++    local_lib: *mut c_void,
+     #[cfg(glx)]
+     glx_get_proc_addr: PFNGLXGETPROCADDRESSPROC,
+     egl_get_proc_addr: PFNEGLGETPROCADDRESSPROC,
+ }
+
+-impl Default for XPlatManager {
+-    fn default() -> Self {
+-        Self::new()
++impl Drop for XPlatManager {
++    fn drop(&mut self) {
++        if !self.local_lib.is_null() {
++            unsafe { dlclose(self.local_lib) };
++        }
+     }
+ }
+
+ impl XPlatManager {
+-    pub fn new() -> Self {
+-        Self {
+-            #[cfg(glx)]
+-            glx_get_proc_addr: Self::get_proc_address_func(c"glXGetProcAddress"),
+-            egl_get_proc_addr: Self::get_proc_address_func(c"eglGetProcAddress"),
+-        }
+-    }
+-
+-    fn get_proc_address_func<T>(name: &CStr) -> T {
++    fn new(egl: bool) -> Self {
++        let (name, soname) = if egl {
++            (c"eglGetProcAddress", c"libEGL.so.1")
++        } else {
++            (c"glXGetProcAddress", c"libGLX.so.0")
++        };
++        let mut local_lib = ptr::null_mut();
+         unsafe {
+-            let pfn = dlsym(ptr::null_mut(), name.as_ptr());
+-            mem::transmute_copy(&pfn)
++            let mut pfn = dlsym(ptr::null_mut(), name.as_ptr());
++            // libepoxy can load GLVND with RTLD_LOCAL. Pin only the existing
++            // dispatch library for the lifetime of the shared context.
++            if pfn.is_null() {
++                local_lib = dlopen(soname.as_ptr(), (RTLD_LAZY | RTLD_NOLOAD) as i32);
++                if !local_lib.is_null() {
++                    pfn = dlsym(local_lib, name.as_ptr());
++                }
++            }
++            Self {
++                local_lib,
++                #[cfg(glx)]
++                glx_get_proc_addr: if egl { None } else { mem::transmute_copy(&pfn) },
++                egl_get_proc_addr: if egl { mem::transmute_copy(&pfn) } else { None },
++            }
+         }
+     }
+
+@@ -157,7 +171,6 @@
+             version: 4,
+             ..Default::default()
+         };
+-        let xplat_manager = XPlatManager::new();
+
+         // More than one of the attributes CL_CGL_SHAREGROUP_KHR, CL_EGL_DISPLAY_KHR,
+         // CL_GLX_DISPLAY_KHR, and CL_WGL_HDC_KHR is set to a non-default value.
+@@ -169,6 +182,7 @@
+             return Ok(None);
+         }
+
++        let xplat_manager = XPlatManager::new(!egl_display.is_null());
+         if !egl_display.is_null() {
+             let egl_query_device_info_func = xplat_manager
+                 .MesaGLInteropEGLQueryDeviceInfo()?
+--- a/src/gallium/frontends/rusticl/meson.build
++++ b/src/gallium/frontends/rusticl/meson.build
+@@ -232,7 +232,8 @@
+   args : [
+     rusticl_bindgen_args,
+     '--allowlist-function',     'close',
+-    '--allowlist-function',     'dlsym',
++    '--allowlist-function',     'dl(open|sym|close)',
++    '--allowlist-var',          'RTLD_(LAZY|NOLOAD)',
+     '--allowlist-function',     'free',
+     '--allowlist-function',     'malloc',
+   ]

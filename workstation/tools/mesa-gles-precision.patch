@@ -1,0 +1,58 @@
+Keep implicit cube gradients stable and respect ESSL 1.00 scope (MIT).
+
+Keep the argument expression of a cube lookup at full precision on a
+fragment stage without half-precision derivatives. Still lower the result
+according to sampler precision. Keep the acos polynomial in
+its original precision near the endpoint. Respect the separate scope of
+a function body under ESSL 1.00 section 4.2.2.
+
+--- a/src/compiler/glsl/ast_to_hir.cpp
++++ b/src/compiler/glsl/ast_to_hir.cpp
+@@ -6674,4 +6674,10 @@
+    }
+
++   /* ESSL 1.00 section 4.2 nests the function body inside the scope
++    * of its parameters. Later revisions share a single scope.
++    */
++   if (state->language_version == 100)
++      this->body->new_scope = true;
++
+    /* Convert the body of the function to HIR. */
+    this->body->hir(&signature->body, state);
+--- a/src/compiler/glsl/lower_precision.cpp
++++ b/src/compiler/glsl/lower_precision.cpp
+@@ -463,4 +463,12 @@
+       return ir->callee->return_precision;
+
++   /* Near x = 1, acos subtracts two nearly equal angles. Keep the
++    * original implementation for 32-bit inputs instead of demoting
++    * the polynomial and both subtractions to half precision.
++    */
++   if (glsl_type_is_32bit(ir->callee->return_type) &&
++       !strcmp(ir->callee_name(), "acos"))
++      return GLSL_PRECISION_HIGH;
++
+    /* Handle special calls. */
+    if (ir->callee->is_builtin() && ir->actual_parameters.length()) {
+@@ -561,4 +569,21 @@
+    assert(var->data.mode == ir_var_temporary);
+
++   /* Cube face projection amplifies rounding before the implicit LOD
++    * derivatives. On hardware without fp16 derivatives, keep the direction
++    * expression at full precision just as we do for explicit dFdx/dFdy.
++    * The sampler still determines the precision of the result.
++    */
++   if (stage == MESA_SHADER_FRAGMENT &&
++       !screen->shader_caps[stage].fp16_derivatives &&
++       ir->callee->is_builtin() &&
++       (!strcmp(ir->callee_name(), "textureCube") ||
++        !strcmp(ir->callee_name(), "texture") ||
++        !strcmp(ir->callee_name(), "textureQueryLod"))) {
++      auto *sampler = (ir_rvalue *)ir->actual_parameters.get_head();
++      if (glsl_type_is_sampler(sampler->type) &&
++          sampler->type->sampler_dimensionality == GLSL_SAMPLER_DIM_CUBE)
++         _mesa_set_remove_key(lowerable_rvalues, (ir_rvalue *)sampler->next);
++   }
++
+    unsigned return_precision = handle_call(ir, lowerable_rvalues, screen,
+                                            stage);

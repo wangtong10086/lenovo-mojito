@@ -1,0 +1,2437 @@
+diff --git a/src/CoreAudio/AudioToolbox/AudioFileStream.cpp b/src/CoreAudio/AudioToolbox/AudioFileStream.cpp
+new file mode 100644
+index 00000000..7020ccb6
+--- /dev/null
++++ b/src/CoreAudio/AudioToolbox/AudioFileStream.cpp
+@@ -0,0 +1,1748 @@
++/*
++This file is part of Darling.
++
++Copyright (C) 2026 Darling Developers
++
++Darling is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++Darling is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++
++You should have received a copy of the GNU General Public License
++along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "AudioFileStream.h"
++#include "../FFmpegAvailability.h"
++
++#include <CarbonCore/MacErrors.h>
++#include <CoreFoundation/CoreFoundation.h>
++
++#include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/avutil.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/dict.h>
++#include <libavutil/intreadwrite.h>
++#include <libavutil/mathematics.h>
++#include <libavutil/mem.h>
++}
++
++#define AFS_EXPORT __attribute__((visibility("default")))
++
++namespace {
++
++static constexpr int AFS_IO_BUFFER_SIZE = 16 * 1024;
++static constexpr size_t AFS_BATCH_MAX_PACKETS = 64;
++static constexpr size_t AFS_BATCH_MAX_BYTES = 64 * 1024;
++static constexpr size_t AFS_MAX_PACKET_OFFSET_ENTRIES = 4 * 1000 * 1000;
++static constexpr int AFS_MAX_SINGLE_PACKET_BYTES = 4 * 1024 * 1024;
++static constexpr char AFS_FORMAT_WHITELIST[] =
++	"mp3,aac,flac,mov,mp4,m4a,3gp,3g2,mj2,ogg,opus,wav,aiff,caf,ac3,eac3,amr";
++
++static constexpr UInt32 kAudioFileOggFallbackType = 'OggS';
++
++struct PcmCodecEntry {
++	AVCodecID codec;
++	UInt32 flags;
++	UInt32 bits;
++};
++
++static const PcmCodecEntry kPcmCodecs[] = {
++	{ AV_CODEC_ID_PCM_U8,     0,                                                             8  },
++	{ AV_CODEC_ID_PCM_S8,     kAudioFormatFlagIsSignedInteger,                               8  },
++	{ AV_CODEC_ID_PCM_S16LE,  kAudioFormatFlagIsSignedInteger,                               16 },
++	{ AV_CODEC_ID_PCM_S16BE,  kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian, 16 },
++	{ AV_CODEC_ID_PCM_S24LE,  kAudioFormatFlagIsSignedInteger,                               24 },
++	{ AV_CODEC_ID_PCM_S24BE,  kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian, 24 },
++	{ AV_CODEC_ID_PCM_S32LE,  kAudioFormatFlagIsSignedInteger,                               32 },
++	{ AV_CODEC_ID_PCM_S32BE,  kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian, 32 },
++	{ AV_CODEC_ID_PCM_F32LE,  kAudioFormatFlagIsFloat,                                       32 },
++	{ AV_CODEC_ID_PCM_F32BE,  kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian,         32 },
++	{ AV_CODEC_ID_PCM_F64LE,  kAudioFormatFlagIsFloat,                                       64 },
++	{ AV_CODEC_ID_PCM_F64BE,  kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian,         64 },
++};
++
++static int codecChannels(const AVCodecParameters* par)
++{
++#if LIBAVUTIL_VERSION_MAJOR >= 58 || LIBAVCODEC_VERSION_MAJOR >= 60
++	return par->ch_layout.nb_channels;
++#else
++	return par->channels;
++#endif
++}
++
++static AudioChannelLayoutTag channelLayoutTagForCount(UInt32 channels)
++{
++	switch (channels)
++	{
++		case 1: return kAudioChannelLayoutTag_Mono;
++		case 2: return kAudioChannelLayoutTag_Stereo;
++		case 3: return kAudioChannelLayoutTag_MPEG_3_0_A;
++		case 4: return kAudioChannelLayoutTag_Quadraphonic;
++		case 5: return kAudioChannelLayoutTag_MPEG_5_0_A;
++		case 6: return kAudioChannelLayoutTag_MPEG_5_1_A;
++		case 7: return kAudioChannelLayoutTag_MPEG_6_1_A;
++		case 8: return kAudioChannelLayoutTag_MPEG_7_1_A;
++		default:
++			return channels > 0
++				? (kAudioChannelLayoutTag_DiscreteInOrder | (channels & 0xFFFFu))
++				: kAudioChannelLayoutTag_Unknown;
++	}
++}
++
++static bool parseFlacStreamInfo(const uint8_t* data, int size, int& sampleRate, int& channels, int& bitsPerSample, UInt32& fixedBlockSize, SInt64& totalSamples)
++{
++	if (!data || size < 34)
++		return false;
++	const uint16_t minBlock = AV_RB16(data);
++	const uint16_t maxBlock = AV_RB16(data + 2);
++	const uint64_t packed = AV_RB64(data + 10);
++	sampleRate = static_cast<int>((packed >> 44) & 0xFFFFFu);
++	channels = static_cast<int>(((packed >> 41) & 0x7u) + 1);
++	bitsPerSample = static_cast<int>(((packed >> 36) & 0x1Fu) + 1);
++	totalSamples = static_cast<SInt64>(packed & 0xFFFFFFFFFull);
++	fixedBlockSize = (minBlock > 0 && minBlock == maxBlock) ? static_cast<UInt32>(minBlock) : 0;
++	return sampleRate > 0 && channels > 0;
++}
++
++static bool buildAsbdFromCodecPar(const AVCodecParameters* par, AudioStreamBasicDescription& out)
++{
++	out = AudioStreamBasicDescription{};
++	int channels = codecChannels(par);
++	int sampleRate = par->sample_rate;
++	int flacBits = 0;
++	UInt32 flacFixedBlock = 0;
++	SInt64 flacTotalSamples = 0;
++
++	if (par->codec_id == AV_CODEC_ID_FLAC && par->extradata && par->extradata_size >= 34)
++	{
++		int sr = 0, ch = 0;
++		if (parseFlacStreamInfo(par->extradata, par->extradata_size, sr, ch, flacBits, flacFixedBlock, flacTotalSamples))
++		{
++			if (sampleRate <= 0)
++				sampleRate = sr;
++			if (channels <= 0)
++				channels = ch;
++		}
++	}
++
++	if (par->codec_id == AV_CODEC_ID_OPUS && sampleRate <= 0)
++		sampleRate = 48000;
++
++	if (sampleRate <= 0 || channels <= 0)
++		return false;
++
++	out.mSampleRate = static_cast<Float64>(sampleRate);
++	out.mChannelsPerFrame = static_cast<UInt32>(channels);
++
++	for (const PcmCodecEntry& pcm : kPcmCodecs)
++	{
++		if (pcm.codec == par->codec_id)
++		{
++			out.mFormatID = kAudioFormatLinearPCM;
++			out.mFormatFlags = pcm.flags | kAudioFormatFlagIsPacked;
++			out.mBitsPerChannel = pcm.bits;
++			out.mFramesPerPacket = 1;
++			out.mBytesPerFrame = (pcm.bits / 8) * out.mChannelsPerFrame;
++			out.mBytesPerPacket = out.mBytesPerFrame;
++			return true;
++		}
++	}
++
++	switch (par->codec_id)
++	{
++		case AV_CODEC_ID_PCM_MULAW:
++			out.mFormatID = kAudioFormatULaw;
++			out.mBitsPerChannel = 8;
++			out.mFramesPerPacket = 1;
++			out.mBytesPerFrame = out.mChannelsPerFrame;
++			out.mBytesPerPacket = out.mChannelsPerFrame;
++			return true;
++		case AV_CODEC_ID_PCM_ALAW:
++			out.mFormatID = kAudioFormatALaw;
++			out.mBitsPerChannel = 8;
++			out.mFramesPerPacket = 1;
++			out.mBytesPerFrame = out.mChannelsPerFrame;
++			out.mBytesPerPacket = out.mChannelsPerFrame;
++			return true;
++		case AV_CODEC_ID_MP1:
++			out.mFormatID = kAudioFormatMPEGLayer1;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 384;
++			return true;
++		case AV_CODEC_ID_MP2:
++			out.mFormatID = kAudioFormatMPEGLayer2;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 1152;
++			return true;
++		case AV_CODEC_ID_MP3:
++			out.mFormatID = kAudioFormatMPEGLayer3;
++			out.mFramesPerPacket = par->frame_size > 0
++				? static_cast<UInt32>(par->frame_size)
++				: (sampleRate > 24000 ? 1152u : 576u);
++			return true;
++		case AV_CODEC_ID_AAC:
++			out.mFormatID = kAudioFormatMPEG4AAC;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 1024;
++			return true;
++		case AV_CODEC_ID_FLAC:
++		{
++			out.mFormatID = kAudioFormatFLAC;
++			int bits = par->bits_per_raw_sample ? par->bits_per_raw_sample : par->bits_per_coded_sample;
++			if (!bits)
++				bits = flacBits;
++			out.mFormatFlags = (bits == 16) ? kAppleLosslessFormatFlag_16BitSourceData
++				: (bits == 20) ? kAppleLosslessFormatFlag_20BitSourceData
++				: (bits == 24) ? kAppleLosslessFormatFlag_24BitSourceData
++				: (bits == 32) ? kAppleLosslessFormatFlag_32BitSourceData : 0;
++			if (par->frame_size > 0)
++				out.mFramesPerPacket = static_cast<UInt32>(par->frame_size);
++			else if (flacFixedBlock > 0)
++				out.mFramesPerPacket = flacFixedBlock;
++			return true;
++		}
++		case AV_CODEC_ID_ALAC:
++		{
++			out.mFormatID = kAudioFormatAppleLossless;
++			const int bits = par->bits_per_raw_sample ? par->bits_per_raw_sample : par->bits_per_coded_sample;
++			out.mFormatFlags = (bits == 16) ? kAppleLosslessFormatFlag_16BitSourceData
++				: (bits == 20) ? kAppleLosslessFormatFlag_20BitSourceData
++				: (bits == 24) ? kAppleLosslessFormatFlag_24BitSourceData
++				: (bits == 32) ? kAppleLosslessFormatFlag_32BitSourceData : 0;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 4096;
++			return true;
++		}
++		case AV_CODEC_ID_OPUS:
++			out.mFormatID = kAudioFormatOpus;
++			out.mFramesPerPacket = 0; // Variable packet durations (2.5-60ms)
++			return true;
++		case AV_CODEC_ID_AC3:
++			out.mFormatID = kAudioFormatAC3;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 1536;
++			return true;
++		case AV_CODEC_ID_EAC3:
++			out.mFormatID = kAudioFormatEnhancedAC3;
++			out.mFramesPerPacket = par->frame_size > 0 ? static_cast<UInt32>(par->frame_size) : 1536;
++			return true;
++		case AV_CODEC_ID_AMR_NB:
++			out.mFormatID = kAudioFormatAMR;
++			out.mFramesPerPacket = 160;
++			return true;
++		case AV_CODEC_ID_AMR_WB:
++			out.mFormatID = kAudioFormatAMR_WB;
++			out.mFramesPerPacket = 320;
++			return true;
++		case AV_CODEC_ID_ADPCM_IMA_QT:
++			out.mFormatID = kAudioFormatAppleIMA4;
++			out.mFramesPerPacket = 64;
++			return true;
++		default:
++			return false;
++	}
++}
++
++static AudioFileTypeID fileFormatFromDemuxer(const AVFormatContext* fmt, const AVCodecParameters* par, AudioFileTypeID hint)
++{
++	const char* name = (fmt && fmt->iformat && fmt->iformat->name) ? fmt->iformat->name : "";
++
++	if (strcmp(name, "aac") == 0)
++		return kAudioFileAAC_ADTSType;
++	if (strstr(name, "mp3") != nullptr)
++	{
++		if (par->codec_id == AV_CODEC_ID_MP1)
++			return kAudioFileMP1Type;
++		if (par->codec_id == AV_CODEC_ID_MP2)
++			return kAudioFileMP2Type;
++		return kAudioFileMP3Type;
++	}
++	if (strstr(name, "flac") != nullptr)
++		return kAudioFileFLACType;
++	if (strstr(name, "wav") != nullptr)
++		return kAudioFileWAVEType;
++	if (strstr(name, "aiff") != nullptr)
++		return (par->codec_id == AV_CODEC_ID_PCM_S16BE || par->codec_id == AV_CODEC_ID_PCM_S8
++			|| par->codec_id == AV_CODEC_ID_PCM_S24BE || par->codec_id == AV_CODEC_ID_PCM_S32BE)
++			? kAudioFileAIFFType : kAudioFileAIFCType;
++	if (strstr(name, "caf") != nullptr)
++		return kAudioFileCAFType;
++	if (strstr(name, "ac3") != nullptr)
++		return kAudioFileAC3Type;
++	if (strstr(name, "amr") != nullptr)
++		return kAudioFileAMRType;
++	if (strstr(name, "mov") != nullptr || strstr(name, "mp4") != nullptr || strstr(name, "m4a") != nullptr)
++	{
++		if (hint == kAudioFileMPEG4Type || hint == kAudioFileM4AType || hint == kAudioFileM4BType
++			|| hint == kAudioFile3GPType || hint == kAudioFile3GP2Type)
++			return hint;
++
++		if (const AVDictionaryEntry* brand = av_dict_get(fmt->metadata, "major_brand", nullptr, 0))
++		{
++			if (strncmp(brand->value, "M4B", 3) == 0)
++				return kAudioFileM4BType;
++			if (strncmp(brand->value, "3gp", 3) == 0)
++				return kAudioFile3GPType;
++			if (strncmp(brand->value, "3g2", 3) == 0)
++				return kAudioFile3GP2Type;
++			if (strncmp(brand->value, "M4A", 3) == 0)
++				return kAudioFileM4AType;
++			if (strncmp(brand->value, "mp4", 3) == 0 || strncmp(brand->value, "isom", 4) == 0)
++				return kAudioFileMPEG4Type;
++		}
++		return kAudioFileM4AType;
++	}
++	if (strstr(name, "ogg") != nullptr || strstr(name, "opus") != nullptr)
++		return hint ? hint : kAudioFileOggFallbackType;
++
++	return hint ? hint : kAudioFileMP3Type;
++}
++
++static bool isSelfSyncStreamFormat(AudioFileTypeID fileFormat)
++{
++	switch (fileFormat)
++	{
++		case kAudioFileMP3Type:
++		case kAudioFileMP2Type:
++		case kAudioFileMP1Type:
++		case kAudioFileAAC_ADTSType:
++		case kAudioFileAC3Type:
++			return true;
++		default:
++			return false;
++	}
++}
++
++static int adtsHeaderLength(const uint8_t* data, int size)
++{
++	if (!data || size < 7)
++		return 0;
++	if (data[0] != 0xFF || (data[1] & 0xF0) != 0xF0)
++		return 0;
++	const int hdrLen = (data[1] & 0x01) ? 7 : 9;
++	return (size > hdrLen) ? hdrLen : 0;
++}
++
++static bool synthesizeAscFromAdts(const uint8_t* data, int size, std::vector<uint8_t>& outAsc)
++{
++	if (adtsHeaderLength(data, size) == 0)
++		return false;
++
++	const uint8_t objectType = static_cast<uint8_t>(((data[2] >> 6) & 0x03) + 1);
++	const uint8_t srIndex = static_cast<uint8_t>((data[2] >> 2) & 0x0F);
++	const uint8_t chConfig = static_cast<uint8_t>(((data[2] & 0x01) << 2) | ((data[3] >> 6) & 0x03));
++
++	if (srIndex >= 13)
++		return false;
++
++	uint8_t asc[2];
++	asc[0] = static_cast<uint8_t>((objectType << 3) | (srIndex >> 1));
++	asc[1] = static_cast<uint8_t>(((srIndex & 0x01) << 7) | (chConfig << 3));
++	outAsc.assign(asc, asc + sizeof(asc));
++	return true;
++}
++
++static int denySubOpen(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**)
++{
++	return AVERROR(EPERM);
++}
++
++static void collectMetadataTags(const AVFormatContext* fmt, const AVStream* stream, std::map<std::string, std::string>& out)
++{
++	static const struct {
++		const char* ffKey;
++		const char* afKey;
++	} kTagMap[] = {
++		{ "title",       kAFInfoDictionary_Title },
++		{ "artist",      kAFInfoDictionary_Artist },
++		{ "album",       kAFInfoDictionary_Album },
++		{ "genre",       kAFInfoDictionary_Genre },
++		{ "composer",    kAFInfoDictionary_Composer },
++		{ "comment",     kAFInfoDictionary_Comments },
++		{ "copyright",   kAFInfoDictionary_Copyright },
++		{ "track",       kAFInfoDictionary_TrackNumber },
++		{ "date",        kAFInfoDictionary_Year },
++		{ "encoder",     kAFInfoDictionary_EncodingApplication },
++	};
++
++	auto scanDict = [&](const AVDictionary* dict) {
++		if (!dict)
++			return;
++		for (const auto& entry : kTagMap)
++		{
++			if (out.find(entry.afKey) != out.end())
++				continue;
++			if (const AVDictionaryEntry* tag = av_dict_get(dict, entry.ffKey, nullptr, 0))
++			{
++				if (tag->value && tag->value[0] != '\0')
++					out[entry.afKey] = tag->value;
++			}
++		}
++	};
++
++	scanDict(fmt ? fmt->metadata : nullptr);
++	scanDict(stream ? stream->metadata : nullptr);
++}
++
++class __attribute__((visibility("hidden"))) AudioFileStreamImpl
++{
++public:
++	AudioFileStreamImpl(
++		void* clientData,
++		AudioFileStream_PropertyListenerProc propertyListener,
++		AudioFileStream_PacketsProc packetsProc,
++		AudioFileTypeID fileTypeHint)
++	: m_clientData(clientData)
++	, m_propertyListener(propertyListener)
++	, m_packetsProc(packetsProc)
++	, m_fileTypeHint(fileTypeHint)
++	{
++	}
++
++	~AudioFileStreamImpl()
++	{
++		stopAndJoinWorker();
++	}
++
++	OSStatus parseBytes(UInt32 dataByteSize, const void* data, AudioFileStreamParseFlags flags)
++	{
++		if (dataByteSize > 0 && !data)
++			return kAudio_ParamError;
++
++		std::unique_lock<std::mutex> lock(m_mutex);
++		if (m_closing || m_inParseBytes)
++			return kAudio_ParamError;
++
++		m_inParseBytes = true;
++		OSStatus status = noErr;
++
++		const bool discontinuity = (flags & kAudioFileStreamParseFlag_Discontinuity) != 0;
++		if (discontinuity && (m_workerStarted || m_rawPcmMode))
++		{
++			status = handleDiscontinuityLocked(lock);
++			if (status != noErr)
++			{
++				m_inParseBytes = false;
++				return status;
++			}
++		}
++
++		if (dataByteSize == 0)
++		{
++			m_inParseBytes = false;
++			return noErr;
++		}
++
++		if (m_rawPcmMode)
++		{
++			status = parseRawPcmLocked(lock, static_cast<const uint8_t*>(data), dataByteSize);
++			return finishParseBytesLocked(lock, status);
++		}
++
++		if (!m_workerStarted)
++			startWorkerLocked();
++
++		if (m_workerFinished)
++		{
++			status = (m_workerError != noErr) ? m_workerError : noErr;
++			return finishParseBytesLocked(lock, status);
++		}
++
++		const uint8_t* bytes = static_cast<const uint8_t*>(data);
++		m_inputBuf.assign(bytes, bytes + dataByteSize);
++		m_inputPos = 0;
++		m_workerWaitingForInput = false;
++		m_cvWorker.notify_one();
++
++		while (!m_closing)
++		{
++			m_cvCaller.wait(lock, [this] {
++				return m_pendingPropertiesReady || m_batchReady || m_workerWaitingForInput || m_workerFinished || m_closing;
++			});
++
++			if (m_closing)
++				break;
++
++			if (m_pendingPropertiesReady)
++			{
++				// Worker is parked waiting for !m_pendingPropertiesReady; unlock for reentrant callbacks.
++				const bool hasCookie = !m_magicCookie.empty();
++				const bool hasByteCount = m_audioDataByteCount > 0;
++				const bool hasPacketCount = m_audioDataPacketCount > 0;
++				const bool hasBitRate = m_bitRate > 0;
++				const bool hasPacketTable = m_hasPacketTableInfo;
++				lock.unlock();
++
++				firePropertyListeners(hasCookie, hasByteCount, hasPacketCount, hasBitRate, hasPacketTable);
++
++				lock.lock();
++				m_pendingPropertiesReady = false;
++				m_propertiesFired = true;
++				m_cvWorker.notify_one();
++				continue;
++			}
++
++			if (m_batchReady)
++			{
++				// Move buffered batch out while worker remains parked until callback completes.
++				std::vector<uint8_t> localBytes = std::move(m_batchBytes);
++				std::vector<AudioStreamPacketDescription> localDescs = std::move(m_batchDescs);
++				const UInt32 localPackets = m_batchPacketCount;
++				const bool isCbr = (m_dataFormat.mBytesPerPacket != 0);
++				m_batchBytes.clear();
++				m_batchDescs.clear();
++				m_batchPacketCount = 0;
++
++				lock.unlock();
++				if (m_packetsProc && localPackets > 0 && !localBytes.empty())
++				{
++					m_packetsProc(
++						m_clientData,
++						static_cast<UInt32>(localBytes.size()),
++						localPackets,
++						localBytes.data(),
++						isCbr ? nullptr : localDescs.data());
++				}
++				lock.lock();
++
++				m_batchReady = false;
++				m_cvWorker.notify_one();
++				continue;
++			}
++
++			if (m_workerWaitingForInput)
++			{
++				status = noErr;
++				break;
++			}
++
++			if (m_workerFinished)
++			{
++				status = m_workerError;
++				break;
++			}
++		}
++
++		return finishParseBytesLocked(lock, status);
++	}
++
++	OSStatus seek(SInt64 inPacketOffset, SInt64* outDataByteOffset, AudioFileStreamSeekFlags* ioFlags)
++	{
++		if (!outDataByteOffset || !ioFlags || inPacketOffset < 0)
++			return kAudio_ParamError;
++
++		std::lock_guard<std::mutex> lock(m_mutex);
++		if (!m_ready)
++			return kAudioFileStreamError_DataUnavailable;
++
++		if (m_dataFormat.mBytesPerPacket > 0)
++		{
++			const SInt64 bpp = static_cast<SInt64>(m_dataFormat.mBytesPerPacket);
++			if (inPacketOffset > std::numeric_limits<SInt64>::max() / bpp)
++				return kAudioFileStreamError_InvalidPacketOffset;
++			*outDataByteOffset = inPacketOffset * bpp;
++			*ioFlags = 0;
++			return noErr;
++		}
++
++		if (static_cast<size_t>(inPacketOffset) < m_packetOffsets.size()
++			&& m_packetOffsets[static_cast<size_t>(inPacketOffset)] >= 0)
++		{
++			*outDataByteOffset = m_packetOffsets[static_cast<size_t>(inPacketOffset)];
++			*ioFlags = 0;
++			return noErr;
++		}
++
++		const double avg = computeAverageBytesPerPacketLocked();
++		if (avg <= 0.0)
++			return kAudioFileStreamError_DataUnavailable;
++
++		const double est = static_cast<double>(inPacketOffset) * avg;
++		if (!std::isfinite(est) || est < 0.0 || est > static_cast<double>(std::numeric_limits<SInt64>::max()))
++			return kAudioFileStreamError_InvalidPacketOffset;
++
++		*outDataByteOffset = static_cast<SInt64>(est);
++		*ioFlags = kAudioFileStreamSeekFlag_OffsetIsEstimated;
++		return noErr;
++	}
++
++	OSStatus getPropertyInfo(AudioFileStreamPropertyID propertyID, UInt32* outSize, Boolean* outWritable)
++	{
++		std::lock_guard<std::mutex> lock(m_mutex);
++
++		if (outWritable)
++			*outWritable = (propertyID == kAudioFileStreamProperty_RestrictRandomAccess) ? 1 : 0;
++
++		if (propertyID == kAudioFileStreamProperty_ReadyToProducePackets
++			|| propertyID == kAudioFileStreamProperty_RestrictRandomAccess)
++		{
++			if (outSize)
++				*outSize = sizeof(UInt32);
++			return noErr;
++		}
++
++		if (!m_ready)
++			return kAudioFileStreamError_DataUnavailable;
++
++		UInt32 size = 0;
++		switch (propertyID)
++		{
++			case kAudioFileStreamProperty_FileFormat:
++			case kAudioFileStreamProperty_MaximumPacketSize:
++			case kAudioFileStreamProperty_PacketSizeUpperBound:
++			case kAudioFileStreamProperty_BitRate:
++				size = sizeof(UInt32);
++				break;
++			case kAudioFileStreamProperty_DataFormat:
++				size = sizeof(AudioStreamBasicDescription);
++				break;
++			case kAudioFileStreamProperty_FormatList:
++				size = sizeof(AudioFormatListItem);
++				break;
++			case kAudioFileStreamProperty_MagicCookieData:
++				if (m_magicCookie.empty())
++					return kAudioFileStreamError_UnsupportedProperty;
++				size = static_cast<UInt32>(m_magicCookie.size());
++				break;
++			case kAudioFileStreamProperty_DataOffset:
++				size = sizeof(SInt64);
++				break;
++			case kAudioFileStreamProperty_AudioDataByteCount:
++			case kAudioFileStreamProperty_AudioDataPacketCount:
++				size = sizeof(UInt64);
++				break;
++			case kAudioFileStreamProperty_AverageBytesPerPacket:
++				size = sizeof(Float64);
++				break;
++			case kAudioFileStreamProperty_ChannelLayout:
++				size = sizeof(AudioChannelLayout);
++				break;
++			case kAudioFileStreamProperty_PacketToFrame:
++			case kAudioFileStreamProperty_FrameToPacket:
++				size = sizeof(AudioFramePacketTranslation);
++				break;
++			case kAudioFileStreamProperty_PacketToByte:
++			case kAudioFileStreamProperty_ByteToPacket:
++				size = sizeof(AudioBytePacketTranslation);
++				break;
++			case kAudioFileStreamProperty_PacketTableInfo:
++				if (!m_hasPacketTableInfo)
++					return kAudioFileStreamError_UnsupportedProperty;
++				size = sizeof(AudioFilePacketTableInfo);
++				break;
++			case kAudioFileStreamProperty_InfoDictionary:
++				size = sizeof(CFDictionaryRef);
++				break;
++			default:
++				return kAudioFileStreamError_UnsupportedProperty;
++		}
++
++		if (outSize)
++			*outSize = size;
++		return noErr;
++	}
++
++	OSStatus getProperty(AudioFileStreamPropertyID propertyID, UInt32* ioSize, void* outData)
++	{
++		if (!ioSize || !outData)
++			return kAudio_ParamError;
++
++		std::lock_guard<std::mutex> lock(m_mutex);
++
++		auto copyScalar = [&](const auto& value) -> OSStatus {
++			constexpr UInt32 needed = static_cast<UInt32>(sizeof(value));
++			if (*ioSize < needed)
++			{
++				*ioSize = needed;
++				return kAudioFileStreamError_BadPropertySize;
++			}
++			memcpy(outData, &value, needed);
++			*ioSize = needed;
++			return noErr;
++		};
++
++		if (propertyID == kAudioFileStreamProperty_ReadyToProducePackets)
++		{
++			const UInt32 ready = m_ready ? 1u : 0u;
++			return copyScalar(ready);
++		}
++		if (propertyID == kAudioFileStreamProperty_RestrictRandomAccess)
++		{
++			const UInt32 val = m_restrictRandomAccess ? 1u : 0u;
++			return copyScalar(val);
++		}
++
++		if (!m_ready)
++			return kAudioFileStreamError_DataUnavailable;
++
++		switch (propertyID)
++		{
++			case kAudioFileStreamProperty_FileFormat:
++				return copyScalar(m_fileFormat);
++			case kAudioFileStreamProperty_DataFormat:
++				return copyScalar(m_dataFormat);
++			case kAudioFileStreamProperty_FormatList:
++			{
++				AudioFormatListItem item = {};
++				item.mASBD = m_dataFormat;
++				item.mChannelLayoutTag = channelLayoutTagForCount(m_dataFormat.mChannelsPerFrame);
++				return copyScalar(item);
++			}
++			case kAudioFileStreamProperty_MagicCookieData:
++			{
++				if (m_magicCookie.empty())
++					return kAudioFileStreamError_UnsupportedProperty;
++				const UInt32 needed = static_cast<UInt32>(m_magicCookie.size());
++				if (*ioSize < needed)
++				{
++					*ioSize = needed;
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				memcpy(outData, m_magicCookie.data(), needed);
++				*ioSize = needed;
++				return noErr;
++			}
++			case kAudioFileStreamProperty_DataOffset:
++				return copyScalar(m_dataOffset);
++			case kAudioFileStreamProperty_AudioDataByteCount:
++			{
++				const UInt64 count = std::max(m_audioDataByteCount, m_parsedByteCount);
++				return copyScalar(count);
++			}
++			case kAudioFileStreamProperty_AudioDataPacketCount:
++			{
++				const UInt64 count = std::max(m_audioDataPacketCount, m_parsedPacketCount);
++				return copyScalar(count);
++			}
++			case kAudioFileStreamProperty_MaximumPacketSize:
++				return copyScalar(m_maxPacketSize);
++			case kAudioFileStreamProperty_PacketSizeUpperBound:
++				return copyScalar(m_packetSizeUpperBound);
++			case kAudioFileStreamProperty_BitRate:
++			{
++				const UInt32 bitrate = computeBitRateLocked();
++				return copyScalar(bitrate);
++			}
++			case kAudioFileStreamProperty_AverageBytesPerPacket:
++			{
++				const Float64 avg = computeAverageBytesPerPacketLocked();
++				return copyScalar(avg);
++			}
++			case kAudioFileStreamProperty_ChannelLayout:
++			{
++				AudioChannelLayout layout = {};
++				layout.mChannelLayoutTag = channelLayoutTagForCount(m_dataFormat.mChannelsPerFrame);
++				return copyScalar(layout);
++			}
++			case kAudioFileStreamProperty_PacketTableInfo:
++			{
++				if (!m_hasPacketTableInfo)
++					return kAudioFileStreamError_UnsupportedProperty;
++				return copyScalar(m_packetTableInfo);
++			}
++			case kAudioFileStreamProperty_PacketToFrame:
++			{
++				if (*ioSize < sizeof(AudioFramePacketTranslation))
++				{
++					*ioSize = sizeof(AudioFramePacketTranslation);
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				auto* tr = static_cast<AudioFramePacketTranslation*>(outData);
++				if (tr->mPacket < 0)
++					return kAudioFileStreamError_InvalidPacketOffset;
++				if (m_dataFormat.mFramesPerPacket == 0)
++					return kAudioFileStreamError_ValueUnknown;
++				tr->mFrame = tr->mPacket * static_cast<SInt64>(m_dataFormat.mFramesPerPacket);
++				tr->mFrameOffsetInPacket = 0;
++				*ioSize = sizeof(AudioFramePacketTranslation);
++				return noErr;
++			}
++			case kAudioFileStreamProperty_FrameToPacket:
++			{
++				if (*ioSize < sizeof(AudioFramePacketTranslation))
++				{
++					*ioSize = sizeof(AudioFramePacketTranslation);
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				auto* tr = static_cast<AudioFramePacketTranslation*>(outData);
++				if (tr->mFrame < 0)
++					return kAudioFileStreamError_InvalidPacketOffset;
++				if (m_dataFormat.mFramesPerPacket == 0)
++					return kAudioFileStreamError_ValueUnknown;
++				tr->mPacket = tr->mFrame / static_cast<SInt64>(m_dataFormat.mFramesPerPacket);
++				tr->mFrameOffsetInPacket = static_cast<UInt32>(tr->mFrame % static_cast<SInt64>(m_dataFormat.mFramesPerPacket));
++				*ioSize = sizeof(AudioFramePacketTranslation);
++				return noErr;
++			}
++			case kAudioFileStreamProperty_PacketToByte:
++			{
++				if (*ioSize < sizeof(AudioBytePacketTranslation))
++				{
++					*ioSize = sizeof(AudioBytePacketTranslation);
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				auto* tr = static_cast<AudioBytePacketTranslation*>(outData);
++				if (tr->mPacket < 0)
++					return kAudioFileStreamError_InvalidPacketOffset;
++				if (m_dataFormat.mBytesPerPacket > 0)
++				{
++					tr->mByte = tr->mPacket * static_cast<SInt64>(m_dataFormat.mBytesPerPacket);
++					tr->mByteOffsetInPacket = 0;
++					tr->mFlags = 0;
++				}
++				else if (static_cast<size_t>(tr->mPacket) < m_packetOffsets.size()
++					&& m_packetOffsets[static_cast<size_t>(tr->mPacket)] >= 0)
++				{
++					tr->mByte = m_packetOffsets[static_cast<size_t>(tr->mPacket)];
++					tr->mByteOffsetInPacket = 0;
++					tr->mFlags = 0;
++				}
++				else
++				{
++					const double avg = computeAverageBytesPerPacketLocked();
++					if (avg <= 0.0)
++						return kAudioFileStreamError_DataUnavailable;
++					tr->mByte = static_cast<SInt64>(static_cast<double>(tr->mPacket) * avg);
++					tr->mByteOffsetInPacket = 0;
++					tr->mFlags = kBytePacketTranslationFlag_IsEstimate;
++				}
++				*ioSize = sizeof(AudioBytePacketTranslation);
++				return noErr;
++			}
++			case kAudioFileStreamProperty_ByteToPacket:
++			{
++				if (*ioSize < sizeof(AudioBytePacketTranslation))
++				{
++					*ioSize = sizeof(AudioBytePacketTranslation);
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				auto* tr = static_cast<AudioBytePacketTranslation*>(outData);
++				if (tr->mByte < 0)
++					return kAudioFileStreamError_InvalidPacketOffset;
++				if (m_dataFormat.mBytesPerPacket > 0)
++				{
++					tr->mPacket = tr->mByte / static_cast<SInt64>(m_dataFormat.mBytesPerPacket);
++					tr->mByteOffsetInPacket = static_cast<UInt32>(tr->mByte % static_cast<SInt64>(m_dataFormat.mBytesPerPacket));
++					tr->mFlags = 0;
++				}
++				else
++				{
++					const double avg = computeAverageBytesPerPacketLocked();
++					if (avg <= 0.0)
++						return kAudioFileStreamError_DataUnavailable;
++					tr->mPacket = static_cast<SInt64>(static_cast<double>(tr->mByte) / avg);
++					tr->mByteOffsetInPacket = 0;
++					tr->mFlags = kBytePacketTranslationFlag_IsEstimate;
++				}
++				*ioSize = sizeof(AudioBytePacketTranslation);
++				return noErr;
++			}
++			case kAudioFileStreamProperty_InfoDictionary:
++			{
++				if (*ioSize < sizeof(CFDictionaryRef))
++				{
++					*ioSize = sizeof(CFDictionaryRef);
++					return kAudioFileStreamError_BadPropertySize;
++				}
++				CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
++					kCFAllocatorDefault,
++					static_cast<CFIndex>(m_infoTags.size()),
++					&kCFTypeDictionaryKeyCallBacks,
++					&kCFTypeDictionaryValueCallBacks);
++				if (!dict)
++					return kAudio_MemFullError;
++
++				for (const auto& kv : m_infoTags)
++				{
++					CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, kv.first.c_str(), kCFStringEncodingUTF8);
++					CFStringRef v = CFStringCreateWithCString(kCFAllocatorDefault, kv.second.c_str(), kCFStringEncodingUTF8);
++					if (k && v)
++						CFDictionarySetValue(dict, k, v);
++					if (k) CFRelease(k);
++					if (v) CFRelease(v);
++				}
++
++				*static_cast<CFDictionaryRef*>(outData) = dict;
++				*ioSize = sizeof(CFDictionaryRef);
++				return noErr;
++			}
++			default:
++				return kAudioFileStreamError_UnsupportedProperty;
++		}
++	}
++
++	OSStatus setProperty(AudioFileStreamPropertyID propertyID, UInt32 dataSize, const void* propertyData)
++	{
++		if (!propertyData)
++			return kAudio_ParamError;
++
++		std::lock_guard<std::mutex> lock(m_mutex);
++		if (propertyID == kAudioFileStreamProperty_RestrictRandomAccess)
++		{
++			if (dataSize != sizeof(UInt32))
++				return kAudioFileStreamError_BadPropertySize;
++			m_restrictRandomAccess = (*static_cast<const UInt32*>(propertyData) != 0);
++			return noErr;
++		}
++		return kAudioFileStreamError_UnsupportedProperty;
++	}
++
++	// Returns true if the caller (AudioFileStreamClose) should delete `this` now,
++	// or false if deletion is deferred until the in-progress ParseBytes returns.
++	bool requestClose()
++	{
++		std::unique_lock<std::mutex> lock(m_mutex);
++		m_closing = true;
++		m_stopWorker = true;
++		m_cvWorker.notify_all();
++		m_cvCaller.notify_all();
++
++		if (m_inParseBytes)
++		{
++			m_pendingDelete = true;
++			return false;
++		}
++		return true;
++	}
++
++private:
++	OSStatus finishParseBytesLocked(std::unique_lock<std::mutex>& lock, OSStatus status)
++	{
++		m_inParseBytes = false;
++		const bool shouldDelete = m_pendingDelete;
++		lock.unlock();
++		if (shouldDelete)
++		{
++			delete this;
++			return noErr;
++		}
++		return status;
++	}
++
++	void startWorkerLocked()
++	{
++		m_stopWorker = false;
++		m_workerFinished = false;
++		m_workerWaitingForInput = false;
++		m_workerError = noErr;
++		m_pendingPropertiesReady = false;
++		m_batchReady = false;
++		m_batchBytes.clear();
++		m_batchDescs.clear();
++		m_batchPacketCount = 0;
++		m_workerStarted = true;
++		m_worker = std::thread(&AudioFileStreamImpl::workerMain, this);
++	}
++
++	void stopAndJoinWorker()
++	{
++		std::thread toJoin;
++		{
++			std::lock_guard<std::mutex> lock(m_mutex);
++			m_stopWorker = true;
++			m_cvWorker.notify_all();
++			m_cvCaller.notify_all();
++			if (m_worker.joinable())
++				toJoin = std::move(m_worker);
++			m_workerStarted = false;
++		}
++		if (toJoin.joinable())
++			toJoin.join();
++	}
++
++	void stopAndJoinWorkerLocked(std::unique_lock<std::mutex>& lock)
++	{
++		m_stopWorker = true;
++		m_cvWorker.notify_all();
++		m_cvCaller.notify_all();
++		std::thread toJoin;
++		if (m_worker.joinable())
++			toJoin = std::move(m_worker);
++		m_workerStarted = false;
++		lock.unlock();
++		if (toJoin.joinable())
++			toJoin.join();
++		lock.lock();
++	}
++
++	OSStatus handleDiscontinuityLocked(std::unique_lock<std::mutex>& lock)
++	{
++		if (m_ready)
++		{
++			if (m_dataFormat.mBytesPerPacket > 0)
++			{
++				// CBR PCM/uLaw/aLaw after seek: bytes start mid-data without RIFF/FORM header.
++				stopAndJoinWorkerLocked(lock);
++				m_rawPcmMode = true;
++				m_pcmRemainder.clear();
++				return noErr;
++			}
++			if (isSelfSyncStreamFormat(m_fileFormat) && !m_demuxerName.empty())
++			{
++				// Frame-synced streams (MP3, ADTS AAC, AC3) can cleanly resync with a fresh demuxer.
++				stopAndJoinWorkerLocked(lock);
++				m_hadDiscontinuity = true;
++				m_resyncDemuxer = m_demuxerName;
++				m_inputBuf.clear();
++				m_inputPos = 0;
++				startWorkerLocked();
++				return noErr;
++			}
++			if (m_parsedPacketCount > 0)
++			{
++				// Containerized VBR streams (MP4/M4A, FLAC, OGG, CAF) cannot resync without headers.
++				return kAudioFileStreamError_DiscontinuityCantRecover;
++			}
++		}
++
++		// Discontinuity before stream became ready: restart parsing cleanly from scratch.
++		stopAndJoinWorkerLocked(lock);
++		m_resyncDemuxer.clear();
++		m_inputBuf.clear();
++		m_inputPos = 0;
++		m_pcmRemainder.clear();
++		m_rawPcmMode = false;
++		return noErr;
++	}
++
++	OSStatus parseRawPcmLocked(std::unique_lock<std::mutex>& lock, const uint8_t* data, UInt32 size)
++	{
++		const UInt32 bpp = m_dataFormat.mBytesPerPacket;
++		if (bpp == 0)
++			return kAudioFileStreamError_UnspecifiedError;
++
++		std::vector<uint8_t> aligned;
++		if (!m_pcmRemainder.empty())
++		{
++			aligned.reserve(m_pcmRemainder.size() + size);
++			aligned.insert(aligned.end(), m_pcmRemainder.begin(), m_pcmRemainder.end());
++			aligned.insert(aligned.end(), data, data + size);
++			m_pcmRemainder.clear();
++		}
++		else
++		{
++			aligned.assign(data, data + size);
++		}
++
++		const size_t usable = (aligned.size() / bpp) * bpp;
++		if (usable < aligned.size())
++			m_pcmRemainder.assign(aligned.begin() + static_cast<ptrdiff_t>(usable), aligned.end());
++
++		if (usable == 0)
++			return noErr;
++
++		const UInt32 packets = static_cast<UInt32>(usable / bpp);
++		m_parsedPacketCount += packets;
++		m_parsedByteCount += usable;
++
++		lock.unlock();
++		if (m_packetsProc)
++			m_packetsProc(m_clientData, static_cast<UInt32>(usable), packets, aligned.data(), nullptr);
++		lock.lock();
++		return noErr;
++	}
++
++	void firePropertyListeners(bool hasCookie, bool hasByteCount, bool hasPacketCount, bool hasBitRate, bool hasPacketTable)
++	{
++		if (!m_propertyListener)
++			return;
++
++		AudioFileStreamID selfId = reinterpret_cast<AudioFileStreamID>(this);
++		auto emit = [&](AudioFileStreamPropertyID prop) {
++			{
++				std::lock_guard<std::mutex> lock(m_mutex);
++				if (m_closing)
++					return;
++			}
++			AudioFileStreamPropertyFlags flags = 0;
++			m_propertyListener(m_clientData, selfId, prop, &flags);
++		};
++
++		emit(kAudioFileStreamProperty_FileFormat);
++		emit(kAudioFileStreamProperty_DataFormat);
++		emit(kAudioFileStreamProperty_FormatList);
++		if (hasCookie)
++			emit(kAudioFileStreamProperty_MagicCookieData);
++		emit(kAudioFileStreamProperty_DataOffset);
++		if (hasByteCount)
++			emit(kAudioFileStreamProperty_AudioDataByteCount);
++		if (hasPacketCount)
++			emit(kAudioFileStreamProperty_AudioDataPacketCount);
++		if (hasBitRate)
++			emit(kAudioFileStreamProperty_BitRate);
++		emit(kAudioFileStreamProperty_MaximumPacketSize);
++		emit(kAudioFileStreamProperty_PacketSizeUpperBound);
++		emit(kAudioFileStreamProperty_AverageBytesPerPacket);
++		if (hasPacketTable)
++			emit(kAudioFileStreamProperty_PacketTableInfo);
++		emit(kAudioFileStreamProperty_ReadyToProducePackets);
++	}
++
++	double computeAverageBytesPerPacketLocked() const
++	{
++		if (m_dataFormat.mBytesPerPacket > 0)
++			return static_cast<double>(m_dataFormat.mBytesPerPacket);
++		if (m_parsedPacketCount > 0 && m_parsedByteCount > 0)
++			return static_cast<double>(m_parsedByteCount) / static_cast<double>(m_parsedPacketCount);
++		if (m_audioDataPacketCount > 0 && m_audioDataByteCount > 0)
++			return static_cast<double>(m_audioDataByteCount) / static_cast<double>(m_audioDataPacketCount);
++		if (m_bitRate > 0 && m_dataFormat.mSampleRate > 0.0 && m_dataFormat.mFramesPerPacket > 0)
++			return (static_cast<double>(m_bitRate) / 8.0) * (static_cast<double>(m_dataFormat.mFramesPerPacket) / m_dataFormat.mSampleRate);
++		return m_initialAverageBytesPerPacket;
++	}
++
++	UInt32 computeBitRateLocked() const
++	{
++		if (m_bitRate > 0)
++			return m_bitRate;
++		if (m_dataFormat.mBytesPerFrame > 0 && m_dataFormat.mSampleRate > 0.0)
++			return static_cast<UInt32>(m_dataFormat.mSampleRate * m_dataFormat.mBytesPerFrame * 8.0);
++		if (m_parsedFrameCount > 0 && m_parsedByteCount > 0 && m_dataFormat.mSampleRate > 0.0)
++		{
++			const double secs = static_cast<double>(m_parsedFrameCount) / m_dataFormat.mSampleRate;
++			if (secs > 0.0)
++				return static_cast<UInt32>((static_cast<double>(m_parsedByteCount) * 8.0) / secs);
++		}
++		return 0;
++	}
++
++	static int ioReadStatic(void* opaque, uint8_t* buf, int bufSize)
++	{
++		return static_cast<AudioFileStreamImpl*>(opaque)->ioRead(buf, bufSize);
++	}
++
++	int ioRead(uint8_t* buf, int bufSize)
++	{
++		std::unique_lock<std::mutex> lock(m_mutex);
++
++		// Flush any already-parsed packets before telling the caller we need more data.
++		if (m_inputPos >= m_inputBuf.size() && m_batchPacketCount > 0 && !m_stopWorker && !m_closing)
++		{
++			flushBatchLocked(lock);
++		}
++
++		while (m_inputPos >= m_inputBuf.size() && !m_stopWorker && !m_closing)
++		{
++			m_workerWaitingForInput = true;
++			m_cvCaller.notify_one();
++			m_cvWorker.wait(lock, [this] {
++				return m_inputPos < m_inputBuf.size() || m_stopWorker || m_closing;
++			});
++		}
++
++		if (m_stopWorker || m_closing)
++			return AVERROR_EOF;
++
++		m_workerWaitingForInput = false;
++		const size_t avail = m_inputBuf.size() - m_inputPos;
++		const int toCopy = static_cast<int>(std::min<size_t>(avail, static_cast<size_t>(bufSize)));
++		memcpy(buf, m_inputBuf.data() + m_inputPos, static_cast<size_t>(toCopy));
++		m_inputPos += static_cast<size_t>(toCopy);
++		return toCopy;
++	}
++
++	bool flushBatchLocked(std::unique_lock<std::mutex>& lock)
++	{
++		if (m_batchPacketCount == 0)
++			return !m_stopWorker && !m_closing;
++
++		m_batchReady = true;
++		m_cvCaller.notify_one();
++		m_cvWorker.wait(lock, [this] {
++			return !m_batchReady || m_stopWorker || m_closing;
++		});
++		return !m_stopWorker && !m_closing;
++	}
++
++	void workerMain()
++	{
++		OSStatus finalError = noErr;
++		AVFormatContext* fmt = nullptr;
++		AVIOContext* io = nullptr;
++		AVPacket* pkt = nullptr;
++		std::vector<uint8_t> pcmCarry;
++
++		auto cleanup = [&]() {
++			if (pkt)
++				av_packet_free(&pkt);
++			if (fmt)
++				avformat_close_input(&fmt);
++			if (io)
++			{
++				av_freep(&io->buffer);
++				avio_context_free(&io);
++			}
++		};
++
++		std::string forcedDemuxer;
++		bool alreadyReady = false;
++		{
++			std::lock_guard<std::mutex> lock(m_mutex);
++			forcedDemuxer = m_resyncDemuxer;
++			alreadyReady = m_propertiesFired;
++		}
++
++		uint8_t* ioBuf = static_cast<uint8_t*>(av_malloc(AFS_IO_BUFFER_SIZE));
++		fmt = avformat_alloc_context();
++		if (!ioBuf || !fmt)
++		{
++			if (ioBuf) av_free(ioBuf);
++			if (fmt) avformat_free_context(fmt);
++			fmt = nullptr;
++			finalError = kAudio_MemFullError;
++			goto finish;
++		}
++
++		io = avio_alloc_context(ioBuf, AFS_IO_BUFFER_SIZE, 0, this, ioReadStatic, nullptr, nullptr);
++		if (!io)
++		{
++			av_free(ioBuf);
++			avformat_free_context(fmt);
++			fmt = nullptr;
++			finalError = kAudio_MemFullError;
++			goto finish;
++		}
++
++		fmt->pb = io;
++		fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
++		fmt->format_whitelist = av_strdup(AFS_FORMAT_WHITELIST);
++		fmt->protocol_whitelist = av_strdup("");
++		fmt->probesize = 128 * 1024;
++		fmt->format_probesize = 64 * 1024;
++		fmt->max_streams = 16;
++		fmt->io_open = denySubOpen;
++
++		{
++			const AVInputFormat* inputFmt = forcedDemuxer.empty()
++				? nullptr
++				: av_find_input_format(forcedDemuxer.c_str());
++
++			const int openErr = avformat_open_input(&fmt, nullptr, inputFmt, nullptr);
++			if (openErr < 0)
++			{
++				// avformat_open_input frees fmt on failure and sets it to nullptr.
++				fmt = nullptr;
++				std::lock_guard<std::mutex> lock(m_mutex);
++				if (!m_stopWorker && !m_closing)
++					finalError = kAudioFileStreamError_UnsupportedFileType;
++				goto finish;
++			}
++		}
++
++		{
++			int streamIndex = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
++			if (streamIndex < 0)
++			{
++				for (unsigned i = 0; i < fmt->nb_streams; ++i)
++				{
++					if (fmt->streams[i]->codecpar && fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
++					{
++						streamIndex = static_cast<int>(i);
++						break;
++					}
++				}
++			}
++
++			if (streamIndex < 0)
++			{
++				fmt->max_analyze_duration = 500000;
++				if (avformat_find_stream_info(fmt, nullptr) >= 0)
++					streamIndex = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
++			}
++
++			if (streamIndex < 0)
++			{
++				finalError = kAudioFileStreamError_UnsupportedDataFormat;
++				goto finish;
++			}
++
++			AVStream* stream = fmt->streams[streamIndex];
++			AVCodecParameters* par = stream->codecpar;
++			AudioStreamBasicDescription asbd = {};
++			if (alreadyReady)
++			{
++				std::lock_guard<std::mutex> lock(m_mutex);
++				asbd = m_dataFormat;
++			}
++			else
++			{
++				const bool flacHasStreamInfo = (par && par->codec_id == AV_CODEC_ID_FLAC && par->extradata && par->extradata_size >= 34);
++				if (!par || (!flacHasStreamInfo && (par->sample_rate <= 0 || codecChannels(par) <= 0)) || par->codec_id == AV_CODEC_ID_NONE)
++				{
++					fmt->max_analyze_duration = 500000;
++					if (avformat_find_stream_info(fmt, nullptr) < 0)
++					{
++						std::lock_guard<std::mutex> lock(m_mutex);
++						if (!m_stopWorker && !m_closing)
++							finalError = kAudioFileStreamError_InvalidFile;
++						goto finish;
++					}
++					stream = fmt->streams[streamIndex];
++					par = stream->codecpar;
++				}
++
++				if (!par || !buildAsbdFromCodecPar(par, asbd))
++				{
++					finalError = kAudioFileStreamError_UnsupportedDataFormat;
++					goto finish;
++				}
++			}
++
++			const bool isAdts = (fmt->iformat && fmt->iformat->name && strcmp(fmt->iformat->name, "aac") == 0
++				&& par->codec_id == AV_CODEC_ID_AAC);
++			const char* demuxerName = (fmt->iformat && fmt->iformat->name) ? fmt->iformat->name : "";
++			const AudioFileTypeID fileFormat = fileFormatFromDemuxer(fmt, par, m_fileTypeHint);
++			const AVRational frameBase = { 1, static_cast<int>(asbd.mSampleRate) };
++
++			pkt = av_packet_alloc();
++			if (!pkt)
++			{
++				finalError = kAudio_MemFullError;
++				goto finish;
++			}
++
++			bool firstPacket = true;
++			SInt64 runningOffset = 0;
++
++			while (av_read_frame(fmt, pkt) >= 0)
++			{
++				if (pkt->stream_index != streamIndex || pkt->size <= 0 || pkt->size > AFS_MAX_SINGLE_PACKET_BYTES)
++				{
++					av_packet_unref(pkt);
++					continue;
++				}
++
++				const uint8_t* payload = pkt->data;
++				int payloadSize = pkt->size;
++				int adtsSkip = 0;
++
++				if (isAdts)
++				{
++					adtsSkip = adtsHeaderLength(payload, payloadSize);
++					if (adtsSkip > 0)
++					{
++						payload += adtsSkip;
++						payloadSize -= adtsSkip;
++					}
++				}
++
++				if (payloadSize <= 0)
++				{
++					av_packet_unref(pkt);
++					continue;
++				}
++
++				// On first audio packet (when not resyncing after discontinuity), finalize metadata and notify listeners.
++				if (firstPacket && !alreadyReady)
++				{
++					std::vector<uint8_t> cookie;
++					if (par->extradata && par->extradata_size > 0 && par->extradata_size <= 65536)
++					{
++						cookie.assign(par->extradata, par->extradata + par->extradata_size);
++					}
++					else if (isAdts)
++					{
++						synthesizeAscFromAdts(pkt->data, pkt->size, cookie);
++					}
++
++					const SInt64 dataOffset = (pkt->pos >= 0) ? pkt->pos : 0;
++
++					UInt32 bitRate = 0;
++					if (par->bit_rate > 0)
++						bitRate = static_cast<UInt32>(par->bit_rate);
++					else if (fmt->bit_rate > 0)
++						bitRate = static_cast<UInt32>(fmt->bit_rate);
++					else if (asbd.mBytesPerFrame > 0)
++						bitRate = static_cast<UInt32>(asbd.mSampleRate * asbd.mBytesPerFrame * 8.0);
++
++					UInt64 packetCount = 0;
++					SInt64 totalSamples = 0;
++					if (stream->nb_frames > 0)
++						packetCount = static_cast<UInt64>(stream->nb_frames);
++
++					if (stream->duration != AV_NOPTS_VALUE && stream->duration > 0)
++						totalSamples = av_rescale_q(stream->duration, stream->time_base, frameBase);
++					else if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
++						totalSamples = av_rescale_q(fmt->duration, AVRational{ 1, AV_TIME_BASE }, frameBase);
++
++					if (packetCount == 0 && totalSamples > 0)
++					{
++						if (asbd.mFramesPerPacket > 0)
++							packetCount = static_cast<UInt64>((totalSamples + asbd.mFramesPerPacket - 1) / asbd.mFramesPerPacket);
++						else if (asbd.mBytesPerPacket > 0)
++							packetCount = static_cast<UInt64>(totalSamples);
++					}
++
++					UInt64 byteCount = 0;
++					if (asbd.mBytesPerPacket > 0 && packetCount > 0)
++					{
++						byteCount = packetCount * asbd.mBytesPerPacket;
++					}
++					else if (bitRate > 0 && totalSamples > 0 && asbd.mSampleRate > 0.0)
++					{
++						const double durationSec = static_cast<double>(totalSamples) / asbd.mSampleRate;
++						byteCount = static_cast<UInt64>(durationSec * (static_cast<double>(bitRate) / 8.0));
++					}
++
++					AudioFilePacketTableInfo tableInfo = {};
++					bool hasTableInfo = false;
++					if (asbd.mFormatID == kAudioFormatMPEG4AAC && asbd.mFramesPerPacket > 0 && totalSamples > 0)
++					{
++						SInt64 padding = par->initial_padding;
++						if (padding <= 0)
++						{
++							decltype(AVPacketSideData::size) sdSize = 0;
++							const uint8_t* skipData = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &sdSize);
++							if (skipData && sdSize >= 10)
++								padding = AV_RL32(skipData);
++						}
++						if (padding > 0 && padding <= std::numeric_limits<SInt32>::max() && packetCount > 0)
++						{
++							const SInt64 totalPktFrames = static_cast<SInt64>(packetCount) * asbd.mFramesPerPacket;
++							if (totalSamples <= totalPktFrames - padding)
++							{
++								tableInfo.mPrimingFrames = static_cast<SInt32>(padding);
++								tableInfo.mNumberValidFrames = totalSamples;
++								tableInfo.mRemainderFrames = static_cast<SInt32>(totalPktFrames - padding - totalSamples);
++								hasTableInfo = true;
++							}
++						}
++					}
++
++					std::map<std::string, std::string> infoTags;
++					collectMetadataTags(fmt, stream, infoTags);
++
++					UInt32 maxPkt = 0;
++					UInt32 upperBound = 0;
++					if (asbd.mBytesPerPacket > 0)
++					{
++						maxPkt = asbd.mBytesPerPacket;
++						upperBound = asbd.mBytesPerPacket;
++					}
++					else
++					{
++						maxPkt = std::max<UInt32>(static_cast<UInt32>(payloadSize), 4096u);
++						upperBound = std::max<UInt32>(maxPkt, 65536u);
++					}
++
++					{
++						std::unique_lock<std::mutex> lock(m_mutex);
++						if (m_stopWorker || m_closing)
++						{
++							av_packet_unref(pkt);
++							goto finish;
++						}
++
++						m_fileFormat = fileFormat;
++						m_dataFormat = asbd;
++						m_demuxerName = demuxerName;
++						m_magicCookie = std::move(cookie);
++						m_dataOffset = dataOffset;
++						m_bitRate = bitRate;
++						m_audioDataPacketCount = packetCount;
++						m_audioDataByteCount = byteCount;
++						m_maxPacketSize = maxPkt;
++						m_packetSizeUpperBound = upperBound;
++						m_initialAverageBytesPerPacket = (asbd.mBytesPerPacket > 0)
++							? static_cast<double>(asbd.mBytesPerPacket)
++							: static_cast<double>(payloadSize);
++						m_hasPacketTableInfo = hasTableInfo;
++						m_packetTableInfo = tableInfo;
++						m_infoTags = std::move(infoTags);
++						m_ready = true;
++						m_pendingPropertiesReady = true;
++
++						m_cvCaller.notify_one();
++						m_cvWorker.wait(lock, [this] {
++							return !m_pendingPropertiesReady || m_stopWorker || m_closing;
++						});
++						if (m_stopWorker || m_closing)
++						{
++							av_packet_unref(pkt);
++							goto finish;
++						}
++					}
++				}
++				firstPacket = false;
++
++				// Compute packet frame count for VBR formats.
++				UInt32 pktFrames = 0;
++				if (pkt->duration > 0)
++					pktFrames = static_cast<UInt32>(av_rescale_q(pkt->duration, stream->time_base, frameBase));
++				if (pktFrames == 0)
++					pktFrames = asbd.mFramesPerPacket;
++
++				{
++					std::unique_lock<std::mutex> lock(m_mutex);
++					if (m_stopWorker || m_closing)
++					{
++						av_packet_unref(pkt);
++						goto finish;
++					}
++
++					if (asbd.mBytesPerPacket > 0)
++					{
++						const UInt32 bpp = asbd.mBytesPerPacket;
++						size_t startLen = m_batchBytes.size();
++						if (!pcmCarry.empty())
++						{
++							m_batchBytes.insert(m_batchBytes.end(), pcmCarry.begin(), pcmCarry.end());
++							pcmCarry.clear();
++						}
++						m_batchBytes.insert(m_batchBytes.end(), payload, payload + payloadSize);
++
++						const size_t totalBytes = m_batchBytes.size();
++						const size_t alignedBytes = (totalBytes / bpp) * bpp;
++						if (alignedBytes < totalBytes)
++						{
++							pcmCarry.assign(m_batchBytes.begin() + static_cast<ptrdiff_t>(alignedBytes), m_batchBytes.end());
++							m_batchBytes.resize(alignedBytes);
++						}
++
++						const size_t addedBytes = m_batchBytes.size() - startLen;
++						const UInt32 addedPackets = static_cast<UInt32>(addedBytes / bpp);
++						m_batchPacketCount += addedPackets;
++						m_parsedPacketCount += addedPackets;
++						m_parsedByteCount += addedBytes;
++						m_parsedFrameCount += addedPackets;
++					}
++					else
++					{
++						const SInt64 relPos = (pkt->pos >= m_dataOffset)
++							? (pkt->pos - m_dataOffset)
++							: runningOffset;
++						runningOffset = relPos + pkt->size;
++
++						if (!m_hadDiscontinuity && m_packetOffsets.size() < AFS_MAX_PACKET_OFFSET_ENTRIES)
++							m_packetOffsets.push_back(relPos);
++
++						AudioStreamPacketDescription desc = {};
++						desc.mStartOffset = static_cast<SInt64>(m_batchBytes.size());
++						desc.mDataByteSize = static_cast<UInt32>(payloadSize);
++						desc.mVariableFramesInPacket = (m_dataFormat.mFramesPerPacket != 0
++							&& pktFrames == m_dataFormat.mFramesPerPacket) ? 0u : pktFrames;
++
++						m_batchBytes.insert(m_batchBytes.end(), payload, payload + payloadSize);
++						m_batchDescs.push_back(desc);
++						m_batchPacketCount += 1;
++
++						m_parsedPacketCount += 1;
++						m_parsedByteCount += static_cast<UInt64>(payloadSize);
++						m_parsedFrameCount += pktFrames;
++						if (static_cast<UInt32>(payloadSize) > m_maxPacketSize)
++							m_maxPacketSize = static_cast<UInt32>(payloadSize);
++						if (m_maxPacketSize > m_packetSizeUpperBound)
++							m_packetSizeUpperBound = m_maxPacketSize;
++					}
++
++					if (m_batchPacketCount >= AFS_BATCH_MAX_PACKETS || m_batchBytes.size() >= AFS_BATCH_MAX_BYTES)
++					{
++						if (!flushBatchLocked(lock))
++						{
++							av_packet_unref(pkt);
++							goto finish;
++						}
++					}
++				}
++
++				av_packet_unref(pkt);
++			}
++
++			// Flush any final packets before marking EOF.
++			{
++				std::unique_lock<std::mutex> lock(m_mutex);
++				if (!m_stopWorker && !m_closing && m_batchPacketCount > 0)
++					flushBatchLocked(lock);
++			}
++		}
++
++	finish:
++		cleanup();
++		{
++			std::lock_guard<std::mutex> lock(m_mutex);
++			m_workerError = finalError;
++			m_workerFinished = true;
++			m_cvCaller.notify_all();
++		}
++	}
++
++	void* m_clientData = nullptr;
++	AudioFileStream_PropertyListenerProc m_propertyListener = nullptr;
++	AudioFileStream_PacketsProc m_packetsProc = nullptr;
++	AudioFileTypeID m_fileTypeHint = 0;
++
++	std::mutex m_mutex;
++	std::condition_variable m_cvWorker;
++	std::condition_variable m_cvCaller;
++	std::thread m_worker;
++
++	bool m_workerStarted = false;
++	bool m_stopWorker = false;
++	bool m_closing = false;
++	bool m_inParseBytes = false;
++	bool m_pendingDelete = false;
++	bool m_workerWaitingForInput = false;
++	bool m_workerFinished = false;
++	OSStatus m_workerError = noErr;
++
++	bool m_ready = false;
++	bool m_propertiesFired = false;
++	bool m_pendingPropertiesReady = false;
++	bool m_restrictRandomAccess = false;
++	bool m_rawPcmMode = false;
++	bool m_hadDiscontinuity = false;
++
++	std::string m_demuxerName;
++	std::string m_resyncDemuxer;
++
++	std::vector<uint8_t> m_inputBuf;
++	size_t m_inputPos = 0;
++	std::vector<uint8_t> m_pcmRemainder;
++
++	std::vector<uint8_t> m_batchBytes;
++	std::vector<AudioStreamPacketDescription> m_batchDescs;
++	UInt32 m_batchPacketCount = 0;
++	bool m_batchReady = false;
++
++	AudioFileTypeID m_fileFormat = 0;
++	AudioStreamBasicDescription m_dataFormat = {};
++	std::vector<uint8_t> m_magicCookie;
++	SInt64 m_dataOffset = 0;
++	UInt64 m_audioDataByteCount = 0;
++	UInt64 m_audioDataPacketCount = 0;
++	UInt64 m_parsedByteCount = 0;
++	UInt64 m_parsedPacketCount = 0;
++	UInt64 m_parsedFrameCount = 0;
++	UInt32 m_bitRate = 0;
++	UInt32 m_maxPacketSize = 0;
++	UInt32 m_packetSizeUpperBound = 0;
++	double m_initialAverageBytesPerPacket = 0.0;
++	bool m_hasPacketTableInfo = false;
++	AudioFilePacketTableInfo m_packetTableInfo = {};
++	std::map<std::string, std::string> m_infoTags;
++	std::vector<SInt64> m_packetOffsets;
++};
++
++static AudioFileStreamImpl* toImpl(AudioFileStreamID stream)
++{
++	return reinterpret_cast<AudioFileStreamImpl*>(stream);
++}
++
++} // namespace
++
++extern "C" {
++
++AFS_EXPORT OSStatus AudioFileStreamOpen(
++	void * _Nullable inClientData,
++	AudioFileStream_PropertyListenerProc _Nullable inPropertyListenerProc,
++	AudioFileStream_PacketsProc _Nullable inPacketsProc,
++	AudioFileTypeID inFileTypeHint,
++	AudioFileStreamID _Nullable * _Nonnull outAudioFileStream)
++{
++	if (!outAudioFileStream)
++		return kAudio_ParamError;
++
++	*outAudioFileStream = nullptr;
++
++	if (!ffmpegContainersAvailable())
++		return kAudioFileStreamError_UnsupportedFileType;
++
++	AudioFileStreamImpl* impl = new (std::nothrow) AudioFileStreamImpl(
++		inClientData,
++		inPropertyListenerProc,
++		inPacketsProc,
++		inFileTypeHint);
++	if (!impl)
++		return kAudio_MemFullError;
++
++	*outAudioFileStream = reinterpret_cast<AudioFileStreamID>(impl);
++	return noErr;
++}
++
++AFS_EXPORT OSStatus AudioFileStreamParseBytes(
++	AudioFileStreamID inAudioFileStream,
++	UInt32 inDataByteSize,
++	const void * _Nullable inData,
++	AudioFileStreamParseFlags inFlags)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	return toImpl(inAudioFileStream)->parseBytes(inDataByteSize, inData, inFlags);
++}
++
++AFS_EXPORT OSStatus AudioFileStreamSeek(
++	AudioFileStreamID inAudioFileStream,
++	SInt64 inPacketOffset,
++	SInt64 *outDataByteOffset,
++	AudioFileStreamSeekFlags *ioFlags)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	return toImpl(inAudioFileStream)->seek(inPacketOffset, outDataByteOffset, ioFlags);
++}
++
++AFS_EXPORT OSStatus AudioFileStreamGetPropertyInfo(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 * _Nullable outPropertyDataSize,
++	Boolean * _Nullable outWritable)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	return toImpl(inAudioFileStream)->getPropertyInfo(inPropertyID, outPropertyDataSize, outWritable);
++}
++
++AFS_EXPORT OSStatus AudioFileStreamGetProperty(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 *ioPropertyDataSize,
++	void *outPropertyData)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	return toImpl(inAudioFileStream)->getProperty(inPropertyID, ioPropertyDataSize, outPropertyData);
++}
++
++AFS_EXPORT OSStatus AudioFileStreamSetProperty(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 inPropertyDataSize,
++	const void *inPropertyData)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	return toImpl(inAudioFileStream)->setProperty(inPropertyID, inPropertyDataSize, inPropertyData);
++}
++
++AFS_EXPORT OSStatus AudioFileStreamClose(AudioFileStreamID inAudioFileStream)
++{
++	if (!inAudioFileStream)
++		return kAudio_ParamError;
++
++	AudioFileStreamImpl* impl = toImpl(inAudioFileStream);
++	if (impl->requestClose())
++		delete impl;
++	return noErr;
++}
++
++} // extern "C"
+diff --git a/src/CoreAudio/AudioToolbox/AudioFileStream.h b/src/CoreAudio/AudioToolbox/AudioFileStream.h
+new file mode 100644
+index 00000000..db50e8bc
+--- /dev/null
++++ b/src/CoreAudio/AudioToolbox/AudioFileStream.h
+@@ -0,0 +1,150 @@
++/*
++This file is part of Darling.
++
++Copyright (C) 2026 Darling Developers
++
++Darling is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++Darling is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++
++You should have received a copy of the GNU General Public License
++along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef AUDIOTOOLBOX_AUDIOFILESTREAM_H
++#define AUDIOTOOLBOX_AUDIOFILESTREAM_H
++
++#include <CoreServices/MacTypes.h>
++#include <CoreAudio/CoreAudioTypes.h>
++#include <AudioToolbox/AudioFile.h>
++#include <AudioToolbox/AudioFormat.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef UInt32 AudioFileStreamPropertyID;
++typedef struct OpaqueAudioFileStreamID *AudioFileStreamID;
++
++typedef UInt32 AudioFileStreamPropertyFlags;
++enum {
++	kAudioFileStreamPropertyFlag_PropertyIsCached = 1,
++	kAudioFileStreamPropertyFlag_CacheProperty = 2
++};
++
++typedef UInt32 AudioFileStreamParseFlags;
++enum {
++	kAudioFileStreamParseFlag_Discontinuity = 1
++};
++
++typedef UInt32 AudioFileStreamSeekFlags;
++enum {
++	kAudioFileStreamSeekFlag_OffsetIsEstimated = 1
++};
++
++enum {
++	kAudioFileStreamError_UnsupportedFileType        = 'typ?',
++	kAudioFileStreamError_UnsupportedDataFormat      = 'fmt?',
++	kAudioFileStreamError_UnsupportedProperty        = 'pty?',
++	kAudioFileStreamError_BadPropertySize            = '!siz',
++	kAudioFileStreamError_NotOptimized               = 'optm',
++	kAudioFileStreamError_InvalidPacketOffset        = 'pck?',
++	kAudioFileStreamError_InvalidFile                = 'dta?',
++	kAudioFileStreamError_ValueUnknown               = 'unk?',
++	kAudioFileStreamError_DataUnavailable            = 'more',
++	kAudioFileStreamError_IllegalOperation           = 'nope',
++	kAudioFileStreamError_UnspecifiedError           = 'wht?',
++	kAudioFileStreamError_DiscontinuityCantRecover   = 'dsc!'
++};
++
++enum {
++	kAudioFileStreamProperty_ReadyToProducePackets       = 'redy',
++	kAudioFileStreamProperty_FileFormat                  = 'ffmt',
++	kAudioFileStreamProperty_DataFormat                  = 'dfmt',
++	kAudioFileStreamProperty_FormatList                  = 'flst',
++	kAudioFileStreamProperty_MagicCookieData             = 'mgic',
++	kAudioFileStreamProperty_AudioDataByteCount          = 'bcnt',
++	kAudioFileStreamProperty_AudioDataPacketCount        = 'pcnt',
++	kAudioFileStreamProperty_MaximumPacketSize           = 'psze',
++	kAudioFileStreamProperty_DataOffset                  = 'doff',
++	kAudioFileStreamProperty_ChannelLayout               = 'cmap',
++	kAudioFileStreamProperty_PacketToFrame               = 'pkfr',
++	kAudioFileStreamProperty_FrameToPacket               = 'frpk',
++	kAudioFileStreamProperty_RestrictRandomAccess        = 'rrap',
++	kAudioFileStreamProperty_PacketToRollDistance        = 'pkrl',
++	kAudioFileStreamProperty_PreviousIndependentPacket   = 'pind',
++	kAudioFileStreamProperty_NextIndependentPacket       = 'nind',
++	kAudioFileStreamProperty_PacketToDependencyInfo      = 'pkdp',
++	kAudioFileStreamProperty_PacketToByte                = 'pkby',
++	kAudioFileStreamProperty_ByteToPacket                = 'bypk',
++	kAudioFileStreamProperty_PacketTableInfo             = 'pnfo',
++	kAudioFileStreamProperty_PacketSizeUpperBound        = 'pkub',
++	kAudioFileStreamProperty_AverageBytesPerPacket       = 'abpp',
++	kAudioFileStreamProperty_BitRate                     = 'brat',
++	kAudioFileStreamProperty_InfoDictionary              = 'info'
++};
++
++typedef void (*AudioFileStream_PropertyListenerProc)(
++	void * _Nullable inClientData,
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	AudioFileStreamPropertyFlags *ioFlags);
++
++typedef void (*AudioFileStream_PacketsProc)(
++	void * _Nullable inClientData,
++	UInt32 inNumberBytes,
++	UInt32 inNumberPackets,
++	const void *inInputData,
++	AudioStreamPacketDescription * _Nullable inPacketDescriptions);
++
++extern OSStatus AudioFileStreamOpen(
++	void * _Nullable inClientData,
++	AudioFileStream_PropertyListenerProc _Nullable inPropertyListenerProc,
++	AudioFileStream_PacketsProc _Nullable inPacketsProc,
++	AudioFileTypeID inFileTypeHint,
++	AudioFileStreamID _Nullable * _Nonnull outAudioFileStream);
++
++extern OSStatus AudioFileStreamParseBytes(
++	AudioFileStreamID inAudioFileStream,
++	UInt32 inDataByteSize,
++	const void * _Nullable inData,
++	AudioFileStreamParseFlags inFlags);
++
++extern OSStatus AudioFileStreamSeek(
++	AudioFileStreamID inAudioFileStream,
++	SInt64 inPacketOffset,
++	SInt64 *outDataByteOffset,
++	AudioFileStreamSeekFlags *ioFlags);
++
++extern OSStatus AudioFileStreamGetPropertyInfo(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 * _Nullable outPropertyDataSize,
++	Boolean * _Nullable outWritable);
++
++extern OSStatus AudioFileStreamGetProperty(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 *ioPropertyDataSize,
++	void *outPropertyData);
++
++extern OSStatus AudioFileStreamSetProperty(
++	AudioFileStreamID inAudioFileStream,
++	AudioFileStreamPropertyID inPropertyID,
++	UInt32 inPropertyDataSize,
++	const void *inPropertyData);
++
++extern OSStatus AudioFileStreamClose(
++	AudioFileStreamID inAudioFileStream);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* AUDIOTOOLBOX_AUDIOFILESTREAM_H */
+diff --git a/src/CoreAudio/AudioToolbox/CMakeLists.txt b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+index a5932471..ef3d2a40 100644
+--- a/src/CoreAudio/AudioToolbox/CMakeLists.txt
++++ b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(audiotoolbox_sources
+ 	PCMConverter.cpp
+ 	TimePitch.cpp
+ 	AudioFile.cpp
++	AudioFileStream.cpp
+ 	AudioQueueBase.cpp
+ 	AudioQueue.cpp
+ 	AudioServices.cpp
+diff --git a/src/frameworks/AVFoundation/constants.m b/src/frameworks/AVFoundation/constants.m
+index 70c1abef..778696f4 100644
+--- a/src/frameworks/AVFoundation/constants.m
++++ b/src/frameworks/AVFoundation/constants.m
+@@ -56,6 +56,9 @@ NSString *const AVLinearPCMIsNonInterleaved = @"AVLinearPCMIsNonInterleaved";
+ NSString *const AVNumberOfChannelsKey = @"AVNumberOfChannelsKey";
+ NSString *const AVPlayerItemDidPlayToEndTimeNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
+ NSString *const AVPlayerItemFailedToPlayToEndTimeNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
++NSString *const AVPlayerItemFailedToPlayToEndTimeErrorKey = @"AVPlayerItemFailedToPlayToEndTimeErrorKey";
++NSString *const AVPlayerItemNewAccessLogEntryNotification = @"AVPlayerItemNewAccessLogEntry";
++NSString *const AVPlayerItemNewErrorLogEntryNotification = @"AVPlayerItemNewErrorLogEntry";
+ NSString *const AVPlayerItemPlaybackStalledNotification = @"AVPlayerItemPlaybackStalledNotification";
+ NSString *const AVPlayerWaitingToMinimizeStallsReason = @"AVPlayerWaitingToMinimizeStallsReason";
+ NSString *const AVPlayerWaitingWhileEvaluatingBufferingRateReason = @"AVPlayerWaitingWhileEvaluatingBufferingRateReason";
+@@ -185,6 +188,7 @@ const AVLayerVideoGravity AVLayerVideoGravityResizeAspectFill = @"AVLayerVideoGr
+ 
+ const AVMediaType AVMediaTypeAudio = @"soun";
+ const AVMediaType AVMediaTypeMuxed = @"muxx";
++const AVMediaType AVMediaTypeSubtitle = @"sbtl";
+ const AVMediaType AVMediaTypeVideo = @"vide";
+ const AVMediaType AVMediaTypeTimecode = @"tmcd";
+ const AVMediaType AVMediaTypeMetadata = @"meta";
+@@ -200,6 +204,8 @@ const AVMetadataKeySpace AVMetadataKeySpaceCommon = @"comn";
+ const AVMetadataKey AVMetadataCommonKeyAlbumName = @"albumName";
+ const AVMetadataKey AVMetadataCommonKeyArtist = @"artist";
+ const AVMetadataKey AVMetadataCommonKeyArtwork = @"artwork";
++const AVMetadataKey AVMetadataCommonKeyAuthor = @"author";
++const AVMetadataKey AVMetadataCommonKeyCreator = @"creator";
+ const AVMetadataKey AVMetadataCommonKeyDescription = @"description";
+ const AVMetadataKey AVMetadataCommonKeyTitle = @"title";
+ 
+diff --git a/src/frameworks/AVFoundation/include/AVFoundation/AVMediaFormat.h b/src/frameworks/AVFoundation/include/AVFoundation/AVMediaFormat.h
+index 86fc3c37..cadd5cf6 100644
+--- a/src/frameworks/AVFoundation/include/AVFoundation/AVMediaFormat.h
++++ b/src/frameworks/AVFoundation/include/AVFoundation/AVMediaFormat.h
+@@ -17,6 +17,8 @@ extern const AVMetadataFormat AVMetadataFormatISOUserData;
+ extern const AVMetadataKey AVMetadataCommonKeyAlbumName;
+ extern const AVMetadataKey AVMetadataCommonKeyArtist;
+ extern const AVMetadataKey AVMetadataCommonKeyArtwork;
++extern const AVMetadataKey AVMetadataCommonKeyAuthor;
++extern const AVMetadataKey AVMetadataCommonKeyCreator;
+ extern const AVMetadataKey AVMetadataCommonKeyDescription;
+ extern const AVMetadataKey AVMetadataCommonKeyTitle;
+ 
+@@ -28,6 +30,7 @@ typedef NSString *AVFileType;
+ 
+ extern const AVMediaType AVMediaTypeAudio;
+ extern const AVMediaType AVMediaTypeMuxed;
++extern const AVMediaType AVMediaTypeSubtitle;
+ extern const AVMediaType AVMediaTypeVideo;
+ extern const AVMediaType AVMediaTypeTimecode;
+ extern const AVMediaType AVMediaTypeMetadata;
+diff --git a/src/frameworks/AVFoundation/include/AVFoundation/AVPlayerItem.h b/src/frameworks/AVFoundation/include/AVFoundation/AVPlayerItem.h
+index 7b438e2c..1cc00d3a 100644
+--- a/src/frameworks/AVFoundation/include/AVFoundation/AVPlayerItem.h
++++ b/src/frameworks/AVFoundation/include/AVFoundation/AVPlayerItem.h
+@@ -37,6 +37,9 @@ typedef NS_ENUM(NSInteger, AVPlayerItemStatus) {
+ 
+ extern NSString *const AVPlayerItemDidPlayToEndTimeNotification;
+ extern NSString *const AVPlayerItemFailedToPlayToEndTimeNotification;
++extern NSString *const AVPlayerItemFailedToPlayToEndTimeErrorKey;
++extern NSString *const AVPlayerItemNewAccessLogEntryNotification;
++extern NSString *const AVPlayerItemNewErrorLogEntryNotification;
+ extern NSString *const AVPlayerItemPlaybackStalledNotification;
+ extern NSString *const AVPlayerItemTimeJumpedNotification;
+ 
+diff --git a/src/frameworks/CoreMedia/include/CoreMedia/CMSync.h b/src/frameworks/CoreMedia/include/CoreMedia/CMSync.h
+index 867fe73f..8b7ccc2f 100644
+--- a/src/frameworks/CoreMedia/include/CoreMedia/CMSync.h
++++ b/src/frameworks/CoreMedia/include/CoreMedia/CMSync.h
+@@ -127,6 +127,8 @@ CM_EXPORT CMTime CMSyncConvertTime(CMTime time, CMClockOrTimebaseRef fromClockOr
+ // Whether one can drift relative to the other.
+ CM_EXPORT Boolean CMSyncMightDrift(CMClockOrTimebaseRef clockOrTimebase1, CMClockOrTimebaseRef clockOrTimebase2);
+ 
++CM_EXPORT const CFStringRef kCMTimebaseNotification_EffectiveRateChanged;
++
+ CF_IMPLICIT_BRIDGING_DISABLED
+ 
+ #endif
+diff --git a/src/frameworks/CoreMedia/src/CMTimebase.c b/src/frameworks/CoreMedia/src/CMTimebase.c
+index b7150d0b..98f14258 100644
+--- a/src/frameworks/CoreMedia/src/CMTimebase.c
++++ b/src/frameworks/CoreMedia/src/CMTimebase.c
+@@ -487,3 +487,5 @@ Boolean CMSyncMightDrift(CMClockOrTimebaseRef clockOrTimebase1, CMClockOrTimebas
+ 	   each other and the clock 0). Test: tests/src/coremedia_sync.c, "CMSyncMightDrift with NULL". */
+ 	return clockOrTimebase1 == NULL || clockOrTimebase2 == NULL;
+ }
++
++const CFStringRef kCMTimebaseNotification_EffectiveRateChanged = CFSTR("EffectiveRateChanged");
+diff --git a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
+index 8a112768..c06b6e5e 100644
+--- a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
++++ b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
+@@ -142,6 +142,9 @@ CV_EXPORT void CVPixelBufferRelease(CVPixelBufferRef pixelBuffer);
+ CV_EXPORT CVReturn CVPixelBufferCreate(CFAllocatorRef allocator, size_t width, size_t height, OSType pixelFormatType,
+ 	CFDictionaryRef pixelBufferAttributes, CVPixelBufferRef *pixelBufferOut);
+ 
++CV_EXPORT CVReturn CVPixelBufferCreateResolvedAttributesDictionary(CFAllocatorRef allocator,
++	CFArrayRef attributes, CFDictionaryRef *resolvedDictionaryOut);
++
+ CV_EXPORT CVReturn CVPixelBufferCreateWithBytes(CFAllocatorRef allocator, size_t width, size_t height, OSType pixelFormatType,
+ 	void *baseAddress, size_t bytesPerRow, CVPixelBufferReleaseBytesCallback releaseCallback, void *releaseRefCon,
+ 	CFDictionaryRef pixelBufferAttributes, CVPixelBufferRef  _Nullable *pixelBufferOut);
+diff --git a/src/frameworks/CoreVideo/src/CVPixelBuffer.c b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+index 8b649dfb..c1de00a9 100644
+--- a/src/frameworks/CoreVideo/src/CVPixelBuffer.c
++++ b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+@@ -1132,3 +1132,156 @@ CVReturn CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+ CGColorSpaceRef CVImageBufferGetColorSpace(CVImageBufferRef imageBuffer) {
+ 	return (CGColorSpaceRef) CVBufferGetAttachment(imageBuffer, kCVImageBufferCGColorSpaceKey, NULL);
+ }
++
++static size_t gcdSize(size_t a, size_t b)
++{
++	while (b != 0) {
++		size_t t = a % b;
++		a = b;
++		b = t;
++	}
++	return a ? a : 1;
++}
++
++static void mergePixelBufferAttrEntry(const void *key, const void *value, void *context)
++{
++	CFMutableDictionaryRef resolved = (CFMutableDictionaryRef) context;
++	if (key == NULL || value == NULL)
++		return;
++
++	CFTypeRef existing = CFDictionaryGetValue(resolved, key);
++	if (existing == NULL) {
++		if (CFEqual(key, kCVPixelBufferIOSurfacePropertiesKey) &&
++		    CFGetTypeID(value) == CFDictionaryGetTypeID()) {
++			CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef) value);
++			if (copy) {
++				CFDictionarySetValue(resolved, key, copy);
++				CFRelease(copy);
++				return;
++			}
++		}
++		CFDictionarySetValue(resolved, key, value);
++		return;
++	}
++
++	if (CFEqual(key, kCVPixelBufferOpenGLCompatibilityKey) ||
++	    CFEqual(key, kCVPixelBufferMetalCompatibilityKey) ||
++	    CFEqual(key, kCVPixelBufferCGImageCompatibilityKey) ||
++	    CFEqual(key, kCVPixelBufferCGBitmapContextCompatibilityKey)) {
++		if (value == kCFBooleanTrue)
++			CFDictionarySetValue(resolved, key, kCFBooleanTrue);
++		return;
++	}
++
++	if (CFEqual(key, kCVPixelBufferBytesPerRowAlignmentKey) ||
++	    CFEqual(key, kCVPixelBufferPlaneAlignmentKey)) {
++		int64_t a = 0, b = 0;
++		if (CFGetTypeID(existing) == CFNumberGetTypeID() &&
++		    CFGetTypeID(value) == CFNumberGetTypeID() &&
++		    CFNumberGetValue((CFNumberRef) existing, kCFNumberSInt64Type, &a) &&
++		    CFNumberGetValue((CFNumberRef) value, kCFNumberSInt64Type, &b) &&
++		    a > 0 && b > 0) {
++			size_t g = gcdSize((size_t) a, (size_t) b);
++			int64_t lcm = (int64_t) (((size_t) a / g) * (size_t) b);
++			CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &lcm);
++			if (num) {
++				CFDictionarySetValue(resolved, key, num);
++				CFRelease(num);
++			}
++		}
++		return;
++	}
++
++	if (CFEqual(key, kCVPixelBufferExtendedPixelsLeftKey) ||
++	    CFEqual(key, kCVPixelBufferExtendedPixelsRightKey) ||
++	    CFEqual(key, kCVPixelBufferExtendedPixelsTopKey) ||
++	    CFEqual(key, kCVPixelBufferExtendedPixelsBottomKey)) {
++		int64_t a = 0, b = 0;
++		if (CFGetTypeID(existing) == CFNumberGetTypeID() &&
++		    CFGetTypeID(value) == CFNumberGetTypeID() &&
++		    CFNumberGetValue((CFNumberRef) existing, kCFNumberSInt64Type, &a) &&
++		    CFNumberGetValue((CFNumberRef) value, kCFNumberSInt64Type, &b)) {
++			if (b > a)
++				CFDictionarySetValue(resolved, key, value);
++		}
++		return;
++	}
++
++	if (CFEqual(key, kCVPixelBufferIOSurfacePropertiesKey) &&
++	    CFGetTypeID(existing) == CFDictionaryGetTypeID() &&
++	    CFGetTypeID(value) == CFDictionaryGetTypeID()) {
++		CFMutableDictionaryRef merged = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef) existing);
++		if (merged) {
++			CFIndex n = CFDictionaryGetCount((CFDictionaryRef) value);
++			if (n > 0) {
++				const void **ks = malloc((size_t) n * sizeof(void *));
++				const void **vs = malloc((size_t) n * sizeof(void *));
++				if (ks && vs) {
++					CFDictionaryGetKeysAndValues((CFDictionaryRef) value, ks, vs);
++					for (CFIndex i = 0; i < n; i++)
++						CFDictionarySetValue(merged, ks[i], vs[i]);
++				}
++				free(ks);
++				free(vs);
++			}
++			CFDictionarySetValue(resolved, key, merged);
++			CFRelease(merged);
++		}
++		return;
++	}
++
++	if (CFEqual(key, kCVPixelBufferPixelFormatTypeKey)) {
++		if (CFGetTypeID(existing) == CFArrayGetTypeID() && CFGetTypeID(value) == CFNumberGetTypeID()) {
++			CFDictionarySetValue(resolved, key, value);
++		} else if (CFGetTypeID(existing) == CFArrayGetTypeID() && CFGetTypeID(value) == CFArrayGetTypeID()) {
++			CFArrayRef a = (CFArrayRef) existing;
++			CFArrayRef b = (CFArrayRef) value;
++			CFMutableArrayRef inter = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
++			if (inter) {
++				CFIndex na = CFArrayGetCount(a);
++				CFIndex nb = CFArrayGetCount(b);
++				for (CFIndex i = 0; i < na; i++) {
++					CFTypeRef elem = CFArrayGetValueAtIndex(a, i);
++					if (CFArrayContainsValue(b, CFRangeMake(0, nb), elem))
++						CFArrayAppendValue(inter, elem);
++				}
++				if (CFArrayGetCount(inter) == 1)
++					CFDictionarySetValue(resolved, key, CFArrayGetValueAtIndex(inter, 0));
++				else if (CFArrayGetCount(inter) > 1)
++					CFDictionarySetValue(resolved, key, inter);
++				CFRelease(inter);
++			}
++		}
++		return;
++	}
++
++	CFDictionarySetValue(resolved, key, value);
++}
++
++CVReturn CVPixelBufferCreateResolvedAttributesDictionary(
++	CFAllocatorRef allocator,
++	CFArrayRef attributes,
++	CFDictionaryRef *resolvedDictionaryOut)
++{
++	if (resolvedDictionaryOut == NULL)
++		return kCVReturnInvalidArgument;
++	*resolvedDictionaryOut = NULL;
++
++	CFMutableDictionaryRef resolved = CFDictionaryCreateMutable(
++		allocator, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	if (resolved == NULL)
++		return kCVReturnAllocationFailed;
++
++	if (attributes != NULL) {
++		CFIndex count = CFArrayGetCount(attributes);
++		for (CFIndex i = 0; i < count; i++) {
++			CFTypeRef item = CFArrayGetValueAtIndex(attributes, i);
++			if (item != NULL && CFGetTypeID(item) == CFDictionaryGetTypeID()) {
++				CFDictionaryApplyFunction((CFDictionaryRef) item, mergePixelBufferAttrEntry, resolved);
++			}
++		}
++	}
++
++	*resolvedDictionaryOut = resolved;
++	return kCVReturnSuccess;
++}
+diff --git a/src/frameworks/ImageIO/src/CGImageSource.m b/src/frameworks/ImageIO/src/CGImageSource.m
+index 57dca323..5b773903 100644
+--- a/src/frameworks/ImageIO/src/CGImageSource.m
++++ b/src/frameworks/ImageIO/src/CGImageSource.m
+@@ -1,6 +1,7 @@
+ #import <ImageIO/CGImageSource.h>
+ #import <ImageIO/CGImageProperties.h>
+ #import <Onyx2D/O2ImageSource.h>
++#import <Onyx2D/O2ImageSource_WebP.h>
+ #import <Onyx2D/O2BitmapContext.h>
+ #import <Onyx2D/O2ColorSpace.h>
+ #import <Onyx2D/O2Context.h>
+@@ -345,12 +346,14 @@ CFDictionaryRef CGImageSourceCopyAuxiliaryDataInfoAtIndex(CGImageSourceRef isrc,
+ // Test: tests/src/imageio_source_queries.c reads each type back from data.
+ CFArrayRef CGImageSourceCopyTypeIdentifiers(void)
+ {
+-    const void *types[10] = {
++    const void *types[11] = {
+         CFSTR("public.png"), CFSTR("public.tiff"), CFSTR("public.jpeg"),
+         CFSTR("com.microsoft.bmp"), CFSTR("com.compuserve.gif"), CFSTR("com.apple.icns"),
+         CFSTR("com.adobe.photoshop-image"), CFSTR("org.khronos.astc")
+     };
+     CFIndex count = 8;
++    if ([O2ImageSource_WebP isAvailable])
++        types[count++] = CFSTR("org.webmproject.webp");
+     if (ImageIOHEICAvailable())
+         types[count++] = CFSTR("public.heic");
+     if (ImageIOAVIFAvailable())
+diff --git a/src/frameworks/Quartz/QuickLookUI/CMakeLists.txt b/src/frameworks/Quartz/QuickLookUI/CMakeLists.txt
+index 63d25117..2df245c0 100644
+--- a/src/frameworks/Quartz/QuickLookUI/CMakeLists.txt
++++ b/src/frameworks/Quartz/QuickLookUI/CMakeLists.txt
+@@ -27,6 +27,7 @@ add_framework(QuickLookUI
+ 		src/QLSeamlessOpener.m
+ 		src/QLSeamlessDocumentCloser.m
+ 		src/QLPreviewItem.m
++		src/QLPreviewMenuItem.m
+ 		src/QLPreviewPanel.m
+ 		src/QLPreviewView.m
+ 		src/QLSeamlessDocumentOpener.m
+diff --git a/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QLPreviewMenuItem.h b/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QLPreviewMenuItem.h
+new file mode 100644
+index 00000000..c8cb4e73
+--- /dev/null
++++ b/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QLPreviewMenuItem.h
+@@ -0,0 +1,49 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling Developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++*/
++
++#ifndef _QUICKLOOKUI_QLPREVIEWMENUITEM_H_
++#define _QUICKLOOKUI_QLPREVIEWMENUITEM_H_
++
++#import <AppKit/NSMenuItem.h>
++#import <Foundation/NSGeometry.h>
++
++@protocol QLPreviewItem;
++@protocol QLPreviewMenuItemDelegate;
++
++@interface QLPreviewMenuItem : NSMenuItem {
++    id<QLPreviewMenuItemDelegate> _delegate;
++    id<QLPreviewItem> _previewItem;
++    NSRectEdge _preferredEdge;
++    NSSize _minimumSize;
++}
++
++@property (nullable, weak) id<QLPreviewMenuItemDelegate> delegate;
++@property (nullable, strong) id<QLPreviewItem> previewItem;
++@property (assign) NSRectEdge preferredEdge;
++@property (assign) NSSize minimumSize;
++
+++ (nullable QLPreviewMenuItem *)currentPreviewMenuItem;
++- (void)close;
++
++@end
++
++@protocol QLPreviewMenuItemDelegate <NSObject>
++@optional
++- (nullable NSView *)menuItem:(nonnull NSMenuItem *)menuItem viewAtScreenPoint:(NSPoint)screenPoint;
++- (nullable id<QLPreviewItem>)menuItem:(nonnull NSMenuItem *)menuItem previewItemAtPoint:(NSPoint)point;
++- (NSRectEdge)menuItem:(nonnull NSMenuItem *)menuItem preferredEdgeForPoint:(NSPoint)point;
++- (NSRect)menuItem:(nonnull NSMenuItem *)menuItem itemFrameForPoint:(NSPoint)point;
++- (NSSize)menuItem:(nonnull NSMenuItem *)menuItem maxSizeForPoint:(NSPoint)point;
++- (void)menuItemWillAppear:(nonnull NSMenuItem *)menuItem;
++- (void)menuItemDidClose:(nonnull NSMenuItem *)menuItem;
++@end
++
++#endif
+diff --git a/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QuickLookUI.h b/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QuickLookUI.h
+index 741a2e24..28e223ac 100644
+--- a/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QuickLookUI.h
++++ b/src/frameworks/Quartz/QuickLookUI/include/QuickLookUI/QuickLookUI.h
+@@ -21,6 +21,7 @@
+ #define _QUICKLOOKUI_H_
+ 
+ #import <QuickLookUI/QLPreviewItem.h>
++#import <QuickLookUI/QLPreviewMenuItem.h>
+ #import <QuickLookUI/QLPreviewPanel.h>
+ #import <QuickLookUI/QLPreviewView.h>
+ 
+diff --git a/src/frameworks/Quartz/QuickLookUI/src/QLPreviewMenuItem.m b/src/frameworks/Quartz/QuickLookUI/src/QLPreviewMenuItem.m
+new file mode 100644
+index 00000000..a1351004
+--- /dev/null
++++ b/src/frameworks/Quartz/QuickLookUI/src/QLPreviewMenuItem.m
+@@ -0,0 +1,33 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling Developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++*/
++
++#import <QuickLookUI/QLPreviewMenuItem.h>
++
++@implementation QLPreviewMenuItem
++
++@synthesize delegate = _delegate;
++@synthesize previewItem = _previewItem;
++@synthesize preferredEdge = _preferredEdge;
++@synthesize minimumSize = _minimumSize;
++
+++ (nullable QLPreviewMenuItem *)currentPreviewMenuItem {
++    return nil;
++}
++
++- (void)dealloc {
++    [(id)_previewItem release];
++    [super dealloc];
++}
++
++- (void)close {
++}
++
++@end
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index a2cff35a..cc76f8d7 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -2654,7 +2654,7 @@ static int isBufferSurface(CGLContextObj context, EGLSurface surface);
+ static void readBackOffScreen(CGLContextObj context);
+ static void readBackCurrentOffScreen(void);
+ 
+-static CGLError flushDrawable(CGLContextObj context) {
++static CGLError flushDrawable(CGLContextObj context, int layerSwap) {
+     EGLSurface surf = atomic_load_explicit(&context->egl_surface, memory_order_acquire);
+     if (surf == EGL_NO_SURFACE) {
+         glFlush();
+@@ -2668,8 +2668,13 @@ static CGLError flushDrawable(CGLContextObj context) {
+     pthread_mutex_unlock(&g_bindingMutex);
+     if (!bound_here)
+         return kCGLBadContext;
+-    glFinish();
+-    // Re-check after glFinish() in case CGLDestroyWindow cleared the surface concurrently
++    // On a Wayland window the driver hands the rendered buffer to the
++    // compositor at swap. Allow QuartzCore to overlap CPU and GPU work.
++    if (layerSwap && context->paced && !isBufferSurface(context, surf))
++        glFlush();
++    else
++        glFinish();
++    // CGLDestroyWindow may have cleared the surface concurrently.
+     EGLSurface surf_after = atomic_load_explicit(&context->egl_surface, memory_order_acquire);
+     if (surf_after == EGL_NO_SURFACE || surf_after != surf) {
+         return kCGLNoError;
+@@ -2686,7 +2691,7 @@ static CGLError flushDrawable(CGLContextObj context) {
+     return ok ? kCGLNoError : kCGLBadDrawable;
+ }
+ 
+-CGLError CGLFlushDrawable(CGLContextObj context) {
++static CGLError flushCurrentDrawable(CGLContextObj context, int layerSwap) {
+     if (context == NULL) {
+         return kCGLBadContext;
+     }
+@@ -2696,12 +2701,20 @@ CGLError CGLFlushDrawable(CGLContextObj context) {
+     int acquired = 1;
+     if (!GL_BOUND_HERE() && CGLGetCurrentContext() == context)
+         acquired = gl_acquire_binding();
+-    CGLError error = flushDrawable(context);
++    CGLError error = flushDrawable(context, layerSwap);
+     if (acquired == 2)
+         gl_release_transient();
+     return error;
+ }
+ 
++CGLError CGLFlushDrawable(CGLContextObj context) {
++    return flushCurrentDrawable(context, 0);
++}
++
++CGLError CGLFlushLayerDrawable(CGLContextObj context) {
++    return flushCurrentDrawable(context, 1);
++}
++
+ // GL_APPLE_flush_render: swaps the drawable of the current context, like
+ // CGLFlushDrawable on it. The function has no result, and with no current
+ // context there is nothing to swap.
+diff --git a/src/frameworks/OpenGL/include/OpenGL/CGLInternal.h b/src/frameworks/OpenGL/include/OpenGL/CGLInternal.h
+index 1b04d6ac..667aa108 100644
+--- a/src/frameworks/OpenGL/include/OpenGL/CGLInternal.h
++++ b/src/frameworks/OpenGL/include/OpenGL/CGLInternal.h
+@@ -39,6 +39,10 @@ CGL_EXPORT void CGLDestroyWindow(CGLWindowRef window);
+ // contexts of other platforms.
+ CGL_EXPORT CGLError CGLSetDrawableRefreshRate(CGLContextObj context, uint32_t millihertz);
+ 
++// QuartzCore can submit a Wayland window to EGL without waiting for GPU
++// completion on the CPU. Off-screen and pixel buffers still finish here.
++CGL_EXPORT CGLError CGLFlushLayerDrawable(CGLContextObj context);
++
+ // A context that can be made current on the window: one created with the
+ // display and configuration of the window's surface.
+ CGL_EXPORT CGLError CGLCreateContextForWindow(CGLWindowRef window, CGLContextObj *result);
+diff --git a/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m b/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
+index dbe80544..0f423ab0 100644
+--- a/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
++++ b/src/private-frameworks/UIFoundation/src/NSGlyphGenerator.m
+@@ -19,16 +19,20 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <AppKit/NSAttributedString.h>
+ #import <AppKit/NSGlyphGenerator.h>
++#include <pthread.h>
+ 
+ @implementation NSGlyphGenerator
+ 
+-+ sharedGlyphGenerator {
+-    NSGlyphGenerator *shared = nil;
++static NSGlyphGenerator *sharedGenerator;
+ 
+-    if (shared == nil)
+-        shared = [self new];
++static void makeSharedGenerator(void) {
++    sharedGenerator = [NSGlyphGenerator new];
++}
+ 
+-    return shared;
+++ sharedGlyphGenerator {
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, makeSharedGenerator);
++    return sharedGenerator;
+ }
+ 
+ - (void) generateGlyphsForGlyphStorage: (id<NSGlyphStorage>) glyphStorage

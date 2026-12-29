@@ -1,0 +1,25 @@
+#
+# Lenovo Tab Pen Pro 2 BLE HID Consumer Control (17EF:622E)
+# Usages captured live from TB522FU (/system/usr/keylayout/Vendor_17ef_Product_622e.kl).
+#
+# Stock ZUXOS maps these 16 usages to proprietary PEN_* key labels not in AOSP InputEventLabels.h.
+# Mapped below to AOSP-standard STYLUS_BUTTON_* and F13..F24 keycodes so unmodified AOSP InputReader
+# delivers every event cleanly to LenovoParts PenKeyHandler without framework keycode patches.
+#
+
+key usage 0x0c0601   STYLUS_BUTTON_PRIMARY     # stock: PEN_TWO_CLICK
+key usage 0x0c0610   F13                       # stock: PEN_360_THREE_CLICK
+key usage 0x0c0611   F14                       # stock: PEN_D_LONG_PRESS
+key usage 0x0c0612   F15                       # stock: PEN_D_SLIDE_DOWN
+key usage 0x0c0613   F16                       # stock: PEN_D_SLIDE_UP
+key usage 0x0c0614   STYLUS_BUTTON_SECONDARY   # stock: PEN_D_CLICK
+key usage 0x0c0616   STYLUS_BUTTON_TERTIARY    # stock: PEN_SQUEEZE_ONE
+key usage 0x0c0617   F17                       # stock: PEN_SQUEEZE_PRESSED
+key usage 0x0c0618   F18                       # stock: PEN_SQUEEZE_TWO
+key usage 0x0c0619   F19                       # stock: PEN_SQUEEZE_ENTER
+key usage 0x0c0620   F20                       # stock: PEN_SQUEEZE_EXIT
+key usage 0x0c0621   F21                       # stock: PEN_UL_SQUEEZE_ENTER
+key usage 0x0c0622   F22                       # stock: PEN_UL_SQUEEZE_EXIT
+key usage 0x0c0623   STYLUS_BUTTON_TAIL        # stock: PEN_TAIL_PRESSED
+key usage 0x0c0624   F23                       # stock: PEN_TAIL_RELEASED
+key usage 0x0c0625   F24                       # stock: PEN_SWING

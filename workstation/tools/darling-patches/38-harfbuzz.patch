@@ -1,0 +1,15 @@
+diff --git a/src/native/CMakeLists.txt b/src/native/CMakeLists.txt
+index a9a5f4b..67a5161 100644
+--- a/src/native/CMakeLists.txt
++++ b/src/native/CMakeLists.txt
+@@ -36,6 +36,10 @@ if (COMPONENT_gui)
+ 	if (PKG_CONFIG_FOUND)
+ 		pkg_check_modules(WEBP QUIET libwebp)
+ 		pkg_check_modules(WEBPDEMUX QUIET libwebpdemux)
++		pkg_check_modules(HARFBUZZ QUIET harfbuzz)
++	endif()
++	if (HARFBUZZ_FOUND)
++		wrap_elf(harfbuzz libharfbuzz.so OPTIONAL darling_harfbuzz_available)
+ 	endif()
+ 	if (WEBP_FOUND)
+ 		wrap_elf(webp libwebp.so OPTIONAL darling_webp_available)

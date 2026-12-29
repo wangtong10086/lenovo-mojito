@@ -1,0 +1,43 @@
+Subject: [PATCH] mmc: sd: retry an initial UHS extension CRC on removable media
+
+An intermittent CMD48 data CRC after tuning can leave a present SDXC
+card invisible until the next card detection event. Reinitialize the
+unpublished card at most twice when the socket still reports media.
+Leave the ordinary I/O, resume and permanent error paths alone.
+
+---
+diff --git a/drivers/mmc/core/sd.c b/drivers/mmc/core/sd.c
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -1425,6 +1425,7 @@ static int mmc_sd_init_card(struct mmc_host *host, u32 ocr,
+ 	u32 cid[4];
+ 	u32 rocr = 0;
+ 	bool v18_fixup_failed = false;
++	unsigned int ext_crc_retries = 0;
+
+ 	WARN_ON(!host->claimed);
+ retry:
+@@ -1568,6 +1569,23 @@ cont:
+ 	if (!oldcard) {
+ 		/* Read/parse the extension registers. */
+ 		err = sd_read_ext_regs(card);
++		/*
++		 * The first CMD48 after tuning can fail CRC on a removable
++		 * UHS card. A failed attach otherwise leaves the slot empty
++		 * until another card-detect edge. Discard partial extension
++		 * state and negotiate again before enabling the cache or
++		 * publishing the card. Never retry I/O on a live card here.
++		 */
++		if (err == -EILSEQ && ext_crc_retries < 2 &&
++		    mmc_card_is_removable(host) && mmc_sd_use_tuning(card) &&
++		    host->ops->get_cd && host->ops->get_cd(host) > 0) {
++			ext_crc_retries++;
++			pr_warn("%s: SD extension CRC, retrying init (%u/2)\n",
++				mmc_hostname(host), ext_crc_retries);
++			mmc_remove_card(card);
++			mmc_power_cycle(host, ocr);
++			goto retry;
++		}
+ 		if (err)
+ 			goto free_card;
+ 	}

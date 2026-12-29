@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# init.qcom.rc initializes subsystem restart handling after /data is mounted.
+set_prop(vendor_init, vendor_ssr_prop)
+
+# Lenovo vendor init scripts publish ro.vendor.config.lgsi.* and relay persist.lenovo.* / persist.odm.camera.* props.
+set_prop(vendor_init, vendor_lenovotb_init_prop)
+set_prop(vendor_init, lenovo_camera_prop)
+get_prop(vendor_init, vendor_camera_prop)
+
+# init.target.rc initializes Novatek NT36536E stylus mode & pen type on boot.
+allow vendor_init proc_pen:file rw_file_perms;
+allow vendor_init vendor_proc_tp:file rw_file_perms;
+allow vendor_init vendor_sysfs_kb:file rw_file_perms;

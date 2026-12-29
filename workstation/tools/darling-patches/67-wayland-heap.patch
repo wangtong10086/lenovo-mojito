@@ -1,0 +1,233 @@
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWayland.h b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+index 887c6c2..b67590d 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWayland.h
++++ b/CoreGraphics/Wayland.backend/CGSWindowWayland.h
+@@ -60,10 +60,12 @@
+ // One of the two reusable buffers a UI layer window presents its backing with (see CGSWindowWaylandPresent.m).
+ struct CGSWaylandPresentBuffer {
+     struct wl_proxy *buffer;
+-    void *data;           // wl_shm mapping; NULL for a dma-buf buffer
++    void *data;           // wl_shm or a private DMA heap mapping
+     size_t size;
+ #ifdef WAYLAND_HAS_IOSURFACE
+-    IOSurfaceRef surface; // the dma-buf's memory, retained while the buffer lives; NULL for wl_shm
++    IOSurfaceRef surface; // retained only for IOSurface-backed buffers
++    uint32_t heapPitch;   // nonzero iff this slot owns heapFD, including fd 0
++    int heapFD;
+ #endif
+     int32_t width, height;
+     uint32_t format;      // wl_shm format, used to reuse a matching buffer
+@@ -206,6 +208,7 @@ typedef enum {
+     struct wl_proxy *_uiFrameCallback;
+     BOOL _uiReleasePollPending; // a look at the release points of the buffers is scheduled
+     BOOL _uiUploadFailed; // revert to ordinary IOSurface locks after a failed DMA operation
++    BOOL _uiHeapFailed;   // keep the existing exporters after any heap failure
+     uint64_t _uiTraceSignature;
+     BOOL _uiTraceSampled;
+     // The UI layer applied a configure of this showing, and the last one it was told of is not applied yet.
+diff --git a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+index d26545c..e1f0676 100644
+--- a/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
++++ b/CoreGraphics/Wayland.backend/CGSWindowWaylandPresent.m
+@@ -40,6 +40,8 @@
+ #ifdef WAYLAND_HAS_IOSURFACE
+ // Use the public, read/write lock on older framework builds.
+ extern kern_return_t _IOSurfaceCPUUpload(IOSurfaceRef, bool) __attribute__((weak_import));
++extern int _IOSurfaceCreateDisplayBuffer(uint64_t) __attribute__((weak_import));
++extern bool _IOSurfaceSyncDisplayBuffer(int, bool) __attribute__((weak_import));
+ 
+ static BOOL useCPUUpload(void) {
+     static int mode;
+@@ -84,6 +86,8 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+ #ifdef WAYLAND_HAS_IOSURFACE
+     if (buffer->surface != NULL)
+         CFRelease(buffer->surface);
++    if (buffer->heapPitch)
++        close(buffer->heapFD);
+ #endif
+     memset(buffer, 0, sizeof(*buffer));
+ }
+@@ -287,6 +291,10 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+             else
+                 continue;
+         }
++#ifdef WAYLAND_HAS_IOSURFACE
++        if (_uiHeapFailed && buffer->heapPitch)
++            discardBuffer(_waylandConnection, buffer);
++#endif
+         if (buffer->buffer != NULL && buffer->width == width && buffer->height == height && buffer->format == format)
+             return buffer;
+         if (reusable == NULL)
+@@ -323,6 +331,37 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+         size_t pageSize = (size_t) getpagesize();
+         size_t allocSize = (size_t) ((surfaceSize + pageSize - 1) / pageSize) * pageSize;
+         if (allocSize >= surfaceSize) {
++            // A CPU-only display slot needs no IOSurface sharing or GPU
++            // writeback. Keep both wl_buffer release and DMA ownership.
++            const char *heap = getenv("DARLING_WAYLAND_DMA_HEAP");
++            if (!_uiHeapFailed && heap && !strcmp(heap, "1") && _IOSurfaceCreateDisplayBuffer &&
++                _IOSurfaceSyncDisplayBuffer && [render respondsToSelector:
++                    @selector(newBufferForDisplayFD:format:modifier:forSurface:width:height:stride:)]) {
++                int fd = _IOSurfaceCreateDisplayBuffer(allocSize);
++                if (fd >= 0) {
++                    void *mapping = mmap(NULL, allocSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++                    if (mapping != MAP_FAILED) {
++                        struct wl_proxy *proxy = [render newBufferForDisplayFD:fd format:drmFormat
++                            modifier:modifier forSurface:_surface width:width height:height stride:(uint32_t)pitch];
++                        if (proxy) {
++                            [_waylandConnection attachDispatcherTo:proxy kind:CGSWaylandObjectPresentBuffer object:self];
++                            reusable->buffer = proxy;
++                            reusable->data = mapping;
++                            reusable->size = allocSize;
++                            reusable->heapFD = fd;
++                            reusable->heapPitch = (uint32_t)pitch;
++                            reusable->width = width;
++                            reusable->height = height;
++                            reusable->format = format;
++                            CGSSetDamage(&reusable->dirty, CGRectMake(0, 0, width, height));
++                            return reusable;
++                        }
++                        munmap(mapping, allocSize);
++                    }
++                    close(fd);
++                }
++                _uiHeapFailed = YES;
++            }
+             NSMutableDictionary *properties = [NSMutableDictionary dictionary];
+             [properties setObject: [NSNumber numberWithInt: width] forKey: (id) kIOSurfaceWidth];
+             [properties setObject: [NSNumber numberWithInt: height] forKey: (id) kIOSurfaceHeight];
+@@ -495,7 +534,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+ 
+     CGRect full = CGRectMake(0, 0, width, height);
+     unsigned long long lockBegin = 0, copyBegin = 0, copyEnd = 0, lockEnd = 0;
+-    BOOL upload = NO;
++    BOOL upload = NO, heapUpload = NO;
+     size_t copied = 0;
+     if (stamp) {
+         for (unsigned i = 0; i < buffer->dirty.count; ++i) {
+@@ -506,7 +545,26 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+     }
+     if (buffer->dirty.count) {
+ #ifdef WAYLAND_HAS_IOSURFACE
+-        if (buffer->surface != NULL) {
++        if (buffer->heapPitch) {
++            heapUpload = YES;
++            if (stamp) lockBegin = CGSPresentationStamp();
++            bool ok = _IOSurfaceSyncDisplayBuffer(buffer->heapFD, false);
++            if (ok) {
++                if (stamp) copyBegin = CGSPresentationStamp();
++                copyDirty(buffer, buffer->data, buffer->heapPitch, pixels, sourceStride, full);
++                if (stamp) copyEnd = CGSPresentationStamp();
++                ok = _IOSurfaceSyncDisplayBuffer(buffer->heapFD, true);
++                if (stamp) lockEnd = CGSPresentationStamp();
++            }
++            if (!ok) {
++                // Never attach a failed upload. Retry the pending frame on
++                // the established path, with a fresh copy of all pixels.
++                _uiHeapFailed = YES;
++                discardBuffer(_waylandConnection, buffer);
++                [self presentBackingIfPossible];
++                return;
++            }
++        } else if (buffer->surface != NULL) {
+             // Private display slots have one producer. copyDirty writes
+             // whole pixel ranges and never reads this destination. A busy
+             // slot has already been excluded by the release-point check.
+@@ -616,7 +674,7 @@ static void discardBuffer(CGSConnectionWayland *connection, struct CGSWaylandPre
+                        CGSPresentationStamp(), width, height, !!buffer->explicitSync, changed);
+     if (stamp && lockBegin)
+         fprintf(stderr, "BACKING %llu %zu %llu %llu %llu %llu %d\n", stamp, copied, lockBegin - stamp,
+-                copyBegin - lockBegin, copyEnd - copyBegin, lockEnd - copyEnd, !!upload);
++                copyBegin - lockBegin, copyEnd - copyBegin, lockEnd - copyEnd, heapUpload ? 2 : !!upload);
+ }
+ 
+ @end
+diff --git a/CoreGraphics/WaylandSupport/WaylandRender.h b/CoreGraphics/WaylandSupport/WaylandRender.h
+index 005d09f..cf4101c 100644
+--- a/CoreGraphics/WaylandSupport/WaylandRender.h
++++ b/CoreGraphics/WaylandSupport/WaylandRender.h
+@@ -107,6 +107,13 @@ typedef NS_ENUM(NSUInteger, WaylandRenderPixelFormat) {
+ // Waits for the compositor's answer, so an import failure is known before the buffer is attached.
+ // Call -bufferDestroyed: when the wl_buffer is destroyed.
+ #ifdef WAYLAND_HAS_IOSURFACE
++- (struct wl_proxy *) newBufferForDisplayFD: (int) fd
++                                      format: (uint32_t) format
++                                    modifier: (uint64_t) modifier
++                                  forSurface: (struct wl_proxy *) target
++                                       width: (int32_t) width
++                                      height: (int32_t) height
++                                      stride: (uint32_t) stride;
+ - (struct wl_proxy *) newBufferForIOSurface: (IOSurfaceRef) surface
+                                      format: (uint32_t) format
+                                    modifier: (uint64_t) modifier
+diff --git a/CoreGraphics/WaylandSupport/WaylandRender.m b/CoreGraphics/WaylandSupport/WaylandRender.m
+index 8d1ad88..356d2f3 100644
+--- a/CoreGraphics/WaylandSupport/WaylandRender.m
++++ b/CoreGraphics/WaylandSupport/WaylandRender.m
+@@ -604,7 +604,33 @@ static BOOL CreateTimeline(int *deviceFD, int *timelineFD, uint32_t *handle) {
+                                      offset: (uint32_t) offset
+                                      stride: (uint32_t) stride
+ {
+-    if (_dmabuf == NULL || surface == NULL || width <= 0 || height <= 0 || stride == 0)
++    return [self newBufferWithSurface:surface displayFD:-1 format:format modifier:modifier
++                             forSurface:target width:width height:height offset:offset stride:stride];
++}
++
++- (struct wl_proxy *) newBufferForDisplayFD: (int) fd
++                                      format: (uint32_t) format
++                                    modifier: (uint64_t) modifier
++                                  forSurface: (struct wl_proxy *) target
++                                       width: (int32_t) width
++                                      height: (int32_t) height
++                                      stride: (uint32_t) stride
++{
++    return [self newBufferWithSurface:NULL displayFD:fd format:format modifier:modifier
++                             forSurface:target width:width height:height offset:0 stride:stride];
++}
++
++- (struct wl_proxy *) newBufferWithSurface: (IOSurfaceRef) surface
++                                  displayFD: (int) displayFD
++                                     format: (uint32_t) format
++                                   modifier: (uint64_t) modifier
++                                 forSurface: (struct wl_proxy *) target
++                                      width: (int32_t) width
++                                     height: (int32_t) height
++                                     offset: (uint32_t) offset
++                                     stride: (uint32_t) stride
++{
++    if (_dmabuf == NULL || (!surface && displayFD < 0) || width <= 0 || height <= 0 || stride == 0)
+         return NULL;
+     // params.create answers with created or failed on every compositor. create_immed would make a rejected import fatal
+     // (a protocol error, or a wl_buffer that is already gone when the frame attaches it).
+@@ -614,11 +640,10 @@ static BOOL CreateTimeline(int *deviceFD, int *timelineFD, uint32_t *handle) {
+     if ([_rejectedFormats containsObject: pair])
+         return NULL;
+ 
+-    WaylandRenderDMABuf dmabuf = {.version = 1};
+-    if (!_IOSurfaceGetDMABuf(surface, 0, &dmabuf) || dmabuf.fd < 0)
++    WaylandRenderDMABuf dmabuf = {.version = 1, .fd = displayFD};
++    if (surface && (!_IOSurfaceGetDMABuf(surface, 0, &dmabuf) || dmabuf.fd < 0))
+         return NULL;
+-    // The descriptor belongs to the IOSurface. libwayland duplicates descriptors it marshals, so
+-    // pass a private copy and leave the surface's descriptor alone.
++    // The caller owns the descriptor. Use a private copy for libwayland.
+     int fd = dup(dmabuf.fd);
+     if (fd < 0)
+         return NULL;
+@@ -666,9 +691,13 @@ static BOOL CreateTimeline(int *deviceFD, int *timelineFD, uint32_t *handle) {
+         NSLog(@"CoreGraphics Wayland backend: the compositor connection failed during a dma-buf import (error %d)",
+               WL.wl_display_get_error(_display));
+     else if (failed) {
+-        NSLog(@"CoreGraphics Wayland backend: the compositor rejected a dma-buf window buffer (format 0x%x, "
+-              @"modifier 0x%llx); using shared memory", format, (unsigned long long) modifier);
+-        [_rejectedFormats addObject: pair];
++        // A DMA heap import failure must still allow an IOSurface of the
++        // same format. Only cache a rejection of the normal exporter.
++        if (surface) {
++            NSLog(@"CoreGraphics Wayland backend: the compositor rejected a dma-buf window buffer (format 0x%x, "
++                  @"modifier 0x%llx); using shared memory", format, (unsigned long long) modifier);
++            [_rejectedFormats addObject: pair];
++        }
+     }
+     if (status < 0 || failed || buffer == NULL) {
+         if (buffer != NULL)

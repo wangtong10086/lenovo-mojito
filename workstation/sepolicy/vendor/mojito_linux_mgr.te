@@ -1,0 +1,16 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Scoped read-only vendor sysfs access for mojito_linux_mgr (via public attribute
+# mojito_usb_sysfs_reader):
+# - Read USB dock Ethernet sysfs (/sys/devices/.../xhci-hcd.{1,2}.auto/usb*/.../net/eth0/*)
+#   for btop, ethtool, ip, and network diagnostics.
+# - Read USB bus/device descriptors under /sys/bus/usb/devices/* for lsusb/libusb.
+# Write access (power/control autosuspend tuning) remains strictly restricted to
+# mojito_extdisplay.
+#
+
+allow mojito_usb_sysfs_reader vendor_sysfs_usb_node:dir r_dir_perms;
+allow mojito_usb_sysfs_reader vendor_sysfs_usb_node:file r_file_perms;
+allow mojito_usb_sysfs_reader vendor_sysfs_usb_node:lnk_file r_file_perms;

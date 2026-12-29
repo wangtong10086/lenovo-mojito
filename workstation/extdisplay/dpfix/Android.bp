@@ -1,0 +1,23 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+sh_binary {
+    name: "mojito-dp-guard",
+    src: "mojito-dp-guard",
+    system_ext_specific: true,
+}
+
+sh_binary {
+    name: "mojito-dock-ctl",
+    src: "mojito-dock-ctl",
+    system_ext_specific: true,
+}
+
+prebuilt_etc {
+    name: "dock_quirks.conf",
+    src: "dock_quirks.conf",
+    sub_dir: "mojito",
+    system_ext_specific: true,
+}

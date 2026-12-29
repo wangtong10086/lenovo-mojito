@@ -1,0 +1,156 @@
+Share live KGSL nodes across Vulkan instances in the GPU process.
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,7 @@
+  */
+
+ #include "tu_device.h"
++#include "tu_knl.h"
+
+ #include "drm-uapi/drm_fourcc.h"
+ #include "fdl/freedreno_layout.h"
+@@ -1790,12 +1791,17 @@
+    tu_wsi_finish(device);
+ #endif
+
++#ifdef TU_HAS_KGSL
++   tu_kgsl_release_node(device->local_fd);
++   if (device->kgsl_dma_fd != -1)
++      tu_kgsl_release_node(device->kgsl_dma_fd);
++#else
+    close(device->local_fd);
++   if (device->kgsl_dma_fd != -1)
++      close(device->kgsl_dma_fd);
++#endif
+    if (device->master_fd != -1)
+       close(device->master_fd);
+-
+-   if (device->kgsl_dma_fd != -1)
+-      close(device->kgsl_dma_fd);
+
+    disk_cache_destroy(device->vk.disk_cache);
+    vk_free(&device->instance->vk.alloc, (void *)device->name);
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -323,7 +323,7 @@
+    static const char path[] = "/dev/kgsl-3d0";
+    int fd;
+
+-   fd = open(path, O_RDWR | O_CLOEXEC);
++   fd = tu_kgsl_acquire_node(false);
+    if (fd < 0) {
+       if (errno == ENOENT)
+          return VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -334,7 +334,7 @@
+
+    VkResult result = tu_knl_kgsl_load(instance, fd);
+    if (result != VK_SUCCESS) {
+-      close(fd);
++      tu_kgsl_release_node(fd);
+       return result;
+    }
+
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -258,6 +258,8 @@
+                           struct tu_sparse_vma *vma);
+
+ #ifdef TU_HAS_KGSL
++int tu_kgsl_acquire_node(bool heap);
++void tu_kgsl_release_node(int fd);
+ VkResult tu_kgsl_import_host(struct tu_device *dev, struct tu_bo **bo,
+                              void *ptr, uint64_t len);
+ #endif
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -8,6 +8,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <mutex>
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -1806,6 +1807,50 @@
+    return value;
+ }
+
++/* Zink, Skia and Dawn use separate Vulkan instances in one GPU process.
++ * Keep one reference-counted KGSL connection and one dma-heap connection
++ * while there are live physical devices. Contexts, queues, allocations and
++ * sync objects are still per-device. No descriptor survives exec or the
++ * final instance. This build targets the KGSL-only, dma-heap based tablet.
++ */
++static std::mutex node_lock;
++static struct {
++   int fd;
++   unsigned refs;
++} nodes[2] = {{-1, 0}, {-1, 0}};
++
++int
++tu_kgsl_acquire_node(bool heap)
++{
++   std::lock_guard<std::mutex> lock(node_lock);
++   auto &node = nodes[heap ? 1 : 0];
++   if (!node.refs) {
++      node.fd = heap ? open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC)
++                     : open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
++      if (node.fd < 0)
++         return -1;
++   }
++   node.refs++;
++   return node.fd;
++}
++
++void
++tu_kgsl_release_node(int fd)
++{
++   std::lock_guard<std::mutex> lock(node_lock);
++   for (auto &node : nodes) {
++      if (fd == node.fd && node.refs) {
++         if (!--node.refs) {
++            close(fd);
++            node.fd = -1;
++         }
++         return;
++      }
++   }
++   /* An unshared descriptor (legacy ION). */
++   close(fd);
++}
++
+ VkResult
+ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+ {
+@@ -1818,7 +1863,6 @@
+       vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+    if (!device) {
+-      close(fd);
+       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+
+@@ -1826,11 +1870,11 @@
+    static const char ion_path[] = "/dev/ion";
+    int dma_fd;
+
+-   dma_fd = open(dma_heap_path, O_RDONLY);
++   dma_fd = tu_kgsl_acquire_node(true);
+    if (dma_fd >= 0) {
+       device->kgsl_dma_type = TU_KGSL_DMA_TYPE_DMAHEAP;
+    } else {
+-      dma_fd = open(ion_path, O_RDONLY);
++      dma_fd = open(ion_path, O_RDONLY | O_CLOEXEC);
+       if (dma_fd >= 0) {
+          /* ION_IOC_FREE available only for legacy ION */
+          struct ion_handle_data free = { .handle = 0 };
+@@ -1975,8 +2019,7 @@
+
+ fail:
+    vk_free(&instance->vk.alloc, device);
+-   close(fd);
+    if (dma_fd >= 0)
+-      close(dma_fd);
++      tu_kgsl_release_node(dma_fd);
+    return result;
+ }

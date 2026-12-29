@@ -1,0 +1,9 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+type vendor_dms_data_file, file_type, data_file_type;
+type vendor_sysfs_hardinfo, fs_type, sysfs_type;
+type vendor_sysfs_kb, fs_type, sysfs_type;
+type vendor_proc_tp, proc_type, fs_type;

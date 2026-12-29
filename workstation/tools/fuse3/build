@@ -1,0 +1,66 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Rebuild the ARM64 helper on the Ubuntu build host without installing any packages.
+set -euo pipefail
+umask 022
+here=$(cd "$(dirname "$0")" && pwd -P)
+src=$(cd "$here/../../../../.." && pwd -P)
+tool="$src/prebuilts/clang/host/linux-x86/clang-r596125/bin"
+packages=$(realpath -e "${1:?usage: build PACKAGES NEW_BUILD_DIRECTORY}")
+test "$#" = 2
+test "$(id -u)" != 0
+test -x "$tool/clang"
+lab=$(realpath -m "$2")
+[[ $lab == "$src/out/"* && $lab != *"'"* ]] || exit 2
+mkdir -m 0700 -- "$lab"
+cd "$lab"
+mkdir packages
+while read -r digest name; do
+    [[ $name =~ ^[A-Za-z0-9_+.-]+$ && $digest =~ ^[0-9a-f]{64}$ ]]
+    install -m 0644 -- "$packages/$name" "packages/$name"
+done < "$here/SHA256SUMS"
+(cd packages && sha256sum -c "$here/SHA256SUMS")
+# The archive's signed Sources index authenticates the dsc and both tarballs.
+dpkg-source -x packages/fuse3_3.17.2-3.dsc clean-source
+patch -d clean-source -p1 --fuzz=0 -i "$here/portal.patch"
+for file in packages/{libc6*,libgcc*,linux-libc-dev*}.deb; do
+    dpkg-deb --extract "$file" arm
+done
+for file in packages/{meson*,ninja-build*}.deb; do
+    dpkg-deb --extract "$file" host
+done
+export PATH="$lab/host/usr/bin:$PATH"
+export PYTHONPATH="$lab/host/usr/lib/python3/dist-packages" PYTHONDONTWRITEBYTECODE=1
+export SOURCE_DATE_EPOCH=1754006400 LC_ALL=C.UTF-8
+
+
+test ! -e arm/lib;ln -s usr/lib arm/lib
+test ! -e cross.ini
+cat > cross.ini <<DOC
+[binaries]
+c = ['$tool/clang', '--target=aarch64-linux-gnu', '--sysroot=$lab/arm', '--gcc-toolchain=$lab/arm/usr']
+ar = '$tool/llvm-ar'
+strip = '$tool/llvm-strip'
+[properties]
+needs_exe_wrapper = true
+sys_root = '$lab/arm'
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'armv8-a'
+endian = 'little'
+[built-in options]
+c_args = ['-O2','-fstack-protector-strong','-fPIE','-D_FORTIFY_SOURCE=3','-fno-ident','-ffile-prefix-map=$lab=/usr/src/mojito-fuse','-mbranch-protection=standard']
+c_link_args = ['-fuse-ld=lld','-pie','-Wl,-z,relro,-z,now,-z,noexecstack','-Wl,--build-id=sha1']
+DOC
+meson setup ready clean-source --cross-file cross.ini --prefix=/usr --sysconfdir=/etc \
+    --buildtype plain -Dexamples=false -Dtests=false -Dutils=true -Dudevrulesdir=/usr/lib/udev/rules.d
+ninja -C ready -j3 util/fusermount3
+exe=ready/util/fusermount3
+readelf -Wl "$exe" | grep GNU_RELRO
+readelf -Wl "$exe" | grep -E 'GNU_STACK.* RW '
+readelf -Wd "$exe" | grep -E 'FLAGS_1.*NOW PIE'
+echo '0ad30374af05969c8629868fdced17a2d849dd8544665f4ba733e32c6b067c1f  ready/util/fusermount3' | sha256sum -c -
+deb=fuse3_3.17.2-3+mojito1_arm64.deb
+python3 -IB "$here/make-deb.py" packages/fuse3_3.17.2-3_arm64.deb "$exe" "$deb"
+echo "9b4aab7971f0a9fe0efa60ed321f8fcfcb320461273998f8a4f165791fab9428  $deb" | sha256sum -c -
